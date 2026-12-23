@@ -1,7 +1,7 @@
 //! User, assistant, approval and error message rendering for the Copilot island.
 
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::text::{MarkdownExtensions, TextView};
+use gpui_kit::component::text::{MarkdownExtensions, TextView, TextViewStyle};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -98,39 +98,46 @@ pub(super) fn render_turn(
     cx: &mut Context<CopilotPanel>,
 ) -> AnyElement {
     let theme = cx.theme().clone();
+    let is_dark = theme.is_dark();
     match turn {
-        CopilotTurn::User { text } => v_flex()
-            .id(format!("copilot-user-turn-{turn_ix}"))
-            .debug_selector({
-                let selector = format!("copilot-user-turn-{turn_ix}");
-                move || selector.clone()
-            })
-            .w_full()
-            .min_w_0()
-            .overflow_hidden()
-            .items_end()
-            .child(
-                div()
-                    .max_w(relative(0.88))
-                    .min_w_0()
-                    .overflow_hidden()
-                    .px(px(10.))
-                    .py(px(7.))
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(
-                        theme
-                            .primary
-                            .opacity(if theme.is_dark() { 0.20 } else { 0.14 }),
-                    )
-                    .bg(theme
-                        .primary
-                        .opacity(if theme.is_dark() { 0.10 } else { 0.07 }))
-                    .text_sm()
-                    .text_color(theme.foreground)
-                    .child(text.clone()),
-            )
-            .into_any_element(),
+        CopilotTurn::User { text } => {
+            let bubble_bg = if is_dark {
+                rgba(0x38bdf81c)
+            } else {
+                rgba(0x0284c714)
+            };
+            let bubble_border = if is_dark {
+                rgba(0x38bdf83d)
+            } else {
+                rgba(0x0284c733)
+            };
+            v_flex()
+                .id(format!("copilot-user-turn-{turn_ix}"))
+                .debug_selector({
+                    let selector = format!("copilot-user-turn-{turn_ix}");
+                    move || selector.clone()
+                })
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .items_end()
+                .child(
+                    div()
+                        .max_w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .px(px(12.))
+                        .py(px(8.))
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(bubble_border)
+                        .bg(bubble_bg)
+                        .text_sm()
+                        .text_color(theme.foreground)
+                        .child(text.clone()),
+                )
+                .into_any_element()
+        }
         CopilotTurn::Assistant {
             status,
             tool_steps,
@@ -185,6 +192,34 @@ pub(super) fn render_turn(
             if !text.trim().is_empty() {
                 let sanitized = sanitize_markdown(text);
                 let selector = format!("copilot-assistant-text-{turn_ix}");
+                let inline_code_bg = if is_dark {
+                    rgba(0x38bdf818)
+                } else {
+                    rgba(0x0284c712)
+                };
+                let inline_code_fg = if is_dark {
+                    rgb(0x7dd3fc)
+                } else {
+                    rgb(0x0369a1)
+                };
+                let inline_code_style = StyleRefinement::default()
+                    .bg(inline_code_bg)
+                    .text_color(inline_code_fg)
+                    .rounded(px(4.))
+                    .px(px(4.));
+                let code_block_style = if is_dark {
+                    StyleRefinement::default()
+                        .bg(rgb(0x11151d))
+                        .border_1()
+                        .border_color(rgba(0xffffff14))
+                        .rounded(px(7.))
+                } else {
+                    StyleRefinement::default()
+                        .bg(rgb(0xf6f8fb))
+                        .border_1()
+                        .border_color(theme.border)
+                        .rounded(px(7.))
+                };
                 turn_el = turn_el.child(
                     div()
                         .id(selector.clone())
@@ -196,6 +231,8 @@ pub(super) fn render_turn(
                         .text_color(theme.foreground)
                         .child(
                             TextView::markdown(format!("copilot-markdown-{turn_ix}"), sanitized)
+                                .style(TextViewStyle::default().code_block(code_block_style))
+                                .inline_code_style(inline_code_style)
                                 .markdown_extensions(MarkdownExtensions::default().raw_html(false))
                                 .selectable(true)
                                 .w_full()

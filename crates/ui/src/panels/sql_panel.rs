@@ -4377,44 +4377,108 @@ impl SqlPanel {
             "Export JSON"
         };
 
-        let run_control: AnyElement = if running {
-            Button::new("sql-cancel")
-                .danger()
-                .small()
-                .rounded(px(999.))
-                .h(px(26.))
-                .px(px(10.))
-                .debug_selector(|| "sql-cancel".to_string())
-                .icon(
-                    Icon::from(Lucide::Square)
-                        .xsmall()
-                        .text_color(theme.button_danger_foreground),
-                )
-                .label("Stop")
-                .tooltip("Cancel query (Esc)")
-                .accessibility_label("Cancel query")
-                .on_click(cx.listener(|this, _, _, cx| this.cancel_query(cx)))
-                .into_any_element()
+        let is_dark = theme.is_dark();
+        let run_bg = if is_dark {
+            rgb(0x38bdf8)
         } else {
-            Button::new("sql-run")
-                .primary()
-                .small()
-                .rounded(px(999.))
-                .h(px(26.))
-                .px(px(10.))
-                .debug_selector(|| "sql-run".to_string())
-                .icon(
-                    Icon::from(Lucide::Play)
-                        .xsmall()
-                        .text_color(theme.button_primary_foreground),
-                )
-                .label("Run")
-                .tooltip("Run query (Ctrl+Enter)")
-                .accessibility_label("Run query")
-                .disabled(!can_run)
-                .on_click(cx.listener(|this, _, window, cx| this.run_query(window, cx)))
-                .into_any_element()
+            rgb(0x0284c7)
         };
+        let run_hover = if is_dark {
+            rgb(0x7dd3fc)
+        } else {
+            rgb(0x0369a1)
+        };
+        let run_active = if is_dark {
+            rgb(0x0ea5e9)
+        } else {
+            rgb(0x075985)
+        };
+        let run_fg = if is_dark {
+            rgb(0x07131e)
+        } else {
+            rgb(0xffffff)
+        };
+
+        let run_control: AnyElement =
+            if running {
+                let stop_bg = rgb(0xef4444);
+                let stop_hover = rgb(0xf87171);
+                let stop_active = rgb(0xdc2626);
+                let stop_fg = rgb(0xffffff);
+                Button::new("sql-cancel")
+                    .text()
+                    .rounded_full()
+                    .h(px(26.))
+                    .debug_selector(|| "sql-cancel".to_string())
+                    .tooltip("Cancel query (Esc)")
+                    .accessibility_label("Cancel query")
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel_query(cx)))
+                    .child(
+                        div()
+                            .id("sql-cancel-pill")
+                            .h(px(26.))
+                            .pl(px(10.))
+                            .pr(px(12.))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(5.))
+                            .text_xs()
+                            .font_semibold()
+                            .line_height(relative(1.))
+                            .bg(stop_bg)
+                            .text_color(stop_fg)
+                            .cursor_pointer()
+                            .hover(|this| this.bg(stop_hover))
+                            .active(|this| this.bg(stop_active))
+                            .child(div().flex().items_center().justify_center().child(
+                                Icon::from(Lucide::Square).size(px(11.)).text_color(stop_fg),
+                            ))
+                            .child(div().child("Stop")),
+                    )
+                    .into_any_element()
+            } else {
+                Button::new("sql-run")
+                    .text()
+                    .rounded_full()
+                    .h(px(26.))
+                    .debug_selector(|| "sql-run".to_string())
+                    .tooltip("Run query (Ctrl+Enter)")
+                    .accessibility_label("Run query")
+                    .disabled(!can_run)
+                    .on_click(cx.listener(|this, _, window, cx| this.run_query(window, cx)))
+                    .child(
+                        div()
+                            .id("sql-run-pill")
+                            .h(px(26.))
+                            .pl(px(10.))
+                            .pr(px(12.))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(5.))
+                            .text_xs()
+                            .font_semibold()
+                            .line_height(relative(1.))
+                            .bg(run_bg)
+                            .text_color(run_fg)
+                            .when(can_run, |this| {
+                                this.cursor_pointer()
+                                    .hover(|this| this.bg(run_hover))
+                                    .active(|this| this.bg(run_active))
+                            })
+                            .when(!can_run, |this| this.opacity(0.45).cursor_default())
+                            .child(
+                                div().flex().items_center().justify_center().child(
+                                    Icon::from(Lucide::Play).size(px(12.)).text_color(run_fg),
+                                ),
+                            )
+                            .child(div().child("Run")),
+                    )
+                    .into_any_element()
+            };
 
         let left = h_flex()
             .min_w_0()

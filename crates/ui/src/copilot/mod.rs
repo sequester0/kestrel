@@ -1355,30 +1355,81 @@ impl CopilotPanel {
 
     fn render_composer(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
+        let is_dark = theme.is_dark();
         let configured = self.ai.is_configured();
         let running = self.running.is_some();
-        let action = if running {
-            Button::new("copilot-stop")
-                .danger()
-                .outline()
-                .small()
-                .label("Stop")
-                .tooltip("Stop the current run")
-                .debug_selector(|| "copilot-stop".to_string())
-                .on_click(cx.listener(|panel, _, _, cx| panel.stop(cx)))
-                .into_any_element()
+        let send_bg = if is_dark {
+            rgb(0x38bdf8)
         } else {
-            Button::new("copilot-send")
-                .primary()
-                .small()
-                .icon(Icon::from(Lucide::Send).xsmall())
-                .label("Send")
-                .disabled(!configured)
-                .tooltip("Send prompt")
-                .debug_selector(|| "copilot-send".to_string())
-                .on_click(cx.listener(|panel, _, window, cx| panel.send_prompt(window, cx)))
-                .into_any_element()
+            rgb(0x0284c7)
         };
+        let send_hover = if is_dark {
+            rgb(0x7dd3fc)
+        } else {
+            rgb(0x0369a1)
+        };
+        let send_active = if is_dark {
+            rgb(0x0ea5e9)
+        } else {
+            rgb(0x075985)
+        };
+        let send_fg = if is_dark {
+            rgb(0x07131e)
+        } else {
+            rgb(0xffffff)
+        };
+        let action =
+            if running {
+                Button::new("copilot-stop")
+                    .danger()
+                    .outline()
+                    .small()
+                    .label("Stop")
+                    .tooltip("Stop the current run")
+                    .debug_selector(|| "copilot-stop".to_string())
+                    .on_click(cx.listener(|panel, _, _, cx| panel.stop(cx)))
+                    .into_any_element()
+            } else {
+                Button::new("copilot-send")
+                    .text()
+                    .rounded_full()
+                    .h(px(26.))
+                    .accessibility_label("Send")
+                    .disabled(!configured)
+                    .tooltip("Send prompt")
+                    .debug_selector(|| "copilot-send".to_string())
+                    .on_click(cx.listener(|panel, _, window, cx| panel.send_prompt(window, cx)))
+                    .child(
+                        div()
+                            .id("copilot-send-pill")
+                            .h(px(26.))
+                            .pl(px(10.))
+                            .pr(px(12.))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(5.))
+                            .text_xs()
+                            .font_semibold()
+                            .line_height(relative(1.))
+                            .bg(send_bg)
+                            .text_color(send_fg)
+                            .when(configured, |this| {
+                                this.cursor_pointer()
+                                    .hover(|this| this.bg(send_hover))
+                                    .active(|this| this.bg(send_active))
+                            })
+                            .when(!configured, |this| this.opacity(0.45).cursor_default())
+                            .child(
+                                div().flex().items_center().justify_center().child(
+                                    Icon::from(Lucide::Send).size(px(12.)).text_color(send_fg),
+                                ),
+                            )
+                            .child(div().child("Send")),
+                    )
+                    .into_any_element()
+            };
 
         v_flex()
             .id("copilot-composer")

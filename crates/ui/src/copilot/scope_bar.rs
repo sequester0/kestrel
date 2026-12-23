@@ -45,6 +45,22 @@ pub fn endpoint_host(endpoint_url: &str) -> String {
 
 /// Compact emerald pill that keeps Copilot's read-only guarantee visible in the header.
 fn read_only_pill(theme: &Theme) -> AnyElement {
+    let is_dark = theme.is_dark();
+    let bg = if is_dark {
+        rgba(0x10b9811f)
+    } else {
+        rgba(0x10b98118)
+    };
+    let border = if is_dark {
+        rgba(0x10b9814d)
+    } else {
+        rgba(0x05966940)
+    };
+    let fg = if is_dark {
+        rgb(0x34d399)
+    } else {
+        rgb(0x059669)
+    };
     h_flex()
         .id("copilot-read-only")
         .test_support()
@@ -56,14 +72,62 @@ fn read_only_pill(theme: &Theme) -> AnyElement {
         .px(px(7.))
         .rounded(px(6.))
         .border_1()
-        .border_color(theme.success.opacity(0.32))
-        .bg(theme.success.opacity(0.12))
+        .border_color(border)
+        .bg(bg)
+        .font_family(theme.mono_font_family.clone())
+        .text_size(px(10.))
+        .font_semibold()
+        .text_color(fg)
+        .child(Icon::from(Lucide::Lock).size(px(10.)).text_color(fg))
+        .child("READ-ONLY")
+        .into_any_element()
+}
+
+/// Vibrant semantic environment badge used in the Copilot scope header.
+fn environment_badge(environment: Environment, theme: &Theme) -> AnyElement {
+    let is_dark = theme.is_dark();
+    let (bg, border, fg): (Hsla, Hsla, Hsla) = match environment {
+        Environment::Prod => {
+            let fg = if is_dark {
+                rgb(0xfca5a5)
+            } else {
+                rgb(0xdc2626)
+            };
+            (rgba(0xef444428).into(), rgba(0xef444466).into(), fg.into())
+        }
+        Environment::Test => {
+            let fg = if is_dark {
+                rgb(0xfbbf24)
+            } else {
+                rgb(0xb45309)
+            };
+            (rgba(0xf59e0b24).into(), rgba(0xf59e0b55).into(), fg.into())
+        }
+        Environment::Dev => {
+            let fg = if is_dark {
+                rgb(0x34d399)
+            } else {
+                rgb(0x047857)
+            };
+            (rgba(0x10b98124).into(), rgba(0x10b98155).into(), fg.into())
+        }
+    };
+    h_flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .h(px(18.))
+        .px(px(6.))
+        .rounded(px(4.))
+        .border_1()
+        .border_color(border)
+        .bg(bg)
         .font_family(theme.mono_font_family.clone())
         .text_size(px(9.))
         .font_semibold()
-        .text_color(theme.success)
-        .child(Icon::from(Lucide::Lock).xsmall().text_color(theme.success))
-        .child("READ-ONLY")
+        .line_height(relative(1.))
+        .text_color(fg)
+        .child(env_style::tag_label(environment))
         .into_any_element()
 }
 
@@ -356,7 +420,7 @@ pub(super) fn render(panel: &CopilotPanel, cx: &mut Context<CopilotPanel>) -> An
     let mut env_row = h_flex().gap_2().items_center().min_w_0();
     if let Some(environment) = environment {
         env_row = env_row
-            .child(env_style::tag(environment))
+            .child(environment_badge(environment, &theme))
             .child(render_trigger(panel, selected_count, trigger_profile, cx));
     } else {
         env_row = env_row

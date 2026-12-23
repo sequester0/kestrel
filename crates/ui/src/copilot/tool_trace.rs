@@ -1,13 +1,12 @@
 //! Compact tool-call trace with expandable evidence bodies.
 
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use super::CopilotPanel;
 use super::model::{ToolStepState, ToolStepView};
-use crate::icons::Lucide;
 
 /// Renders the tool trace of one assistant turn.
 pub(super) fn render(
@@ -16,6 +15,42 @@ pub(super) fn render(
     cx: &mut Context<CopilotPanel>,
 ) -> AnyElement {
     let theme = cx.theme().clone();
+    let is_dark = theme.is_dark();
+    let card_bg: Hsla = if is_dark {
+        rgba(0xffffff06).into()
+    } else {
+        rgba(0x00000004).into()
+    };
+    let card_border: Hsla = if is_dark {
+        rgba(0xffffff14).into()
+    } else {
+        theme.border
+    };
+    let card_hover: Hsla = if is_dark {
+        rgba(0xffffff0b).into()
+    } else {
+        rgba(0x0000000a).into()
+    };
+    let success_color: Hsla = if is_dark {
+        rgb(0x34d399).into()
+    } else {
+        rgb(0x059669).into()
+    };
+    let running_color: Hsla = if is_dark {
+        rgb(0x38bdf8).into()
+    } else {
+        rgb(0x0284c7).into()
+    };
+    let error_color: Hsla = if is_dark {
+        rgb(0xf87171).into()
+    } else {
+        rgb(0xdc2626).into()
+    };
+    let evidence_bg: Hsla = if is_dark {
+        rgba(0xffffff08).into()
+    } else {
+        rgba(0x00000005).into()
+    };
     let mut list = v_flex()
         .id(("copilot-tool-trace", turn_ix))
         .debug_selector(|| "copilot-tool-trace".to_string())
@@ -36,12 +71,12 @@ pub(super) fn render(
                 .w_full()
                 .min_w_0()
                 .gap_1()
-                .px_2()
-                .py_1p5()
-                .rounded(px(8.))
+                .px(px(10.))
+                .py(px(6.))
+                .rounded(px(7.))
                 .border_1()
-                .border_color(theme.danger.opacity(0.35))
-                .bg(theme.danger.opacity(0.08))
+                .border_color(error_color.opacity(0.35))
+                .bg(error_color.opacity(0.08))
                 .child(
                     h_flex()
                         .w_full()
@@ -52,9 +87,10 @@ pub(super) fn render(
                             div()
                                 .flex_shrink_0()
                                 .text_xs()
-                                .font_semibold()
-                                .text_color(theme.danger)
-                                .child("✗"),
+                                .font_bold()
+                                .line_height(relative(1.))
+                                .text_color(error_color)
+                                .child("✕"),
                         )
                         .child(
                             div()
@@ -73,7 +109,7 @@ pub(super) fn render(
                         .min_w_0()
                         .pl_4()
                         .text_xs()
-                        .text_color(theme.danger)
+                        .text_color(error_color)
                         .child(message.clone()),
                 );
             list = list.child(failed);
@@ -91,17 +127,17 @@ pub(super) fn render(
             .min_w_0()
             .gap_1p5()
             .items_center()
-            .px_2()
-            .py_1()
-            .rounded(px(8.))
+            .px(px(10.))
+            .py(px(6.))
+            .rounded(px(7.))
             .border_1()
-            .border_color(theme.border)
-            .bg(theme.secondary.opacity(0.35))
+            .border_color(card_border)
+            .bg(card_bg)
             .when(
                 matches!(step.state, ToolStepState::Finished { .. }),
                 |this| {
                     this.cursor_pointer()
-                        .hover(|this| this.bg(theme.list_hover).border_color(theme.border))
+                        .hover(|this| this.bg(card_hover).border_color(card_border))
                 },
             )
             .on_click(cx.listener(move |panel, _, _, cx| {
@@ -111,7 +147,7 @@ pub(super) fn render(
         match &step.state {
             ToolStepState::Running => {
                 row = row
-                    .child(Spinner::new().xsmall())
+                    .child(Spinner::new().xsmall().color(running_color))
                     .child(
                         div()
                             .flex_1()
@@ -136,7 +172,15 @@ pub(super) fn render(
                 elapsed_ms,
             } => {
                 row = row
-                    .child(Icon::from(Lucide::Check).xsmall().text_color(theme.success))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .font_bold()
+                            .line_height(relative(1.))
+                            .text_color(success_color)
+                            .child("✓"),
+                    )
                     .child(
                         div()
                             .min_w_0()
@@ -162,8 +206,8 @@ pub(super) fn render(
                             .py(px(1.))
                             .rounded(px(4.))
                             .border_1()
-                            .border_color(theme.border)
-                            .bg(theme.popover.opacity(0.6))
+                            .border_color(card_border)
+                            .bg(evidence_bg)
                             .font_family(theme.mono_font_family.clone())
                             .text_size(px(10.))
                             .text_color(theme.muted_foreground)
@@ -185,11 +229,12 @@ pub(super) fn render(
                     .min_w_0()
                     .overflow_hidden()
                     .gap_1()
-                    .p_2()
-                    .rounded(theme.radius)
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(7.))
                     .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.secondary.opacity(0.35))
+                    .border_color(card_border)
+                    .bg(card_bg)
                     .child(
                         h_flex()
                             .w_full()

@@ -9,14 +9,15 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui_kit::base::{LogicalStyledExt as _, ResizeHandleContext};
+use gpui_kit::base::{
+    LogicalStyledExt as _, ResizeHandleContext, StyledExt as _, Tab as BaseTab, Tabs as BaseTabs,
+};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{
     BasePanelView, DockArea, DockAreaRenderer, DockContext, DockPlacement, DockSkin, DragPanel,
     DropIndicator, NodeId, PanelHandle, PanelId, PanelState, TabGroupContext, TabGroupRenderer,
 };
-use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{ActiveTheme as _, IconName, Selectable as _, Sizable as _, h_flex};
+use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, h_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -161,6 +162,8 @@ impl TabGroupRenderer for KestrelTabGroup {
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let is_dark = theme.is_dark();
         let visible: Vec<usize> = group
             .panels()
             .iter()
@@ -184,13 +187,34 @@ impl TabGroupRenderer for KestrelTabGroup {
             self.scroll.scroll_to_item(visible_ix);
         }
 
-        let tabs: Vec<Tab> = visible
+        let visible_count = visible.len();
+        let active_bg: Hsla = if is_dark {
+            rgba(0xffffff12).into()
+        } else {
+            theme.background
+        };
+        let active_border: Hsla = if is_dark {
+            rgba(0xffffff18).into()
+        } else {
+            theme.border
+        };
+        let clear_border: Hsla = rgba(0x00000000).into();
+        let hover_bg: Hsla = if is_dark {
+            rgba(0xffffff0a).into()
+        } else {
+            rgba(0x00000008).into()
+        };
+        let hover_foreground = theme.foreground;
+
+        let tabs: Vec<BaseTab> = visible
             .into_iter()
-            .map(|ix| {
+            .enumerate()
+            .map(|(visible_ix, ix)| {
                 let panel = &group.panels()[ix];
                 let panel_id = panel.panel_id(cx);
                 let handle = PanelHandle::of(panel);
                 let title_style = handle.and_then(|handle| handle.title_style(cx));
+                let has_title_style = title_style.is_some();
                 let tab_name = handle
                     .and_then(|handle| handle.tab_name(cx))
                     .unwrap_or_else(|| SharedString::from(panel.panel_name(cx)));
@@ -202,20 +226,47 @@ impl TabGroupRenderer for KestrelTabGroup {
                 let drag = (!collapsed && group.is_draggable())
                     .then(|| group.drag_panel(ix, cx))
                     .flatten();
+                let is_active = !collapsed && active_id == Some(panel_id);
+                let foreground = if is_active {
+                    theme.foreground
+                } else {
+                    theme.muted_foreground
+                };
 
-                let mut tab = Tab::new()
-                    .aria_label(tab_name.clone())
+                let mut tab = BaseTab::new(("dock-tab", ix))
+                    .set_position(visible_ix + 1, visible_count)
+                    .selected(is_active)
+                    .accessibility_label(tab_name.clone())
+                    .h(px(26.))
+                    .px(px(10.))
+                    .rounded(px(6.))
+                    .gap(px(6.))
+                    .border_1()
+                    .border_color(clear_border)
+                    .flex_shrink_0()
+                    .text_xs()
+                    .font_medium()
+                    .text_color(foreground)
+                    .when_some(title_style, |this, style| {
+                        this.bg(style.background).text_color(style.foreground)
+                    })
+                    .when(!has_title_style, |this| {
+                        this.when(is_active, |this| {
+                            this.bg(active_bg).border_color(active_border)
+                        })
+                        .when(is_active && !is_dark, |this| this.shadow_xs())
+                        .when(!is_active, |this| {
+                            this.hover(move |this| this.bg(hover_bg).text_color(hover_foreground))
+                        })
+                    })
                     .child(
                         div()
+                            .min_w_0()
                             .max_w(px(220.))
                             .overflow_hidden()
                             .whitespace_nowrap()
-                            .when_some(title_style, |this, style| {
-                                this.bg(style.background).text_color(style.foreground)
-                            })
                             .child(content),
                     )
-                    .selected(!collapsed && active_id == Some(panel_id))
                     .on_click({
                         let group = group.clone();
                         let last_active = self.last_active.clone();
@@ -229,11 +280,12 @@ impl TabGroupRenderer for KestrelTabGroup {
                     let on_close = self.on_close.clone();
                     let suffix_close = on_close.clone();
                     tab = tab
-                        .suffix(
+                        .child(
                             Button::new(("close-tab", ix))
                                 .icon(IconName::Close)
                                 .xsmall()
                                 .ghost()
+                                .text_color(theme.muted_foreground)
                                 .tab_stop(false)
                                 .on_click(move |_, window, cx| {
                                     cx.stop_propagation();
@@ -284,61 +336,83 @@ impl TabGroupRenderer for KestrelTabGroup {
             })
             .collect();
 
-        let zoomed = group.is_zoomed();
-        TabBar::new("tab-bar")
-            .track_scroll(&self.scroll)
-            .children(tabs)
-            .last_empty_space(
-                // Empty space so a panel can be moved past the last tab.
-                div()
-                    .id("tab-bar-empty-space")
-                    .h_full()
-                    .flex_grow_1()
-                    .min_w_16()
-                    .when(droppable, |this| {
-                        let group = group.clone();
-                        let node = group.node();
-                        this.drag_over::<DragPanel>(|this, _, _, cx| {
-                            this.bg(cx.theme().tokens.drop_target)
+        let zoom_control = (!collapsed).then(|| {
+            let zoomed = group.is_zoomed();
+            let group = group.clone();
+            h_flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .child(
+                    Button::new("dock-zoom-toggle")
+                        .icon(if zoomed {
+                            IconName::Minimize
+                        } else {
+                            IconName::Maximize
                         })
-                        .on_drop(move |drag: &DragPanel, window, cx| {
-                            let ix =
-                                (drag.source() == node).then_some(tabs_count.saturating_sub(1));
-                            group.drop_panel(drag.clone(), ix, false, window, cx);
-                        })
-                    }),
-            )
-            .when(!collapsed, |this| {
-                let group = group.clone();
-                this.suffix(
-                    h_flex()
-                        .items_center()
-                        .top_0()
-                        .inset_e(px(0.), cx)
-                        .border_s(px(1.), cx)
-                        .border_b_1()
-                        .h_full()
-                        .border_color(cx.theme().border)
-                        .bg(cx.theme().tokens.tab_bar)
-                        .px_2()
-                        .child(
-                            Button::new("dock-zoom-toggle")
-                                .icon(if zoomed {
-                                    IconName::Minimize
-                                } else {
-                                    IconName::Maximize
-                                })
-                                .xsmall()
-                                .ghost()
-                                .tab_stop(false)
-                                .tooltip(if zoomed { "Zoom Out" } else { "Zoom In" })
-                                .on_click(move |_, window, cx| {
-                                    group.toggle_zoom(window, cx);
-                                }),
-                        ),
+                        .xsmall()
+                        .ghost()
+                        .tab_stop(false)
+                        .tooltip(if zoomed { "Zoom Out" } else { "Zoom In" })
+                        .on_click(move |_, window, cx| {
+                            group.toggle_zoom(window, cx);
+                        }),
                 )
-            })
-            .into_any_element()
+                .into_any_element()
+        });
+
+        let mut tab_bar = div()
+            .id("tab-bar")
+            .w_full()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .px(px(6.))
+            .py(px(4.))
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.tokens.tab_bar)
+            .child(
+                BaseTabs::new("tab-bar-tabs")
+                    .track_scroll(&self.scroll)
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(26.))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .overflow_x_scroll()
+                    .children(tabs)
+                    .child(
+                        // Empty space so a panel can be moved past the last tab.
+                        div()
+                            .id("tab-bar-empty-space")
+                            .h(px(26.))
+                            .flex_grow_1()
+                            .min_w_16()
+                            .when(droppable, |this| {
+                                let group = group.clone();
+                                let node = group.node();
+                                this.drag_over::<DragPanel>(|this, _, _, cx| {
+                                    this.bg(cx.theme().tokens.drop_target)
+                                })
+                                .on_drop(
+                                    move |drag: &DragPanel, window, cx| {
+                                        let ix = (drag.source() == node)
+                                            .then_some(tabs_count.saturating_sub(1));
+                                        group.drop_panel(drag.clone(), ix, false, window, cx);
+                                    },
+                                )
+                            }),
+                    ),
+            );
+
+        if let Some(zoom_control) = zoom_control {
+            tab_bar = tab_bar.child(zoom_control);
+        }
+
+        tab_bar.into_any_element()
     }
 
     fn render_active_panel(
