@@ -9,7 +9,7 @@ type ViewId =
   | 'rabbitmq'
   | 'jenkins';
 
-type ResultTab = 'orders' | 'result2' | 'output';
+type ResultTab = 'orders' | 'output';
 type MongoMode = 'find' | 'aggregate';
 type MongoDisplay = 'table' | 'json';
 
@@ -17,6 +17,7 @@ interface WorkbenchState {
   view: ViewId;
   split: 'bottom' | 'right';
   copilotOpen: boolean;
+  sidebarOpen: boolean;
   activeResultTab: ResultTab;
   ordersVisible: number;
   mongoMode: MongoMode;
@@ -29,7 +30,7 @@ interface WorkbenchState {
 
 const VIEW_CRUMBS: Record<ViewId, string> = {
   postgres: 'shop-prod / public.orders',
-  mongodb: 'shop-prod / shop.orders',
+  mongodb: 'mongo-prod / shop.orders',
   terminal: 'prod-cluster · payments',
   er: 'shop-prod / public · schema',
   minio: 'prod-exports / exports/2026/',
@@ -39,16 +40,23 @@ const VIEW_CRUMBS: Record<ViewId, string> = {
   jenkins: 'deploy-pipeline / #418',
 };
 
-const VIEW_STATUS: Record<ViewId, string> = {
-  postgres: 'READ ONLY · shop-prod',
-  mongodb: 'READ ONLY · shop-prod',
-  terminal: 'READ ONLY · prod-cluster',
-  er: 'READ ONLY · shop-prod',
-  minio: 'READ ONLY · prod-exports',
-  mssql: 'READ ONLY · billing-dev',
-  redis: 'READ ONLY · cache-dev',
-  rabbitmq: 'READ ONLY · orders-retry',
-  jenkins: 'READ ONLY · deploy-pipeline',
+const VIEW_PROFILE: Record<ViewId, { name: string; env: 'PROD' | 'DEV' }> = {
+  postgres: { name: 'shop-prod', env: 'PROD' },
+  mongodb: { name: 'mongo-prod', env: 'PROD' },
+  terminal: { name: 'prod-cluster', env: 'PROD' },
+  er: { name: 'shop-prod', env: 'PROD' },
+  minio: { name: 'prod-exports', env: 'PROD' },
+  mssql: { name: 'billing-dev', env: 'DEV' },
+  redis: { name: 'cache-dev', env: 'DEV' },
+  rabbitmq: { name: 'orders-retry', env: 'DEV' },
+  jenkins: { name: 'deploy-pipeline', env: 'DEV' },
+};
+
+const EXTRA_TABS: Partial<Record<ViewId, { label: string; icon: string; crumb: string }>> = {
+  mssql: { label: 'invoices', icon: '/icons/services/mssql.svg', crumb: VIEW_CRUMBS.mssql },
+  redis: { label: 'cache-dev', icon: '/icons/services/redis.svg', crumb: VIEW_CRUMBS.redis },
+  rabbitmq: { label: 'orders-retry', icon: '/icons/services/rabbitmq.svg', crumb: VIEW_CRUMBS.rabbitmq },
+  jenkins: { label: 'deploy-pipeline', icon: '/icons/services/jenkins.svg', crumb: VIEW_CRUMBS.jenkins },
 };
 
 const SQL_VIEWS: ReadonlySet<ViewId> = new Set(['postgres', 'mssql']);
@@ -57,8 +65,9 @@ const state: WorkbenchState = {
   view: 'postgres',
   split: 'bottom',
   copilotOpen: true,
+  sidebarOpen: true,
   activeResultTab: 'orders',
-  ordersVisible: 6,
+  ordersVisible: 100,
   mongoMode: 'find',
   mongoDisplay: 'table',
   mongoVisible: 5,
@@ -82,15 +91,50 @@ function $$<T extends Element = HTMLElement>(selector: string, root: ParentNode 
 /*  View switching                                                            */
 /* -------------------------------------------------------------------------- */
 
-function setActiveView(view: ViewId, crumb?: string): void {
+function updateExtraTab(view: ViewId): void {
+  const extra = $<HTMLButtonElement>('.wb-dock-tab-extra');
+  if (!extra) return;
+  const info = EXTRA_TABS[view];
+  if (!info) {
+    extra.hidden = true;
+    extra.dataset.view = '';
+    return;
+  }
+  extra.hidden = false;
+  extra.dataset.view = view;
+  extra.dataset.crumb = info.crumb;
+  extra.title = info.label;
+  const img = $<HTMLImageElement>('img', extra);
+  if (img) img.src = info.icon;
+  const label = $('.wb-dock-tab-title', extra);
+  if (label) label.textContent = info.label;
+}
+
+function moveDockTabs(view: ViewId): void {
+  const dockTabs = $('.wb-dock-tabs');
+  if (!dockTabs) return;
+  const panel = $(`[data-view-panel="${view}"]`);
+  const host = panel ? $('[data-dock-host]', panel) : null;
+  if (!host) return;
+  if (dockTabs.parentElement === host && host.firstElementChild === dockTabs) return;
+  const hadFocus = dockTabs.contains(document.activeElement);
+  host.insertBefore(dockTabs, host.firstChild);
+  if (hadFocus) {
+    $<HTMLButtonElement>('.wb-dock-tab.is-active', dockTabs)?.focus({ preventScroll: true });
+  }
+}
+
+function setActiveView(view: ViewId): void {
   state.view = view;
+  updateExtraTab(view);
+  moveDockTabs(view);
 
   $$<HTMLElement>('[data-view-panel]').forEach((panel) => {
     panel.classList.toggle('is-active', panel.dataset.viewPanel === view);
   });
 
-  $$<HTMLButtonElement>('.wb-tab').forEach((tab) => {
-    const active = tab.dataset.view === view;
+  $$<HTMLButtonElement>('.wb-dock-tab').forEach((tab) => {
+    const active = !tab.hidden && tab.dataset.view === view;
     tab.classList.toggle('is-active', active);
     tab.setAttribute('aria-selected', active ? 'true' : 'false');
   });
@@ -100,13 +144,21 @@ function setActiveView(view: ViewId, crumb?: string): void {
     conn.classList.toggle('is-active', conn.dataset.view === explorerView);
   });
 
-  const crumbEl = $('[data-wb-breadcrumb]');
-  if (crumbEl) crumbEl.textContent = crumb ?? VIEW_CRUMBS[view];
+  $$<HTMLElement>('.wb-table-row').forEach((row) => {
+    row.classList.remove('is-selected-row');
+  });
 
-  const statusEl = $('[data-wb-status]');
-  if (statusEl) statusEl.textContent = VIEW_STATUS[view];
+  const profile = VIEW_PROFILE[view];
+  const profileEl = $('[data-wb-profile]');
+  if (profileEl) profileEl.textContent = profile.name;
+  const envEl = $('[data-wb-env]');
+  if (envEl) {
+    envEl.textContent = profile.env;
+    envEl.classList.toggle('prod', profile.env === 'PROD');
+    envEl.classList.toggle('dev', profile.env === 'DEV');
+  }
 
-  const splitBtn = $('[data-split-toggle]');
+  const splitBtn = $<HTMLButtonElement>('[data-split-toggle]');
   if (splitBtn) splitBtn.hidden = !SQL_VIEWS.has(view);
 
   if (view === 'er') {
@@ -120,25 +172,39 @@ function setActiveView(view: ViewId, crumb?: string): void {
 }
 
 function initTabs(): void {
-  const tabs = $$<HTMLButtonElement>('.wb-tab');
+  const dockTabs = $$<HTMLButtonElement>('.wb-dock-tab');
 
-  tabs.forEach((tab) => {
+  dockTabs.forEach((tab) => {
     tab.addEventListener('click', () => {
       const view = tab.dataset.view as ViewId | undefined;
-      if (view) setActiveView(view, tab.dataset.crumb);
+      if (view) setActiveView(view);
     });
   });
 
-  tabs.forEach((tab, index) => {
-    tab.addEventListener('keydown', (event) => {
-      if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return;
-      event.preventDefault();
-      const offset = event.key === 'ArrowRight' ? 1 : -1;
-      const next = tabs[(index + offset + tabs.length) % tabs.length];
-      next.focus();
-      const view = next.dataset.view as ViewId | undefined;
-      if (view) setActiveView(view, next.dataset.crumb);
-    });
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return;
+    const visibleTabs = $$<HTMLButtonElement>('.wb-dock-tab').filter((tab) => !tab.hidden);
+    const current = document.activeElement as HTMLElement | null;
+    const index = visibleTabs.findIndex((tab) => tab === current);
+    if (index < 0) return;
+    event.preventDefault();
+    const offset = event.key === 'ArrowRight' ? 1 : -1;
+    const next = visibleTabs[(index + offset + visibleTabs.length) % visibleTabs.length];
+    const view = next.dataset.view as ViewId | undefined;
+    if (view) setActiveView(view);
+    next.focus({ preventScroll: true });
+  });
+}
+
+function initSidebarToggle(): void {
+  const windowEl = $('#wb-window');
+  const toggle = $<HTMLButtonElement>('[data-sidebar-toggle]');
+  if (!windowEl || !toggle) return;
+
+  toggle.addEventListener('click', () => {
+    state.sidebarOpen = !state.sidebarOpen;
+    windowEl.dataset.sidebar = state.sidebarOpen ? 'open' : 'closed';
+    toggle.setAttribute('aria-pressed', state.sidebarOpen ? 'true' : 'false');
   });
 }
 
@@ -150,12 +216,23 @@ function initExplorer(): void {
   const empty = $('[data-explorer-empty]', list);
   const groups = $$<HTMLElement>('[data-group]', list);
   const conns = $$<HTMLButtonElement>('.wb-conn', list);
+  const tableRows = $$<HTMLButtonElement>('.wb-table-row', list);
 
   $$<HTMLButtonElement>('[data-group-toggle]', list).forEach((toggle) => {
     toggle.addEventListener('click', () => {
       const group = toggle.closest<HTMLElement>('[data-group]');
       if (!group) return;
       const collapsed = group.classList.toggle('is-collapsed');
+      toggle.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    });
+  });
+
+  $$<HTMLButtonElement>('[data-tree-toggle]', list).forEach((toggle) => {
+    toggle.addEventListener('click', (event) => {
+      event.stopPropagation();
+      const node = toggle.closest<HTMLElement>('[data-tree-node]');
+      if (!node) return;
+      const collapsed = node.classList.toggle('is-collapsed');
       toggle.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
     });
   });
@@ -170,7 +247,8 @@ function initExplorer(): void {
       $$<HTMLButtonElement>('.wb-conn', group).forEach((conn) => {
         const haystack = `${conn.dataset.search ?? ''} ${conn.textContent ?? ''}`.toLowerCase();
         const match = tokens.length === 0 || tokens.every((token) => haystack.includes(token));
-        conn.hidden = !match;
+        const wrap = conn.closest<HTMLElement>('[data-conn-wrap]') ?? conn;
+        wrap.hidden = !match;
         if (match) {
           groupVisible += 1;
           totalVisible += 1;
@@ -200,7 +278,16 @@ function initExplorer(): void {
     conn.addEventListener('click', () => {
       const view = conn.dataset.view as ViewId | undefined;
       if (!view) return;
-      setActiveView(view, conn.dataset.crumb ?? VIEW_CRUMBS[view]);
+      setActiveView(view);
+    });
+  });
+
+  tableRows.forEach((row) => {
+    row.addEventListener('click', () => {
+      const view = row.dataset.view as ViewId | undefined;
+      if (!view) return;
+      setActiveView(view);
+      row.classList.add('is-selected-row');
     });
   });
 
@@ -210,16 +297,28 @@ function initExplorer(): void {
 function initSplitToggle(): void {
   const windowEl = $('#wb-window');
   const toggle = $<HTMLButtonElement>('[data-split-toggle]');
-  const label = $('[data-split-label]');
   if (!windowEl || !toggle) return;
 
   toggle.addEventListener('click', () => {
     state.split = state.split === 'bottom' ? 'right' : 'bottom';
     windowEl.dataset.split = state.split;
-    if (label) label.textContent = state.split === 'right' ? 'Split: Right' : 'Split: Bottom';
     toggle.setAttribute('aria-pressed', state.split === 'right' ? 'true' : 'false');
     toggle.classList.toggle('is-on', state.split === 'right');
+    const label = state.split === 'right' ? 'Dock results at bottom' : 'Dock results on right';
+    toggle.setAttribute('aria-label', label);
+    toggle.setAttribute('title', label);
   });
+}
+
+function setCopilotOpen(open: boolean): void {
+  state.copilotOpen = open;
+  const body = $('.wb-body');
+  if (body) body.dataset.copilot = open ? 'open' : 'closed';
+  const toggle = $<HTMLButtonElement>('[data-copilot-toggle]');
+  if (toggle) {
+    toggle.setAttribute('aria-pressed', open ? 'true' : 'false');
+    toggle.classList.toggle('is-on', open);
+  }
 }
 
 function initCopilotToggle(): void {
@@ -227,11 +326,110 @@ function initCopilotToggle(): void {
   const toggle = $<HTMLButtonElement>('[data-copilot-toggle]');
   if (!body || !toggle) return;
 
+  toggle.addEventListener('click', () => setCopilotOpen(!state.copilotOpen));
+  $('[data-copilot-close]')?.addEventListener('click', () => setCopilotOpen(false));
+}
+
+function initCopilotScope(): void {
+  const toggle = $<HTMLButtonElement>('[data-sources-toggle]');
+  const pop = $<HTMLElement>('[data-sources-pop]');
+  if (!toggle || !pop) return;
+
+  const rows = $$<HTMLButtonElement>('[data-source-row]', pop);
+  const nameEl = $('[data-sources-name]');
+  const moreEl = $('[data-sources-more]');
+  const iconEl = $<HTMLImageElement>('[data-sources-icon]');
+  const activeName = 'shop-prod';
+
+  const refresh = (): void => {
+    const selected = rows.filter((row) => row.classList.contains('is-checked'));
+    rows.forEach((row) => {
+      const check = $('.wb-source-check', row);
+      if (check) check.textContent = row.classList.contains('is-checked') ? '✓' : '';
+    });
+    const first = selected[0];
+    if (nameEl) nameEl.textContent = first?.dataset.sourceName ?? '0 sources';
+    if (iconEl) iconEl.src = first?.dataset.sourceIcon ?? '/icons/services/postgres.svg';
+    if (moreEl) {
+      moreEl.hidden = selected.length <= 1;
+      moreEl.textContent = selected.length > 1 ? `+${selected.length - 1}` : '';
+    }
+  };
+
   toggle.addEventListener('click', () => {
-    state.copilotOpen = !state.copilotOpen;
-    body.dataset.copilot = state.copilotOpen ? 'open' : 'closed';
-    toggle.setAttribute('aria-pressed', state.copilotOpen ? 'true' : 'false');
-    toggle.classList.toggle('is-on', state.copilotOpen);
+    const open = pop.hidden;
+    pop.hidden = !open;
+    toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+  });
+
+  rows.forEach((row) => {
+    row.addEventListener('click', () => {
+      row.classList.toggle('is-checked');
+      refresh();
+    });
+  });
+
+  $<HTMLButtonElement>('[data-sources-all]', pop)?.addEventListener('click', () => {
+    rows.forEach((row) => row.classList.add('is-checked'));
+    refresh();
+  });
+
+  $<HTMLButtonElement>('[data-sources-active]', pop)?.addEventListener('click', () => {
+    rows.forEach((row) => row.classList.toggle('is-checked', row.dataset.sourceName === activeName));
+    refresh();
+  });
+
+  pop.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') {
+      pop.hidden = true;
+      toggle.setAttribute('aria-expanded', 'false');
+      toggle.focus();
+    }
+  });
+
+  refresh();
+}
+
+function initCopilotComposer(): void {
+  const input = $<HTMLInputElement>('[data-copilot-input]');
+  const send = $<HTMLButtonElement>('[data-copilot-send]');
+  const scroll = $<HTMLElement>('[data-copilot-scroll]');
+  const newChat = $<HTMLButtonElement>('[data-copilot-new-chat]');
+  if (!input || !send || !scroll) return;
+
+  const sendPrompt = (): void => {
+    const text = input.value.trim();
+    if (!text) return;
+    input.value = '';
+
+    const user = document.createElement('div');
+    user.className = 'wb-chat-user wb-chat-dynamic';
+    const bubble = document.createElement('p');
+    bubble.textContent = text;
+    user.appendChild(bubble);
+    scroll.appendChild(user);
+
+    const reply = document.createElement('div');
+    reply.className = 'wb-chat-assistant wb-chat-dynamic';
+    const note = document.createElement('p');
+    note.textContent =
+      'This browser demo is read-only — connect an OpenAI-compatible endpoint in the desktop app to run live Copilot tools.';
+    reply.appendChild(note);
+    scroll.appendChild(reply);
+    scroll.scrollTop = scroll.scrollHeight;
+  };
+
+  send.addEventListener('click', sendPrompt);
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      sendPrompt();
+    }
+  });
+  newChat?.addEventListener('click', () => {
+    scroll.querySelectorAll('.wb-chat-dynamic').forEach((node) => node.remove());
+    scroll.scrollTo({ top: 0, behavior: 'smooth' });
+    input.focus();
   });
 }
 
@@ -243,10 +441,11 @@ function initPostgres(): void {
   const resultIsland = $('[data-result-island]');
   const runBtn = $<HTMLButtonElement>('[data-run-query]');
   const runLabel = $('[data-run-label]');
-  const runTime = $('[data-run-time]');
   const resultStatus = $('[data-result-status]');
+  const rowsPill = $('[data-result-rows-pill]');
   const whereInput = $<HTMLInputElement>('[data-where-input]');
-  const whereCount = $('[data-where-count]');
+  const whereClear = $<HTMLButtonElement>('[data-where-clear]');
+  const whereApply = $<HTMLButtonElement>('[data-where-apply]');
   const ordersEmpty = $('[data-orders-empty]');
   const rows = $$<HTMLTableRowElement>('.wb-order-row');
   const resultTabs = $$<HTMLButtonElement>('[data-result-tab]');
@@ -255,37 +454,73 @@ function initPostgres(): void {
   let running = false;
 
   const updateResultStatus = (): void => {
-    if (!resultStatus) return;
     if (state.activeResultTab === 'orders') {
       const count = state.ordersVisible;
-      resultStatus.textContent = `${count} ${count === 1 ? 'row' : 'rows'} · 14 ms`;
-    } else if (state.activeResultTab === 'result2') {
-      resultStatus.textContent = '2 groups · 14 ms';
+      const label = `${count} ${count === 1 ? 'row' : 'rows'}`;
+      if (resultStatus) resultStatus.textContent = `${label} · 14 ms`;
+      if (rowsPill) {
+        rowsPill.hidden = false;
+        rowsPill.textContent = label;
+      }
     } else {
-      resultStatus.textContent = 'Query OK · 14 ms';
+      if (resultStatus) resultStatus.textContent = 'Query OK · 14 ms';
+      if (rowsPill) rowsPill.hidden = true;
     }
+  };
+
+  const matchRow = (row: HTMLTableRowElement, raw: string): boolean => {
+    const conditions = Array.from(
+      raw.matchAll(/([a-z_][a-z0-9_]*)\s*(=|!=|>=|<=|>|<)\s*'?([^'\s]+)'?/gi),
+    );
+    if (conditions.length === 0) {
+      return (row.textContent ?? '').toLowerCase().includes(raw);
+    }
+    return conditions.every((match) => {
+      const column = (match[1] ?? '').toLowerCase();
+      const op = match[2] ?? '=';
+      const wanted = (match[3] ?? '').toLowerCase();
+      let actual = '';
+      let actualNumber = Number.NaN;
+      let wantedNumber = Number.NaN;
+      switch (column) {
+        case 'id':
+          actual = (row.dataset.id ?? '').toLowerCase();
+          break;
+        case 'customer_id':
+        case 'customer':
+          actual = (row.dataset.customerId ?? '').toLowerCase();
+          break;
+        case 'status':
+          actual = (row.dataset.status ?? '').toLowerCase();
+          break;
+        case 'total_cents':
+          actual = row.dataset.totalCents ?? '';
+          actualNumber = Number(actual);
+          wantedNumber = Number(wanted.replace(/[^0-9.-]/g, ''));
+          break;
+        default:
+          actual = (row.textContent ?? '').toLowerCase();
+          break;
+      }
+      if (op === '>') return actualNumber > wantedNumber;
+      if (op === '<') return actualNumber < wantedNumber;
+      if (op === '>=') return actualNumber >= wantedNumber;
+      if (op === '<=') return actualNumber <= wantedNumber;
+      if (op === '!=') return !actual.includes(wanted);
+      return actual.includes(wanted);
+    });
   };
 
   const applyWhereFilter = (): void => {
     const raw = (whereInput?.value ?? '').trim().toLowerCase();
-    const statusEquals = raw.match(/status\s*=\s*['"]?([a-z0-9_-]+)['"]?/);
-    const wantedStatus = statusEquals ? statusEquals[1] : null;
     let visible = 0;
-
     rows.forEach((row) => {
-      const status = (row.dataset.status ?? '').toLowerCase();
-      const text = (row.textContent ?? '').toLowerCase();
-      let match = true;
-      if (raw) {
-        match = wantedStatus ? status === wantedStatus : text.includes(raw);
-      }
+      const match = !raw || matchRow(row, raw);
       row.hidden = !match;
       if (match) visible += 1;
     });
-
-    state.ordersVisible = visible;
+    state.ordersVisible = raw ? visible : 100;
     if (ordersEmpty) ordersEmpty.hidden = visible !== 0;
-    if (whereCount) whereCount.textContent = `${visible} ${visible === 1 ? 'row' : 'rows'}`;
     updateResultStatus();
   };
 
@@ -295,26 +530,39 @@ function initPostgres(): void {
       whereInput.value = '';
       applyWhereFilter();
     }
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      applyWhereFilter();
+    }
   });
+  whereClear?.addEventListener('click', () => {
+    if (whereInput) whereInput.value = '';
+    applyWhereFilter();
+    whereInput?.focus();
+  });
+  whereApply?.addEventListener('click', () => {
+    applyWhereFilter();
+    whereInput?.focus();
+  });
+
+  const activateResultTab = (name: ResultTab): void => {
+    state.activeResultTab = name;
+    resultTabs.forEach((tab) => {
+      const active = tab.dataset.resultTab === name;
+      tab.classList.toggle('is-active', active);
+      tab.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+    const scope = resultIsland ?? document;
+    $$<HTMLElement>('[data-result-pane]', scope).forEach((pane) => {
+      pane.hidden = pane.dataset.resultPane !== name;
+    });
+    updateResultStatus();
+  };
 
   resultTabs.forEach((tab) => {
     tab.addEventListener('click', () => {
       const name = tab.dataset.resultTab as ResultTab | undefined;
-      if (!name) return;
-      state.activeResultTab = name;
-
-      resultTabs.forEach((other) => {
-        const active = other === tab;
-        other.classList.toggle('is-active', active);
-        other.setAttribute('aria-selected', active ? 'true' : 'false');
-      });
-
-      const scope = resultIsland ?? document;
-      $$<HTMLElement>('[data-result-pane]', scope).forEach((pane) => {
-        pane.hidden = pane.dataset.resultPane !== name;
-      });
-
-      updateResultStatus();
+      if (name) activateResultTab(name);
     });
   });
 
@@ -326,13 +574,13 @@ function initPostgres(): void {
 
     runBtn?.classList.add('is-running');
     if (runLabel) runLabel.textContent = 'Running…';
-    if (runTime) runTime.textContent = 'Running…';
 
     runTimer = window.setTimeout(() => {
       running = false;
       runBtn?.classList.remove('is-running');
-      if (runLabel) runLabel.textContent = 'Run Query';
-      if (runTime) runTime.textContent = '14 ms';
+      if (runLabel) runLabel.textContent = 'Run';
+
+      if (state.activeResultTab !== 'orders') activateResultTab('orders');
 
       if (resultIsland) {
         resultIsland.classList.remove('is-flashing');
@@ -824,16 +1072,19 @@ function initS3(): void {
 
 function initWorkbench(): void {
   if (!$('#wb-window')) return;
+  initSidebarToggle();
   initTabs();
   initExplorer();
   initSplitToggle();
   initCopilotToggle();
+  initCopilotScope();
+  initCopilotComposer();
   initPostgres();
   initMongo();
   initTerminal();
   initEr();
   initS3();
-  setActiveView('postgres', VIEW_CRUMBS.postgres);
+  setActiveView('postgres');
 }
 
 if (document.readyState === 'loading') {
