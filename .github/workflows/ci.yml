@@ -5,10 +5,16 @@ on:
     branches:
       - main
       - develop
+    paths-ignore:
+      - "website/**"
+      - "**/*.md"
   pull_request:
     branches:
       - main
       - develop
+    paths-ignore:
+      - "website/**"
+      - "**/*.md"
 
 permissions:
   contents: read
@@ -16,6 +22,12 @@ permissions:
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
   check-linux:
