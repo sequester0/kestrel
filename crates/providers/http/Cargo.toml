@@ -1,0 +1,16 @@
+[package]
+name = "kestrel-provider-http"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kestrel-core.workspace = true
+# TLS rule: rustls with the ring backend. Never bump to reqwest 0.13, which pulls aws-lc-rs, and
+# never re-declare reqwest features in provider crates: they depend on this crate and use the
+# re-exported `reqwest` module instead.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json", "cookies"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+uuid.workspace = true

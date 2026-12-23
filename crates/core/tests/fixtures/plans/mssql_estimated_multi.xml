@@ -1,0 +1,24 @@
+<ShowPlanXML xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan">
+  <BatchSequence>
+    <Batch>
+      <Statements>
+        <StmtSimple StatementText="SELECT * FROM dbo.Orders WHERE CustomerID = @id" StatementSubTreeCost="1.5">
+          <QueryPlan>
+            <RelOp NodeId="0" PhysicalOp="Index Scan" LogicalOp="Index Scan" EstimateRows="1" EstimateRebinds="0" EstimateRewinds="0" EstimatedTotalSubtreeCost="1.5" Parallel="0">
+              <IndexScan>
+                <Object Database="[SalesDb]" Schema="[dbo]" Table="[Orders]" Index="[IX_Orders_Customer]" />
+                <Predicate><ScalarOperator ScalarString="[CustomerID]=@id" /></Predicate>
+              </IndexScan>
+            </RelOp>
+          </QueryPlan>
+        </StmtSimple>
+        <StmtSimple StatementText="SET NOCOUNT ON" StatementSubTreeCost="0.001" />
+        <StmtSimple StatementText="SELECT 1 AS value" StatementSubTreeCost="0.25">
+          <QueryPlan>
+            <RelOp NodeId="0" PhysicalOp="Constant Scan" LogicalOp="Constant Scan" EstimateRows="1" EstimateRebinds="0" EstimateRewinds="0" EstimatedTotalSubtreeCost="0.25" Parallel="0" />
+          </QueryPlan>
+        </StmtSimple>
+      </Statements>
+    </Batch>
+  </BatchSequence>
+</ShowPlanXML>

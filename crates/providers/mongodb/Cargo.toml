@@ -1,0 +1,23 @@
+[package]
+name = "kestrel-provider-mongodb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kestrel-core.workspace = true
+async-trait.workspace = true
+tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
+serde.workspace = true
+serde_json.workspace = true
+futures-util.workspace = true
+tracing.workspace = true
+tokio-util.workspace = true
+uuid.workspace = true
+
+# PIN: 3.11.0 moved `rustls-tls` to aws-lc-rs, which check-tls-deps.sh bans.
+mongodb = { version = "=3.10.2", default-features = false, features = ["compat-3-0-0", "rustls-tls", "dns-resolver"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+uuid.workspace = true

@@ -1,0 +1,20 @@
+# cargo-deny configuration for Kestrel.
+#
+# TLS policy: Kestrel uses rustls with the ring backend for every provider. Linking OpenSSL,
+# native-tls or AWS-LC would add a second TLS stack (and a system dependency) to the binary, so the
+# banned crates below must never enter the dependency graph. `scripts/check-tls-deps.sh` enforces
+# the same list without requiring cargo-deny to be installed.
+#
+# Run with: cargo deny check     (or: cargo deny check bans)
+
+[bans]
+# Duplicate crate versions are common in a GPUI application; warn instead of failing.
+multiple-versions = "warn"
+
+deny = [
+    { name = "openssl-sys" },
+    { name = "openssl" },
+    { name = "native-tls" },
+    { name = "aws-lc-sys" },
+    { name = "aws-lc-rs" },
+]

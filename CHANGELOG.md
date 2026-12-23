@@ -1,0 +1,30 @@
+# Changelog
+
+All notable changes to Kestrel are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-23
+
+### Added
+
+- Native GPU-accelerated desktop client built with Rust and GPUI, with Dark and Light Islands themes.
+- PostgreSQL support: SQL console, multi-result tabs, WHERE filter, foreign-key navigation, ER diagrams, row counts, roles/grants DDL, and tablespaces.
+- SQL Server / MSSQL support: SQL console, Windows Auth and SQL Auth, ER diagrams, row counts, server/database principals, and linked servers.
+- MongoDB support: find and aggregation pipelines, table and Extended JSON views, document CRUD, Atlas SRV, and replica sets.
+- Redis support: key browser, scanner, inspector, and command runner.
+- RabbitMQ support: queues, exchanges, bindings, and message peek/publish.
+- Kubernetes support: resource browser, live pod logs, embedded ConPTY/PTY terminal with isolated `KUBECONFIG`, and external terminal launcher.
+- MinIO / S3 support: bucket/prefix browser, instant filter, preview with zoom/pan, and upload/download.
+- Jenkins support: jobs, build history, and live build console logs.
+- Safety controls: OS keyring secret storage, Read-Only mode, and Production write confirmation guardrails.
+- One-click connection import from DataGrip (`dataSources.xml` / clipboard) and DBeaver (`.dbp` / local workspace).
+- Optional Kestrel Copilot: read-only cross-datasource AI assistant with secret redaction and Production approval gates.
+- Pure `rustls` + `ring` TLS stack with a dependency guard script and CI enforcement.
+- Offline demo mode (`--demo` and `KESTREL_DEMO_VIEW`) with sample data for every supported service.
+
+[Unreleased]: https://github.com/sequester0/kestrel/compare/v0.1.0...main
+[0.1.0]: https://github.com/sequester0/kestrel/releases/tag/v0.1.0

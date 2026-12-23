@@ -1,0 +1,10031 @@
+//! Main application shell: title bar, object explorer, dock area and status bar.
+//!
+//! The workspace owns the shared [`ConnectionManager`] so the explorer and every SQL console see
+//! the same sessions: closing a console tab releases its lease, closing the explorer window only
+//! hides it, and quitting the app disconnects every live session once.
+
+use std::collections::HashMap;
+use std::future::{Future, poll_fn};
+use std::pin::pin;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::Poll;
+use std::time::Duration;
+
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
+use gpui_kit::component::dock::{
+    BasePanelView, DockArea, DockEvent, DockLayout, DockPlacement, NodeId, PaneRef, PanelId,
+    panel_handle,
+};
+use gpui_kit::component::menu::DropdownMenu as _;
+use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel, v_resizable};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, StyledExt as _, TitleBar,
+    WindowExt as _, h_flex, v_flex,
+};
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use kestrel_core::{
+    AgentFocus, AuthMethod, CollectionType, ConnectionProfile, CoreResult, DiagramScope,
+    Environment, LogTarget, ProviderRegistry, ResourceKind, ResourceRef, ServiceKind, ShellContext,
+    TableRef,
+};
+use kestrel_terminal::{prepare_external_shell, sweep_stale_sessions};
+use uuid::Uuid;
+
+use crate::NewQueryConsole;
+use crate::connections::{ConnectionEvent, ConnectionManager};
+use crate::consoles::ConsoleRegistry;
+use crate::copilot::{CopilotEvent, CopilotPanel};
+use crate::dialogs;
+use crate::env_style;
+use crate::explorer::{ExplorerEvent, ObjectExplorer};
+use crate::icons::{Lucide, brand};
+use crate::islands;
+use crate::panels::sql_panel::{SqlPanel, SqlResultIslandView};
+use crate::panels::{
+    BucketPanel, BucketPanelEvent, CiCdPanel, CiCdPanelEvent, ConnectionPanel,
+    ConnectionPanelEvent, DiagramPanel, DiagramPanelEvent, K8sTerminalEvent, K8sTerminalPanel,
+    KvPanel, KvPanelEvent, LogPanel, LogPanelEvent, LogSource, MongoPanel, MongoPanelEvent,
+    QueuePanel, QueuePanelEvent, ResourcePanel, ResourcePanelEvent, SqlPanelEvent,
+    TerminalServices, WelcomePanel,
+};
+use crate::runtime;
+use crate::service_menu;
+use crate::session::{
+    LoadOutcome, OpenedTableSource, ResultSplitOrientation, SESSION_VERSION, SavedCopilot,
+    SavedSidebar, SavedTab, SavedWindow, SessionStore, SharedSessionStore, WorkspaceSession,
+    restore_plan,
+};
+use crate::state::{AppServices, ProfilesEvent, ProfilesModel, StatusMessage};
+use crate::status_bar::StatusBarView;
+use crate::theme;
+
+gpui_kit::actions!(
+    kestrel,
+    [NewConnection, ToggleTheme, ToggleSidebar, ToggleCopilot]
+);
+
+/// Default width of the object explorer sidebar.
+const SIDEBAR_DEFAULT_WIDTH: Pixels = px(272.);
+
+/// Lower bound the explorer can be dragged to.
+const SIDEBAR_MIN_WIDTH: Pixels = px(80.);
+
+/// Upper bound the explorer can be dragged to.
+const SIDEBAR_MAX_WIDTH: Pixels = px(700.);
+
+/// Width of the icon rail shown while the explorer is collapsed.
+const SIDEBAR_RAIL_WIDTH: Pixels = px(40.);
+
+/// Default width of the right-side Copilot island.
+const COPILOT_DEFAULT_WIDTH: Pixels = px(400.);
+
+/// Lower bound the Copilot island can be dragged to.
+const COPILOT_MIN_WIDTH: Pixels = px(280.);
+
+/// Upper bound the Copilot island can be dragged to.
+const COPILOT_MAX_WIDTH: Pixels = px(700.);
+
+/// Duration of the explorer sidebar collapse/expand width animation.
+const SIDEBAR_TOGGLE_ANIMATION: Duration = Duration::from_millis(200);
+
+/// Duration of the Copilot island open/close width animation.
+const COPILOT_TOGGLE_ANIMATION: Duration = Duration::from_millis(200);
+
+/// How long quitting waits for the live sessions to disconnect before the I/O runtime is shut
+/// down. A provider that cannot close within this window is abandoned to the runtime shutdown.
+const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Quiet period after a workspace change before the session snapshot is written in the background.
+const SESSION_SAVE_DEBOUNCE: Duration = Duration::from_millis(750);
+
+/// Direction of the in-flight Copilot island width animation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopilotAnim {
+    /// Sliding the Copilot island in from zero width to `copilot_width`.
+    Opening,
+    /// Sliding the Copilot island out from `copilot_width` to zero width.
+    Closing,
+}
+
+/// Lifecycle of workspace session persistence for this view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionPhase {
+    /// No session store is installed, or the saved document is from a newer version or unreadable.
+    Disabled,
+    /// Profiles and the saved session are still loading; nothing may be written yet.
+    Waiting,
+    /// Restore finished; layout and panel changes are persisted.
+    Active,
+}
+
+/// Clamps a persisted or dragged sidebar width to the supported range.
+fn clamp_sidebar_width(width: Pixels) -> Pixels {
+    let raw = width.as_f32();
+    if !raw.is_finite() {
+        return SIDEBAR_DEFAULT_WIDTH;
+    }
+    px(raw.clamp(SIDEBAR_MIN_WIDTH.as_f32(), SIDEBAR_MAX_WIDTH.as_f32()))
+}
+
+/// Clamps a persisted or dragged Copilot island width to the supported range.
+fn clamp_copilot_width(width: Pixels) -> Pixels {
+    let raw = width.as_f32();
+    if !raw.is_finite() {
+        return COPILOT_DEFAULT_WIDTH;
+    }
+    px(raw.clamp(COPILOT_MIN_WIDTH.as_f32(), COPILOT_MAX_WIDTH.as_f32()))
+}
+
+/// Awaits `work` unless `deadline` completes first.
+///
+/// The future is dropped when the deadline wins, which only stops the waiting: the disconnects
+/// themselves keep running on the I/O runtime until it is shut down.
+async fn wait_until(work: impl Future<Output = ()>, deadline: gpui_kit::Task<()>) {
+    let mut work = pin!(work);
+    let mut deadline = pin!(deadline);
+    poll_fn(move |cx| {
+        if work.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(());
+        }
+        deadline.as_mut().poll(cx).map(|()| ())
+    })
+    .await;
+}
+
+/// Whether a service kind is served by the SQL console rather than the generic summary panel.
+pub fn is_sql_kind(kind: ServiceKind) -> bool {
+    matches!(kind, ServiceKind::Postgres | ServiceKind::Mssql)
+}
+
+/// Which panel flavor serves one service kind when its provider is registered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelFlavor {
+    /// Read-only summary panel.
+    Generic,
+    /// SQL console.
+    Sql,
+    /// Key/value browser.
+    Kv,
+    /// Queue and exchange browser.
+    Queue,
+    /// Object storage browser.
+    Bucket,
+    /// CI/CD job browser.
+    CiCd,
+    /// MongoDB collection browser.
+    Document,
+}
+
+/// Panel flavor for `kind`, falling back to the generic panel without a provider.
+///
+/// Keeping this decision in one pure function means an unregistered Redis/RabbitMQ/MinIO/Jenkins
+/// provider cannot open a domain panel whose capability calls would immediately fail.
+pub(crate) fn panel_flavor_for(kind: ServiceKind, provider_registered: bool) -> PanelFlavor {
+    if !provider_registered {
+        return PanelFlavor::Generic;
+    }
+    match kind {
+        ServiceKind::Postgres | ServiceKind::Mssql => PanelFlavor::Sql,
+        ServiceKind::Redis => PanelFlavor::Kv,
+        ServiceKind::RabbitMq => PanelFlavor::Queue,
+        ServiceKind::Minio => PanelFlavor::Bucket,
+        ServiceKind::Jenkins => PanelFlavor::CiCd,
+        ServiceKind::MongoDb => PanelFlavor::Document,
+        ServiceKind::Kubernetes => PanelFlavor::Generic,
+    }
+}
+
+/// Panel flavor serving `profile` with the providers registered in the application.
+fn panel_flavor(profile: &ConnectionProfile, providers: &ProviderRegistry) -> PanelFlavor {
+    panel_flavor_for(profile.kind, providers.supports(profile.kind))
+}
+
+/// What explorer inspection of one resource should do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResourceRoute {
+    /// Focus the key/value browser on one Redis database index.
+    KvDatabase(u32),
+    /// Focus the queue browser on one virtual host.
+    QueueVHost(String),
+    /// Focus the bucket browser on one bucket.
+    Bucket(String),
+    /// Focus the CI/CD browser on one job, as a full folder path.
+    CiCdJob(String),
+    /// Open the YAML / Describe resource viewer.
+    Resource,
+}
+
+/// Routes inspection of `reference` for a connection served by `flavor`.
+///
+/// Only provider-specific resource labels are routed to a domain panel; anything else (every
+/// Kubernetes kind, and labels a future provider introduces) keeps the generic resource viewer.
+pub fn route_resource(flavor: PanelFlavor, reference: &ResourceRef) -> ResourceRoute {
+    let ResourceKind::Other(label) = &reference.kind else {
+        return ResourceRoute::Resource;
+    };
+    match (flavor, label.as_str()) {
+        (PanelFlavor::Kv, "Database") => {
+            // The Redis explorer lists logical databases as `db0`, `db1`, ... .
+            let name = reference.name.trim();
+            let index = name
+                .strip_prefix("db")
+                .unwrap_or(name)
+                .parse::<u32>()
+                .unwrap_or(0);
+            ResourceRoute::KvDatabase(index)
+        }
+        (PanelFlavor::Queue, "VHost") => {
+            let vhost = reference.name.trim();
+            ResourceRoute::QueueVHost(if vhost.is_empty() {
+                "/".to_string()
+            } else {
+                vhost.to_string()
+            })
+        }
+        (PanelFlavor::Bucket, "Bucket") => ResourceRoute::Bucket(reference.name.clone()),
+        (PanelFlavor::CiCd, "Job") => {
+            let job = match &reference.namespace {
+                Some(namespace) if !namespace.trim().is_empty() => {
+                    format!("{}/{}", namespace.trim(), reference.name.trim())
+                }
+                _ => reference.name.clone(),
+            };
+            ResourceRoute::CiCdJob(job)
+        }
+        _ => ResourceRoute::Resource,
+    }
+}
+
+/// Whether two snapshots of the same profile describe a different live session.
+///
+/// Presentation fields (name, environment, tags) never force a reconnect; only the values the
+/// provider was configured with do.
+fn connection_parameters_changed(left: &ConnectionProfile, right: &ConnectionProfile) -> bool {
+    left.kind != right.kind
+        || left.host != right.host
+        || left.port != right.port
+        || left.database != right.database
+        || left.auth_source != right.auth_source
+        || left.auth != right.auth
+        || left.tls != right.tls
+        || left.read_only != right.read_only
+}
+
+/// Stable map key of one log target.
+fn log_key(connection_id: Uuid, target: &LogTarget) -> String {
+    format!(
+        "{connection_id}|{}|{}|{}|{}",
+        target
+            .kind
+            .as_ref()
+            .map(ResourceKind::label)
+            .unwrap_or_default(),
+        target.namespace.as_deref().unwrap_or_default(),
+        target.name,
+        target.container.as_deref().unwrap_or_default()
+    )
+}
+
+/// Stable map key of one MongoDB collection tab: connection, database and collection.
+fn mongo_key(connection_id: Uuid, database: Option<&str>, collection: Option<&str>) -> String {
+    format!(
+        "{connection_id}|{}|{}",
+        database.unwrap_or_default(),
+        collection.unwrap_or_default()
+    )
+}
+
+/// Maps a MongoDB collection kind from the explorer onto its core enum.
+fn collection_type_from_kind(kind: &str) -> CollectionType {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "collection" => CollectionType::Collection,
+        "view" => CollectionType::View,
+        "timeseries" | "time_series" => CollectionType::TimeSeries,
+        other => CollectionType::Other(other.to_string()),
+    }
+}
+
+/// Stable map key of one ER diagram tab: connection, database and scope.
+fn diagram_key(connection_id: Uuid, database: Option<&str>, scope: &DiagramScope) -> String {
+    let database = database.unwrap_or_default();
+    let scope_key = match scope {
+        DiagramScope::Database => "database".to_string(),
+        DiagramScope::Schema(schema) => format!("schema:{schema}"),
+        DiagramScope::Table(table) => format!("table:{}::{}", table.schema, table.name),
+        DiagramScope::Tables(ids) => {
+            let mut ids = ids.clone();
+            ids.sort();
+            ids.dedup();
+            let mut key = String::from("tables:");
+            for table in &ids {
+                key.push_str(&table.schema.len().to_string());
+                key.push(':');
+                key.push_str(&table.schema);
+                key.push_str(&table.name.len().to_string());
+                key.push(':');
+                key.push_str(&table.name);
+            }
+            key
+        }
+    };
+    format!("{connection_id}|{}:{database}|{scope_key}", database.len())
+}
+
+/// Stable map key of one inspected resource.
+fn resource_key(connection_id: Uuid, reference: &ResourceRef) -> String {
+    format!(
+        "{connection_id}|{}|{}|{}",
+        reference.kind.label(),
+        reference.namespace.as_deref().unwrap_or_default(),
+        reference.name
+    )
+}
+
+/// Tab group currently holding `panel_id`, wherever the dock places it.
+fn panel_group(area: &DockArea, panel_id: PanelId) -> Option<NodeId> {
+    [
+        DockPlacement::Center,
+        DockPlacement::Left,
+        DockPlacement::Right,
+        DockPlacement::Bottom,
+    ]
+    .into_iter()
+    .filter_map(|placement| area.layout(placement))
+    .find_map(|tree| tree.find_panel_node(panel_id))
+}
+
+/// First tab group in the center region, which is where a new panel would merge.
+fn center_merge_group(area: &DockArea) -> Option<NodeId> {
+    let tree = area.layout(DockPlacement::Center)?;
+    let mut found = None;
+    tree.root().walk(&mut |node| {
+        if found.is_none() && matches!(node.kind(), PaneRef::Tabs { .. }) {
+            found = Some(node.id());
+        }
+    });
+    found
+}
+
+/// One open non-SQL connection tab, in whichever panel flavour its service kind needs.
+enum OpenPanel {
+    /// Read-only summary panel for non-SQL services without a domain panel.
+    Generic(Entity<ConnectionPanel>),
+    /// Key/value browser for Redis.
+    Kv(Entity<KvPanel>),
+    /// Queue and exchange browser for RabbitMQ.
+    Queue(Entity<QueuePanel>),
+    /// Object storage browser for MinIO.
+    Bucket(Entity<BucketPanel>),
+    /// CI/CD job browser for Jenkins.
+    CiCd(Entity<CiCdPanel>),
+    /// Live log stream of one pod, deployment or build target.
+    Log(Entity<LogPanel>),
+    /// YAML / Describe viewer of one cluster resource.
+    Resource(Entity<ResourcePanel>),
+    /// Interactive ER diagram tab.
+    Diagram(Entity<DiagramPanel>),
+    /// MongoDB collection browser tab.
+    Mongo(Entity<MongoPanel>),
+    /// Embedded Kubernetes terminal tab.
+    Terminal(Entity<K8sTerminalPanel>),
+}
+
+impl OpenPanel {
+    fn entity_id(&self) -> EntityId {
+        match self {
+            Self::Generic(panel) => panel.entity_id(),
+            Self::Kv(panel) => panel.entity_id(),
+            Self::Queue(panel) => panel.entity_id(),
+            Self::Bucket(panel) => panel.entity_id(),
+            Self::CiCd(panel) => panel.entity_id(),
+            Self::Log(panel) => panel.entity_id(),
+            Self::Resource(panel) => panel.entity_id(),
+            Self::Diagram(panel) => panel.entity_id(),
+            Self::Mongo(panel) => panel.entity_id(),
+            Self::Terminal(panel) => panel.entity_id(),
+        }
+    }
+
+    fn panel_view(&self) -> Arc<dyn BasePanelView> {
+        match self {
+            Self::Generic(panel) => panel_handle(panel.clone()),
+            Self::Kv(panel) => panel_handle(panel.clone()),
+            Self::Queue(panel) => panel_handle(panel.clone()),
+            Self::Bucket(panel) => panel_handle(panel.clone()),
+            Self::CiCd(panel) => panel_handle(panel.clone()),
+            Self::Log(panel) => panel_handle(panel.clone()),
+            Self::Resource(panel) => panel_handle(panel.clone()),
+            Self::Diagram(panel) => panel_handle(panel.clone()),
+            Self::Mongo(panel) => panel_handle(panel.clone()),
+            Self::Terminal(panel) => panel_handle(panel.clone()),
+        }
+    }
+
+    /// Flavor of a connection tab; log, resource and diagram viewers are not connection tabs.
+    fn flavor(&self) -> Option<PanelFlavor> {
+        match self {
+            Self::Generic(_) => Some(PanelFlavor::Generic),
+            Self::Kv(_) => Some(PanelFlavor::Kv),
+            Self::Queue(_) => Some(PanelFlavor::Queue),
+            Self::Bucket(_) => Some(PanelFlavor::Bucket),
+            Self::CiCd(_) => Some(PanelFlavor::CiCd),
+            Self::Mongo(_) => Some(PanelFlavor::Document),
+            Self::Log(_) | Self::Resource(_) | Self::Diagram(_) | Self::Terminal(_) => None,
+        }
+    }
+}
+
+/// An open panel together with the subscription that drops it from the map when it closes.
+///
+/// Keeping the subscription next to the panel means closing a tab also unsubscribes from it,
+/// instead of leaking one subscription per panel for the lifetime of the workspace.
+struct OpenTab {
+    panel: OpenPanel,
+    _subscription: Option<Subscription>,
+}
+
+impl OpenTab {
+    fn panel_id(&self) -> PanelId {
+        PanelId::from(self.panel.entity_id())
+    }
+}
+
+/// One open SQL console together with the subscription that forgets it when it closes.
+struct ConsoleTab {
+    panel: Entity<SqlPanel>,
+    panel_id: PanelId,
+    result_view: Entity<SqlResultIslandView>,
+    _subscription: Subscription,
+}
+
+/// A connection and optional query that the visual verification mode should open on startup.
+#[derive(Debug, Clone)]
+struct DemoRequest {
+    connection_name: String,
+    sql: Option<String>,
+    mongo_collection: Option<(String, String)>,
+}
+
+/// A demo log panel that still has to wait for its connection.
+#[derive(Debug, Clone)]
+struct DemoLogRequest {
+    connection_name: String,
+    namespace: String,
+    pod_name: String,
+    focus: bool,
+}
+
+/// A demo Kubernetes terminal tab that waits for its connection profile to load.
+#[derive(Debug, Clone)]
+struct DemoTerminalRequest {
+    connection_name: String,
+    namespace: Option<String>,
+}
+
+/// What a confirmed production-gated terminal action should do.
+#[derive(Clone)]
+enum TerminalAction {
+    /// Open a new embedded terminal tab.
+    Embedded,
+    /// Launch a detached external terminal window.
+    External,
+    /// Restart the shell inside an existing terminal panel after the gate passes.
+    Restart(Entity<K8sTerminalPanel>),
+}
+
+/// Formats a routine-definition fetch failure as SQL comments so it can sit in a console.
+fn routine_definition_error_comment(error: &str) -> String {
+    let mut comment = String::from("-- Failed to load routine definition:");
+    for line in error.lines() {
+        comment.push_str("\n-- ");
+        comment.push_str(line);
+    }
+    comment
+}
+
+/// The root view of the main window.
+pub struct WorkspaceView {
+    profiles: Entity<ProfilesModel>,
+    connections: Entity<ConnectionManager>,
+    explorer: Entity<ObjectExplorer>,
+    status_bar: Entity<StatusBarView>,
+    welcome: Entity<WelcomePanel>,
+    dock_area: Entity<DockArea>,
+    /// Open SQL consoles with per-connection ordinals and MRU ordering.
+    consoles: ConsoleRegistry<ConsoleTab>,
+    connection_panels: HashMap<Uuid, OpenTab>,
+    /// MongoDB collection tabs keyed by connection, database and collection.
+    mongo_panels: HashMap<String, OpenTab>,
+    /// Log tabs keyed by connection, target and container.
+    log_panels: HashMap<String, OpenTab>,
+    /// Resource viewer tabs keyed by connection and resource reference.
+    resource_panels: HashMap<String, OpenTab>,
+    /// ER diagram tabs keyed by connection, database and diagram scope.
+    diagram_panels: HashMap<String, OpenTab>,
+    /// Embedded Kubernetes terminal tabs, keyed by the terminal panel entity id.
+    terminal_panels: HashMap<EntityId, OpenTab>,
+    /// Monotonic restart generation per terminal panel, used to discard stale async restarts.
+    terminal_restart_generations: HashMap<EntityId, u64>,
+    /// Last profile snapshot the panel sync saw, used to detect deletions and edits.
+    known_profiles: HashMap<Uuid, ConnectionProfile>,
+    sidebar_collapsed: bool,
+    sidebar_width: Pixels,
+    sidebar_state: Entity<ResizableState>,
+    /// Incremented on every user-triggered sidebar toggle to key one-shot width animations.
+    sidebar_anim_seq: u64,
+    /// True while the explorer is animating from the collapsed rail back to `sidebar_width`.
+    sidebar_animating_expand: bool,
+    copilot: Entity<CopilotPanel>,
+    copilot_open: bool,
+    copilot_width: Pixels,
+    copilot_state: Entity<ResizableState>,
+    /// Incremented on every Copilot toggle to key one-shot width animations and invalidate stale
+    /// animation completion timers.
+    copilot_anim_seq: u64,
+    /// Direction of the active 200ms Copilot open/close animation, if any.
+    copilot_animating: Option<CopilotAnim>,
+    /// Where the SQL console result pane is docked relative to the editor.
+    sql_result_orientation: ResultSplitOrientation,
+    session_store: Option<Arc<SessionStore>>,
+    session_phase: SessionPhase,
+    loaded_session: Option<LoadOutcome>,
+    window_bounds: Option<SavedWindow>,
+    session_save_seq: Arc<AtomicU64>,
+    last_saved_session: Arc<Mutex<Option<(u64, WorkspaceSession)>>>,
+    session_save_task: Option<Task<()>>,
+    demo_request: Option<DemoRequest>,
+    demo_log_request: Option<DemoLogRequest>,
+    demo_terminal_request: Option<DemoTerminalRequest>,
+    /// Connection the demo SQL console was opened on, so a later log tab can hand focus back.
+    demo_sql_connection: Option<Uuid>,
+    /// Periodic 60s stale session directory sweep while external terminals were launched.
+    external_sweep_task: Option<Task<()>>,
+    focus_handle: FocusHandle,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl WorkspaceView {
+    /// Builds the shell and its global services.
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let profiles = cx.new(|_| ProfilesModel::default());
+        let connections = cx.new(|_| ConnectionManager::new(profiles.clone()));
+        profiles.update(cx, |model, cx| model.reload(cx));
+
+        let session_store = cx
+            .try_global::<SharedSessionStore>()
+            .map(|shared| shared.0.clone());
+        let session_phase = if session_store.is_some() {
+            SessionPhase::Waiting
+        } else {
+            SessionPhase::Disabled
+        };
+        let session_save_seq = Arc::new(AtomicU64::new(0));
+        let last_saved_session: Arc<Mutex<Option<(u64, WorkspaceSession)>>> =
+            Arc::new(Mutex::new(None));
+        let window_bounds = Some(SavedWindow::from_window_bounds(window.window_bounds()));
+
+        let explorer =
+            cx.new(|cx| ObjectExplorer::new(profiles.clone(), connections.clone(), window, cx));
+        let status_bar = cx.new(|cx| StatusBarView::new(profiles.clone(), cx));
+        let welcome = cx.new(WelcomePanel::new);
+        let sidebar_state = cx.new(|_| ResizableState::default());
+        let copilot =
+            cx.new(|cx| CopilotPanel::new(profiles.clone(), connections.clone(), window, cx));
+        let copilot_state = cx.new(|_| ResizableState::default());
+
+        // The welcome panel lives outside the dock: the center shows it while the dock is empty,
+        // and the first real tab replaces it without making "Welcome" a closable tab.
+        let workspace = cx.weak_entity();
+        let on_close: crate::dock_skin::CloseTab = Rc::new(
+            move |panel_id: PanelId, window: &mut Window, cx: &mut App| {
+                let _ = workspace.update(cx, |this, cx| this.close_tab(panel_id, window, cx));
+            },
+        );
+        let dock_area =
+            crate::dock_skin::dock_area("kestrel-main-dock", Some(1), on_close, window, cx);
+
+        let mut subscriptions = Vec::new();
+
+        subscriptions.push(cx.subscribe_in(
+            &dock_area,
+            window,
+            |this, _, event: &DockEvent, window, cx| {
+                if matches!(event, DockEvent::LayoutChanged) {
+                    this.on_dock_layout_changed(window, cx);
+                    this.mark_session_dirty(cx);
+                }
+            },
+        ));
+
+        subscriptions.push(cx.observe_window_bounds(window, |this, window, cx| {
+            let next = SavedWindow::from_window_bounds(window.window_bounds());
+            if this.window_bounds != Some(next) {
+                this.window_bounds = Some(next);
+                this.mark_session_dirty(cx);
+            }
+        }));
+
+        // Use `subscribe_in`: the callback runs while this view is already borrowed, so it must
+        // receive the window directly instead of re-entering through an entity update.
+        subscriptions.push(cx.subscribe_in(
+            &explorer,
+            window,
+            |this, _, event: &ExplorerEvent, window, cx| {
+                this.on_explorer_event(event.clone(), window, cx);
+            },
+        ));
+
+        subscriptions.push(cx.subscribe_in(
+            &copilot,
+            window,
+            |this, _, event: &CopilotEvent, window, cx| {
+                this.on_copilot_event(event.clone(), window, cx);
+            },
+        ));
+
+        subscriptions.push(cx.subscribe_in(
+            &profiles,
+            window,
+            |this, _, event: &ProfilesEvent, window, cx| {
+                if matches!(event, ProfilesEvent::Changed) {
+                    this.sync_connection_panels(window, cx);
+                    this.try_restore_session(window, cx);
+                    this.try_open_demo(window, cx);
+                }
+            },
+        ));
+
+        // A demo log panel can only be created once its connection is ready; the request waits
+        // for the matching `StateChanged` event instead of polling.
+        subscriptions.push(cx.subscribe_in(
+            &connections,
+            window,
+            |this, _, event: &ConnectionEvent, window, cx| {
+                if matches!(event, ConnectionEvent::StateChanged(_)) {
+                    this.try_open_demo(window, cx);
+                }
+            },
+        ));
+
+        // Closing the app must not leave provider sockets open. The manager owns every session,
+        // so one call starts all the disconnects; quitting then waits for them (bounded by a short
+        // timeout) so the Terminate frames leave before the I/O runtime is shut down.
+        subscriptions.push(cx.on_app_quit(|this, cx| {
+            this.flush_session(cx);
+            this.shutdown_terminals(cx);
+            let disconnects = this
+                .connections
+                .update(cx, |manager, cx| manager.disconnect_all(cx));
+            let deadline = cx.background_executor().timer(DISCONNECT_TIMEOUT);
+            async move {
+                wait_until(
+                    async move {
+                        for disconnect in disconnects {
+                            let _ = disconnect.await;
+                        }
+                    },
+                    deadline,
+                )
+                .await;
+            }
+        }));
+
+        subscriptions.push(cx.on_release(|this, cx| this.flush_session(cx)));
+
+        if let Some(store) = session_store.clone() {
+            let task = runtime::spawn_blocking_io(cx, move || -> CoreResult<LoadOutcome> {
+                Ok(store.load())
+            });
+            cx.spawn_in(window, async move |this, cx| {
+                let result = task.await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if this.session_phase != SessionPhase::Waiting {
+                        return;
+                    }
+                    let outcome = match result {
+                        Ok(outcome) => outcome,
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "could not load the saved workspace session"
+                            );
+                            LoadOutcome::Unreadable
+                        }
+                    };
+                    this.loaded_session = Some(outcome);
+                    this.try_restore_session(window, cx);
+                });
+            })
+            .detach();
+        }
+
+        let known_profiles = profiles
+            .read(cx)
+            .profiles
+            .iter()
+            .map(|profile| (profile.id, profile.clone()))
+            .collect();
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
+
+        Self {
+            profiles,
+            connections,
+            explorer,
+            status_bar,
+            welcome,
+            dock_area,
+            consoles: ConsoleRegistry::new(),
+            connection_panels: HashMap::new(),
+            mongo_panels: HashMap::new(),
+            log_panels: HashMap::new(),
+            resource_panels: HashMap::new(),
+            diagram_panels: HashMap::new(),
+            terminal_panels: HashMap::new(),
+            terminal_restart_generations: HashMap::new(),
+            known_profiles,
+            sidebar_collapsed: false,
+            sidebar_width: SIDEBAR_DEFAULT_WIDTH,
+            sidebar_state,
+            sidebar_anim_seq: 0,
+            sidebar_animating_expand: false,
+            copilot,
+            copilot_open: false,
+            copilot_width: COPILOT_DEFAULT_WIDTH,
+            copilot_state,
+            copilot_anim_seq: 0,
+            copilot_animating: None,
+            sql_result_orientation: ResultSplitOrientation::default(),
+            session_store,
+            session_phase,
+            loaded_session: None,
+            window_bounds,
+            session_save_seq,
+            last_saved_session,
+            session_save_task: None,
+            demo_request: None,
+            demo_log_request: None,
+            demo_terminal_request: None,
+            demo_sql_connection: None,
+            external_sweep_task: None,
+            focus_handle,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    /// Whether the explorer is currently hidden behind the icon rail.
+    pub fn sidebar_collapsed(&self) -> bool {
+        self.sidebar_collapsed
+    }
+
+    /// Whether the Copilot island is open.
+    pub fn copilot_open(&self) -> bool {
+        self.copilot_open
+    }
+
+    /// The Copilot panel entity owned by the workspace.
+    pub fn copilot(&self) -> Entity<CopilotPanel> {
+        self.copilot.clone()
+    }
+
+    /// Collects every center tab in visual order and the active panel of the focused or first
+    /// populated tab group.
+    fn center_tabs(&self, window: Option<&Window>, cx: &App) -> (Vec<PanelId>, Option<PanelId>) {
+        let area = self.dock_area.read(cx);
+        let Some(tree) = area.layout(DockPlacement::Center) else {
+            return (Vec::new(), None);
+        };
+        let zoomed = area.zoomed_group();
+        let mut panels_in_order = Vec::new();
+        let mut focused_active = None;
+        let mut zoomed_active = None;
+        let mut first_active = None;
+        tree.root().walk(&mut |node| {
+            let PaneRef::Tabs { panels, active_ix } = node.kind() else {
+                return;
+            };
+            panels_in_order.extend_from_slice(panels);
+            let active = panels.get(active_ix).copied();
+            if first_active.is_none() && !panels.is_empty() {
+                first_active = active;
+            }
+            if zoomed == Some(node.id()) {
+                zoomed_active = active;
+            }
+            if focused_active.is_none()
+                && let Some(window) = window
+                && panels.iter().any(|panel_id| {
+                    area.panel(*panel_id)
+                        .is_some_and(|view| view.focus_handle(cx).contains_focused(window, cx))
+                })
+            {
+                focused_active = active;
+            }
+        });
+        (
+            panels_in_order,
+            focused_active.or(zoomed_active).or(first_active),
+        )
+    }
+
+    /// Persisted description of the current center tabs and sidebar layout.
+    fn snapshot_session(&self, cx: &App) -> WorkspaceSession {
+        let (panel_ids, active_panel_id) = self.center_tabs(None, cx);
+        let mut tabs = Vec::new();
+        let mut active_tab = None;
+
+        for panel_id in panel_ids {
+            let saved = if let Some(entry) = self
+                .consoles
+                .iter()
+                .find(|entry| entry.value.panel_id == panel_id)
+            {
+                Some(entry.value.panel.read(cx).saved_tab(cx))
+            } else if let Some(tab) = self
+                .connection_panels
+                .values()
+                .find(|tab| tab.panel_id() == panel_id)
+            {
+                match &tab.panel {
+                    OpenPanel::Generic(panel) => Some(panel.read(cx).saved_tab(cx)),
+                    OpenPanel::Kv(panel) => Some(panel.read(cx).saved_tab(cx)),
+                    OpenPanel::Queue(panel) => Some(panel.read(cx).saved_tab(cx)),
+                    OpenPanel::Bucket(panel) => Some(panel.read(cx).saved_tab(cx)),
+                    OpenPanel::CiCd(panel) => Some(panel.read(cx).saved_tab(cx)),
+                    OpenPanel::Mongo(panel) => Some(panel.read(cx).saved_tab(cx)),
+                    OpenPanel::Log(_) | OpenPanel::Resource(_) | OpenPanel::Diagram(_) => None,
+                    OpenPanel::Terminal(_) => None,
+                }
+            } else if let Some(tab) = self
+                .mongo_panels
+                .values()
+                .find(|tab| tab.panel_id() == panel_id)
+            {
+                match &tab.panel {
+                    OpenPanel::Mongo(panel) => Some(panel.read(cx).saved_tab(cx)),
+                    _ => None,
+                }
+            } else {
+                // Log, resource and diagram viewers are not persisted in v1.
+                None
+            };
+
+            if let Some(saved) = saved {
+                if Some(panel_id) == active_panel_id {
+                    active_tab = Some(tabs.len());
+                }
+                tabs.push(saved);
+            }
+        }
+
+        WorkspaceSession {
+            version: SESSION_VERSION,
+            tabs,
+            active_tab,
+            sidebar: SavedSidebar {
+                collapsed: self.sidebar_collapsed,
+                width: Some(f32::from(self.sidebar_width)),
+            },
+            copilot: SavedCopilot {
+                open: self.copilot_open,
+                width: f32::from(self.copilot_width),
+            },
+            sql_result_orientation: self.sql_result_orientation,
+            window: self.window_bounds,
+        }
+    }
+
+    fn last_saved_is(&self, snapshot: &WorkspaceSession) -> bool {
+        self.last_saved_session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|(_, last)| last == snapshot)
+    }
+
+    fn record_saved_session(
+        last_saved: &Mutex<Option<(u64, WorkspaceSession)>>,
+        seq: u64,
+        snapshot: WorkspaceSession,
+    ) {
+        let mut saved = last_saved
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if saved
+            .as_ref()
+            .is_none_or(|(saved_seq, _)| seq >= *saved_seq)
+        {
+            *saved = Some((seq, snapshot));
+        }
+    }
+
+    fn apply_sidebar_width(&mut self, width: Pixels, window: &mut Window, cx: &mut Context<Self>) {
+        let width = clamp_sidebar_width(width);
+        self.sidebar_width = width;
+        if !self.sidebar_state.read(cx).sizes().is_empty() {
+            self.sidebar_state.update(cx, |state, cx| {
+                state.resize_panel(0, width, window, cx);
+            });
+        }
+    }
+
+    fn apply_copilot_width(&mut self, width: Pixels, window: &mut Window, cx: &mut Context<Self>) {
+        let width = clamp_copilot_width(width);
+        self.copilot_width = width;
+        if !self.copilot_state.read(cx).sizes().is_empty() {
+            self.copilot_state.update(cx, |state, cx| {
+                state.resize_panel(1, width, window, cx);
+            });
+        }
+    }
+
+    /// Restores the saved workspace once both the profile list and the session file have loaded.
+    fn try_restore_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session_phase != SessionPhase::Waiting
+            || self.loaded_session.is_none()
+            || !self.profiles.read(cx).loaded
+        {
+            return;
+        }
+        let Some(outcome) = self.loaded_session.clone() else {
+            return;
+        };
+
+        let session = match outcome {
+            LoadOutcome::Unsupported | LoadOutcome::Unreadable => {
+                self.session_phase = SessionPhase::Disabled;
+                return;
+            }
+            LoadOutcome::Missing | LoadOutcome::Corrupt => {
+                self.session_phase = SessionPhase::Active;
+                return;
+            }
+            LoadOutcome::Loaded(session) => session,
+        };
+
+        self.sidebar_collapsed = session.sidebar.collapsed;
+        if let Some(width) = session.sidebar.width {
+            self.apply_sidebar_width(px(width), window, cx);
+        }
+        self.copilot_open = session.copilot.open;
+        self.apply_copilot_width(px(session.copilot.width), window, cx);
+        self.sql_result_orientation = session.sql_result_orientation;
+        let existing_panels: Vec<_> = self
+            .consoles
+            .iter()
+            .map(|entry| entry.value.panel.clone())
+            .collect();
+        for panel in existing_panels {
+            panel.update(cx, |panel, cx| {
+                panel.set_result_orientation(self.sql_result_orientation, cx);
+            });
+        }
+
+        let profiles = self.profiles.read(cx).profiles.clone();
+        let providers = AppServices::global(cx).providers.clone();
+        let (planned_tabs, planned_active) = restore_plan(&session, &profiles, providers.as_ref());
+
+        let (user_panel_ids, user_active_panel_id) = self.center_tabs(Some(window), cx);
+        let user_views: Vec<(PanelId, Arc<dyn BasePanelView>)> = user_panel_ids
+            .iter()
+            .filter_map(|panel_id| {
+                self.dock_area
+                    .read(cx)
+                    .panel(*panel_id)
+                    .cloned()
+                    .map(|view| (*panel_id, view))
+            })
+            .collect();
+        let user_active_index = user_active_panel_id.and_then(|active| {
+            user_views
+                .iter()
+                .position(|(panel_id, _)| *panel_id == active)
+        });
+
+        let mut restored_views: Vec<(PanelId, Arc<dyn BasePanelView>)> = Vec::new();
+        let mut saved_to_layout = vec![None; planned_tabs.len()];
+        for (ix, tab) in planned_tabs.into_iter().enumerate() {
+            let connection_id = tab.connection_id();
+            let Some(profile) = profiles
+                .iter()
+                .find(|profile| profile.id == connection_id)
+                .cloned()
+            else {
+                continue;
+            };
+
+            if let SavedTab::Document {
+                database,
+                collection,
+                ..
+            } = &tab
+            {
+                if self.mongo_panels.contains_key(&mongo_key(
+                    connection_id,
+                    database.as_deref(),
+                    collection.as_deref(),
+                )) {
+                    // A user MongoDB tab opened before restore finished already owns this key.
+                    continue;
+                }
+            } else if !matches!(tab, SavedTab::Sql { .. })
+                && self.connection_panels.contains_key(&connection_id)
+            {
+                // A user tab opened before restore finished already owns this connection.
+                continue;
+            }
+
+            let window = &mut *window;
+            match tab {
+                SavedTab::Sql {
+                    ordinal,
+                    database,
+                    text,
+                    table_source,
+                    ..
+                } => {
+                    let table_console = table_source.is_some();
+                    let ordinal = if self.consoles.iter_connection(connection_id).any(|entry| {
+                        entry.ordinal == ordinal
+                            && entry.value.panel.read(cx).table_source().is_some() == table_console
+                    }) {
+                        self.next_console_ordinal(connection_id, table_console, cx)
+                    } else {
+                        ordinal
+                    };
+                    let panel_profile = profile.clone();
+                    let panel_profiles = self.profiles.clone();
+                    let panel_connections = self.connections.clone();
+                    let panel = cx.new(|cx| {
+                        SqlPanel::restored(
+                            panel_profile,
+                            panel_profiles,
+                            panel_connections,
+                            ordinal,
+                            database,
+                            text,
+                            table_source,
+                            window,
+                            cx,
+                        )
+                    });
+                    let panel_id = PanelId::from(panel.entity_id());
+                    let view = self.build_console(panel, connection_id, ordinal, window, cx);
+                    saved_to_layout[ix] = Some(restored_views.len());
+                    restored_views.push((panel_id, view));
+                }
+                SavedTab::Kv { db_index, .. } => {
+                    let panel_profile = profile.clone();
+                    let panel_profiles = self.profiles.clone();
+                    let panel_connections = self.connections.clone();
+                    let panel = cx.new(|cx| {
+                        KvPanel::restored(
+                            panel_profile,
+                            panel_profiles,
+                            panel_connections,
+                            db_index,
+                            window,
+                            cx,
+                        )
+                    });
+                    let open = OpenPanel::Kv(panel);
+                    let panel_id = PanelId::from(open.entity_id());
+                    let view = self.build_domain_tab(connection_id, open, window, cx);
+                    saved_to_layout[ix] = Some(restored_views.len());
+                    restored_views.push((panel_id, view));
+                }
+                SavedTab::Queue {
+                    vhost, exchanges, ..
+                } => {
+                    let panel_profile = profile.clone();
+                    let panel_profiles = self.profiles.clone();
+                    let panel_connections = self.connections.clone();
+                    let panel = cx.new(|cx| {
+                        QueuePanel::restored(
+                            panel_profile,
+                            panel_profiles,
+                            panel_connections,
+                            vhost,
+                            exchanges,
+                            window,
+                            cx,
+                        )
+                    });
+                    let open = OpenPanel::Queue(panel);
+                    let panel_id = PanelId::from(open.entity_id());
+                    let view = self.build_domain_tab(connection_id, open, window, cx);
+                    saved_to_layout[ix] = Some(restored_views.len());
+                    restored_views.push((panel_id, view));
+                }
+                SavedTab::Bucket { bucket, prefix, .. } => {
+                    let panel_profile = profile.clone();
+                    let panel_profiles = self.profiles.clone();
+                    let panel_connections = self.connections.clone();
+                    let panel = cx.new(|cx| {
+                        BucketPanel::restored(
+                            panel_profile,
+                            panel_profiles,
+                            panel_connections,
+                            bucket,
+                            prefix,
+                            window,
+                            cx,
+                        )
+                    });
+                    let open = OpenPanel::Bucket(panel);
+                    let panel_id = PanelId::from(open.entity_id());
+                    let view = self.build_domain_tab(connection_id, open, window, cx);
+                    saved_to_layout[ix] = Some(restored_views.len());
+                    restored_views.push((panel_id, view));
+                }
+                SavedTab::CiCd { folder, job, .. } => {
+                    let panel_profile = profile.clone();
+                    let panel_profiles = self.profiles.clone();
+                    let panel_connections = self.connections.clone();
+                    let panel = cx.new(|cx| {
+                        CiCdPanel::restored(
+                            panel_profile,
+                            panel_profiles,
+                            panel_connections,
+                            folder,
+                            job,
+                            window,
+                            cx,
+                        )
+                    });
+                    let open = OpenPanel::CiCd(panel);
+                    let panel_id = PanelId::from(open.entity_id());
+                    let view = self.build_domain_tab(connection_id, open, window, cx);
+                    saved_to_layout[ix] = Some(restored_views.len());
+                    restored_views.push((panel_id, view));
+                }
+                SavedTab::Document {
+                    database,
+                    collection,
+                    mode,
+                    filter,
+                    sort,
+                    projection,
+                    pipeline,
+                    ..
+                } => {
+                    let panel_profile = profile.clone();
+                    let panel_profiles = self.profiles.clone();
+                    let panel_connections = self.connections.clone();
+                    let panel = cx.new(|cx| {
+                        MongoPanel::restored(
+                            panel_profile,
+                            panel_profiles,
+                            panel_connections,
+                            database,
+                            collection,
+                            mode,
+                            filter,
+                            sort,
+                            projection,
+                            pipeline,
+                            window,
+                            cx,
+                        )
+                    });
+                    let open = OpenPanel::Mongo(panel);
+                    let panel_id = PanelId::from(open.entity_id());
+                    let view = self.build_domain_tab(connection_id, open, window, cx);
+                    saved_to_layout[ix] = Some(restored_views.len());
+                    restored_views.push((panel_id, view));
+                }
+                SavedTab::Summary { .. } => {
+                    let panel = cx.new(|cx| ConnectionPanel::new(profile.clone(), cx));
+                    let open = OpenPanel::Generic(panel);
+                    let panel_id = PanelId::from(open.entity_id());
+                    let view = self.build_domain_tab(connection_id, open, window, cx);
+                    saved_to_layout[ix] = Some(restored_views.len());
+                    restored_views.push((panel_id, view));
+                }
+            }
+        }
+
+        let restored_active = planned_active.and_then(|active| {
+            saved_to_layout
+                .get(active)
+                .copied()
+                .flatten()
+                .or_else(|| {
+                    (0..active)
+                        .rev()
+                        .find_map(|left| saved_to_layout.get(left).copied().flatten())
+                })
+                .or_else(|| saved_to_layout.iter().copied().flatten().next())
+        });
+
+        let restored_count = restored_views.len();
+        let user_count = user_views.len();
+        let total = restored_count + user_count;
+        let active_ix = if user_count > 0 {
+            restored_count + user_active_index.unwrap_or(0)
+        } else {
+            restored_active.unwrap_or(0)
+        };
+        let active_ix = active_ix.min(total.saturating_sub(1));
+        let active_panel_id = if user_count > 0 {
+            user_active_index
+                .and_then(|ix| user_views.get(ix).map(|(panel_id, _)| *panel_id))
+                .or_else(|| user_views.first().map(|(panel_id, _)| *panel_id))
+        } else {
+            restored_views.get(active_ix).map(|(panel_id, _)| *panel_id)
+        };
+
+        if total > 0 {
+            let mut layout = DockLayout::tabs();
+            for (_, view) in restored_views.into_iter().chain(user_views) {
+                layout = layout.panel_view(view, cx);
+            }
+            let layout = layout.active_index(active_ix);
+            self.dock_area
+                .update(cx, |area, cx| area.set_center(layout, window, cx));
+
+            if let Some(panel_id) = active_panel_id {
+                let key = self
+                    .consoles
+                    .iter()
+                    .find(|entry| entry.value.panel_id == panel_id)
+                    .map(|entry| entry.key);
+                if let Some(key) = key {
+                    self.consoles.touch(key);
+                }
+            }
+        }
+
+        let snapshot = self.snapshot_session(cx);
+        *self
+            .last_saved_session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((0, snapshot));
+        self.session_phase = SessionPhase::Active;
+        cx.notify();
+    }
+
+    /// Schedules a debounced background save of the workspace session.
+    ///
+    /// Returning early while a timer is already pending makes continuous edits flush at a steady
+    /// cadence instead of postponing the save until the user stops typing.
+    fn mark_session_dirty(&mut self, cx: &mut Context<Self>) {
+        if self.session_phase != SessionPhase::Active {
+            return;
+        }
+        if self.session_save_task.is_some() {
+            return;
+        }
+
+        let timer = cx.background_executor().timer(SESSION_SAVE_DEBOUNCE);
+        self.session_save_task = Some(cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |this, cx| {
+                this.session_save_task = None;
+                if this.session_phase != SessionPhase::Active {
+                    return;
+                }
+                let Some(store) = this.session_store.clone() else {
+                    return;
+                };
+                let snapshot = this.snapshot_session(cx);
+                if this.last_saved_is(&snapshot) {
+                    return;
+                }
+                let seq = this.session_save_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                let last_saved = this.last_saved_session.clone();
+                runtime::spawn_blocking_io(cx, move || {
+                    let result = store.save(seq, &snapshot);
+                    match result {
+                        Ok(()) => {
+                            Self::record_saved_session(&last_saved, seq, snapshot);
+                            Ok(())
+                        }
+                        Err(err) => {
+                            tracing::warn!("could not save workspace session: {err}");
+                            Err(err)
+                        }
+                    }
+                })
+                .detach();
+            });
+        }));
+    }
+
+    /// Writes the current workspace session synchronously during quit or window release.
+    fn flush_session(&self, cx: &App) {
+        if self.session_phase != SessionPhase::Active {
+            return;
+        }
+        let Some(store) = &self.session_store else {
+            return;
+        };
+        let snapshot = self.snapshot_session(cx);
+        if self.last_saved_is(&snapshot) {
+            return;
+        }
+        let seq = self.session_save_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        match store.save(seq, &snapshot) {
+            Ok(()) => {
+                Self::record_saved_session(&self.last_saved_session, seq, snapshot);
+            }
+            Err(err) => {
+                tracing::warn!("could not save workspace session: {err}");
+            }
+        }
+    }
+
+    /// Shows `welcome` while the center dock holds no visible panel, otherwise the dock itself.
+    fn render_center(&self, cx: &App) -> AnyElement {
+        if self.dock_area.read(cx).is_empty(DockPlacement::Center, cx) {
+            self.welcome.clone().into_any_element()
+        } else {
+            self.dock_area.clone().into_any_element()
+        }
+    }
+
+    /// Renders the center column: a single full-height island, or for an active SQL console an
+    /// editor island and a separate result island (below by default, or to the right when
+    /// [`ResultSplitOrientation::Right`] is active) with a canvas gutter between them.
+    fn render_center_column(&self, cx: &mut Context<Self>) -> AnyElement {
+        let active_panel_id = self.center_tabs(None, cx).1;
+        let Some(console) = active_panel_id.and_then(|panel_id| {
+            self.consoles
+                .iter()
+                .find(|entry| entry.value.panel_id == panel_id)
+        }) else {
+            return islands::island("center-island", islands::RADIUS, self.render_center(cx), cx)
+                .into_any_element();
+        };
+        let center_view = self.render_center(cx);
+        let result_view = console.value.result_view.clone();
+        match self.sql_result_orientation {
+            ResultSplitOrientation::Bottom => {
+                let split_state = console.value.panel.read(cx).split_state();
+                v_resizable("workspace-sql-result-split")
+                    .with_state(&split_state)
+                    .with_handle_appearance(islands::gutter_handle())
+                    .child(
+                        resizable_panel().size_range(px(40.)..Pixels::MAX).child(
+                            div()
+                                .size_full()
+                                .pb(islands::HALF_GAP)
+                                .child(islands::island(
+                                    "center-island",
+                                    islands::RADIUS,
+                                    center_view,
+                                    cx,
+                                )),
+                        ),
+                    )
+                    .child(
+                        resizable_panel()
+                            .size(px(220.))
+                            .size_range(px(40.)..Pixels::MAX)
+                            .child(
+                                div()
+                                    .size_full()
+                                    .pt(islands::HALF_GAP)
+                                    .child(islands::island(
+                                        "sql-result-island",
+                                        islands::RADIUS,
+                                        result_view,
+                                        cx,
+                                    )),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            ResultSplitOrientation::Right => {
+                let split_state = console.value.panel.read(cx).horizontal_split_state();
+                h_resizable("workspace-sql-result-split-h")
+                    .with_state(&split_state)
+                    .with_handle_appearance(islands::gutter_handle())
+                    .child(
+                        resizable_panel().size_range(px(40.)..Pixels::MAX).child(
+                            div()
+                                .size_full()
+                                .pr(islands::HALF_GAP)
+                                .child(islands::island(
+                                    "center-island",
+                                    islands::RADIUS,
+                                    center_view,
+                                    cx,
+                                )),
+                        ),
+                    )
+                    .child(
+                        resizable_panel()
+                            .size(px(420.))
+                            .size_range(px(160.)..Pixels::MAX)
+                            .child(
+                                div()
+                                    .size_full()
+                                    .pl(islands::HALF_GAP)
+                                    .child(islands::island(
+                                        "sql-result-island",
+                                        islands::RADIUS,
+                                        result_view,
+                                        cx,
+                                    )),
+                            ),
+                    )
+                    .into_any_element()
+            }
+        }
+    }
+
+    /// Toggles the SQL result dock between the bottom and right of the console.
+    fn toggle_sql_result_orientation(&mut self, cx: &mut Context<Self>) {
+        let next = match self.sql_result_orientation {
+            ResultSplitOrientation::Bottom => ResultSplitOrientation::Right,
+            ResultSplitOrientation::Right => ResultSplitOrientation::Bottom,
+        };
+        self.set_sql_result_orientation(next, cx);
+    }
+
+    fn set_sql_result_orientation(
+        &mut self,
+        orientation: ResultSplitOrientation,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sql_result_orientation == orientation {
+            return;
+        }
+        self.sql_result_orientation = orientation;
+        let panels: Vec<_> = self
+            .consoles
+            .iter()
+            .map(|entry| entry.value.panel.clone())
+            .collect();
+        for panel in panels {
+            panel.update(cx, |panel, cx| {
+                panel.set_result_orientation(orientation, cx)
+            });
+        }
+        self.mark_session_dirty(cx);
+        cx.notify();
+    }
+
+    /// Renders the center island and, when open, the right-side Copilot island beside it.
+    fn render_center_and_copilot(&self, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(anim) = self.copilot_animating {
+            let (from, to) = match anim {
+                CopilotAnim::Opening => (px(0.), self.copilot_width),
+                CopilotAnim::Closing => (self.copilot_width, px(0.)),
+            };
+            return h_flex()
+                .size_full()
+                .min_h_0()
+                .min_w_0()
+                .gap(islands::GAP)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .child(self.render_center_column(cx)),
+                )
+                .child(
+                    div()
+                        .h_full()
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .child(islands::island(
+                            "copilot-island",
+                            islands::RADIUS,
+                            self.copilot.clone(),
+                            cx,
+                        ))
+                        .with_animation(
+                            ("copilot-width-anim", self.copilot_anim_seq),
+                            Animation::new(COPILOT_TOGGLE_ANIMATION).with_easing(ease_out_quint()),
+                            move |el, t| el.w(from + (to - from) * t),
+                        ),
+                )
+                .into_any_element();
+        }
+
+        if !self.copilot_open {
+            return self.render_center_column(cx);
+        }
+
+        let workspace = cx.weak_entity();
+        h_resizable("workspace-copilot-split")
+            .with_state(&self.copilot_state)
+            .with_handle_appearance(islands::gutter_handle())
+            .on_resize(move |state, _window, cx| {
+                let Some(width) = state.read(cx).sizes().last().copied() else {
+                    return;
+                };
+                let width = clamp_copilot_width(width);
+                let _ = workspace.update(cx, |this, cx| {
+                    if this.copilot_width != width {
+                        this.copilot_width = width;
+                        this.mark_session_dirty(cx);
+                    }
+                });
+            })
+            .child(
+                resizable_panel().child(
+                    div()
+                        .size_full()
+                        .pr(islands::HALF_GAP)
+                        .child(self.render_center_column(cx)),
+                ),
+            )
+            .child(
+                resizable_panel()
+                    .size(self.copilot_width)
+                    .size_range(COPILOT_MIN_WIDTH..COPILOT_MAX_WIDTH)
+                    .child(
+                        div()
+                            .size_full()
+                            .pl(islands::HALF_GAP)
+                            .child(islands::island(
+                                "copilot-island",
+                                islands::RADIUS,
+                                self.copilot.clone(),
+                                cx,
+                            )),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Keeps the open-panel registries in line with the dock after a layout change.
+    ///
+    /// Panels can leave the dock without going through [`Self::close_tab`] (a drag close or a
+    /// dialog closing its tab, for example), so every layout pass prunes stale entries and hands
+    /// focus back to the workspace whenever the center becomes empty.
+    fn on_dock_layout_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let stale_terminals: Vec<EntityId> = {
+            let dock = self.dock_area.read(cx);
+            self.log_panels
+                .retain(|_, tab| dock.panel(tab.panel_id()).is_some());
+            self.resource_panels
+                .retain(|_, tab| dock.panel(tab.panel_id()).is_some());
+            self.diagram_panels
+                .retain(|_, tab| dock.panel(tab.panel_id()).is_some());
+            self.mongo_panels
+                .retain(|_, tab| dock.panel(tab.panel_id()).is_some());
+
+            let stale_terminals = self
+                .terminal_panels
+                .iter()
+                .filter(|(_, tab)| dock.panel(tab.panel_id()).is_none())
+                .map(|(id, _)| *id)
+                .collect();
+
+            let stale_connections: Vec<Uuid> = self
+                .connection_panels
+                .iter()
+                .filter(|(_, tab)| dock.panel(tab.panel_id()).is_none())
+                .map(|(id, _)| *id)
+                .collect();
+            for id in stale_connections {
+                self.connection_panels.remove(&id);
+            }
+
+            let stale_consoles: Vec<EntityId> = self
+                .consoles
+                .iter()
+                .filter(|entry| dock.panel(entry.value.panel_id).is_none())
+                .map(|entry| entry.key)
+                .collect();
+            for key in stale_consoles {
+                self.consoles.remove(key);
+            }
+            stale_terminals
+        };
+        for id in stale_terminals {
+            if let Some(OpenTab {
+                panel: OpenPanel::Terminal(panel),
+                ..
+            }) = self.terminal_panels.remove(&id)
+            {
+                panel.update(cx, |panel, cx| panel.shutdown(cx));
+            }
+        }
+
+        if self.dock_area.read(cx).is_empty(DockPlacement::Center, cx) {
+            self.focus_handle.focus(window, cx);
+        }
+        self.sync_copilot_context(cx);
+        cx.notify();
+    }
+
+    /// Requests that the named connection be opened and its sample query run once loaded.
+    ///
+    /// This powers the `KESTREL_DEMO=1` visual verification mode: the profile reload is
+    /// asynchronous, so the request is retried from the profile-list subscription.
+    pub fn open_demo_connection(
+        &mut self,
+        connection_name: impl Into<String>,
+        sql: impl Into<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.demo_request = Some(DemoRequest {
+            connection_name: connection_name.into(),
+            sql: Some(sql.into()),
+            mongo_collection: None,
+        });
+        self.try_open_demo(window, cx);
+    }
+
+    /// Requests that the named connection be opened in its domain panel.
+    ///
+    /// Used by the `KESTREL_DEMO_VIEW` visual verification mode for the Redis, RabbitMQ, MinIO
+    /// and Jenkins panels, which do not run a SQL query.
+    pub fn open_demo_panel(
+        &mut self,
+        connection_name: impl Into<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.demo_request = Some(DemoRequest {
+            connection_name: connection_name.into(),
+            sql: None,
+            mongo_collection: None,
+        });
+        self.try_open_demo(window, cx);
+    }
+
+    /// Requests that the named MongoDB collection be opened in its document panel.
+    ///
+    /// Used by `KESTREL_DEMO_VIEW=mongodb` so the demo lands directly on a collection browser.
+    pub fn open_demo_mongo_collection(
+        &mut self,
+        connection_name: impl Into<String>,
+        database: impl Into<String>,
+        collection: impl Into<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.demo_request = Some(DemoRequest {
+            connection_name: connection_name.into(),
+            sql: None,
+            mongo_collection: Some((database.into(), collection.into())),
+        });
+        self.try_open_demo(window, cx);
+    }
+
+    /// Requests the demo log panel without requiring the cluster to be connected yet.
+    ///
+    /// The request waits for the profile list and the live session; `open_demo_logs_with_focus`
+    /// controls whether the log tab steals focus from the SQL console.
+    pub fn open_demo_logs(
+        &mut self,
+        connection_name: impl Into<String>,
+        namespace: impl Into<String>,
+        pod_name: impl Into<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_demo_logs_with_focus(connection_name, namespace, pod_name, true, window, cx);
+    }
+
+    /// Like [`Self::open_demo_logs`], but keeps the SQL console focused when `focus` is false.
+    pub fn open_demo_logs_with_focus(
+        &mut self,
+        connection_name: impl Into<String>,
+        namespace: impl Into<String>,
+        pod_name: impl Into<String>,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.demo_log_request = Some(DemoLogRequest {
+            connection_name: connection_name.into(),
+            namespace: namespace.into(),
+            pod_name: pod_name.into(),
+            focus,
+        });
+        self.try_open_demo(window, cx);
+    }
+
+    /// Requests a demo Kubernetes terminal tab once the profile list has loaded.
+    pub fn open_demo_terminal(
+        &mut self,
+        connection_name: impl Into<String>,
+        namespace: Option<impl Into<String>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.demo_terminal_request = Some(DemoTerminalRequest {
+            connection_name: connection_name.into(),
+            namespace: namespace.map(Into::into),
+        });
+        self.try_open_demo(window, cx);
+    }
+
+    fn try_open_demo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut sql_connection = None;
+        if let Some(request) = self.demo_request.clone()
+            && let Some(id) = self
+                .profiles
+                .read(cx)
+                .profiles
+                .iter()
+                .find(|profile| profile.name == request.connection_name)
+                .map(|profile| profile.id)
+        {
+            self.demo_request = None;
+            let sql = request.sql.clone();
+            if sql.is_some() {
+                // Expand env group → connection → database → public → Tables in the explorer and
+                // select the first relation, connecting the session on the way.
+                self.explorer
+                    .update(cx, |explorer, cx| explorer.reveal_connection(id, true, cx));
+            }
+            if let Some((database, collection)) = request.mongo_collection.clone() {
+                self.open_mongo_collection(
+                    id,
+                    Some(database),
+                    TableRef {
+                        schema: None,
+                        name: collection,
+                        kind: "collection".to_string(),
+                        row_estimate: None,
+                    },
+                    window,
+                    cx,
+                );
+            } else {
+                self.open_connection(id, window, cx);
+            }
+
+            if let Some(sql) = sql {
+                self.with_sql_panel(id, cx, |panel, cx| {
+                    panel.queue_demo_query(sql, window, cx);
+                });
+                sql_connection = Some(id);
+                self.demo_sql_connection = Some(id);
+            }
+        }
+
+        self.try_open_demo_terminal(window, cx);
+
+        let focus_logs = self
+            .demo_log_request
+            .as_ref()
+            .is_none_or(|request| request.focus);
+        let opened_logs = self.try_open_demo_logs(window, cx);
+        // Opening a tab activates it, so a demo that should land on the SQL console re-selects
+        // that tab after the log panel exists. The log request is kept when the connection is not
+        // ready yet and retried from the connection event; the last demo SQL connection is
+        // remembered so that later retry still knows where to hand focus back.
+        if opened_logs
+            && !focus_logs
+            && let Some(id) = sql_connection.or(self.demo_sql_connection)
+        {
+            self.select_connection_panel(id, window, cx);
+        }
+    }
+
+    /// Opens the pending demo terminal tab once its connection profile has loaded.
+    fn try_open_demo_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(request) = self.demo_terminal_request.clone() else {
+            return false;
+        };
+        let Some(id) = self
+            .profiles
+            .read(cx)
+            .profiles
+            .iter()
+            .find(|profile| profile.name == request.connection_name)
+            .map(|profile| profile.id)
+        else {
+            return false;
+        };
+        self.demo_terminal_request = None;
+        self.request_terminal_launch(id, request.namespace, TerminalAction::Embedded, window, cx);
+        true
+    }
+
+    /// Opens the pending demo log panel once its connection is ready.
+    fn try_open_demo_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(request) = self.demo_log_request.clone() else {
+            return false;
+        };
+        let Some(id) = self
+            .profiles
+            .read(cx)
+            .profiles
+            .iter()
+            .find(|profile| profile.name == request.connection_name)
+            .map(|profile| profile.id)
+        else {
+            return false;
+        };
+        if self.connections.read(cx).logs(id).is_none() {
+            self.connections
+                .update(cx, |manager, cx| manager.ensure_connected(id, cx));
+            return false;
+        }
+
+        self.demo_log_request = None;
+        let target = LogTarget {
+            kind: Some(ResourceKind::Pod),
+            namespace: Some(request.namespace.clone()),
+            name: request.pod_name.clone(),
+            container: None,
+        };
+        let title = format!("{}/{}", request.namespace, request.pod_name);
+        self.open_logs(id, target, title, request.focus, window, cx);
+        true
+    }
+
+    /// Selects a dock tab, zooming out first when its group is hidden behind a zoomed one.
+    fn select_dock_panel(&self, panel_id: PanelId, window: &mut Window, cx: &mut Context<Self>) {
+        self.dock_area.update(cx, |area, cx| {
+            let hidden = area
+                .zoomed_group()
+                .is_some_and(|zoomed| panel_group(area, panel_id) != Some(zoomed));
+            if hidden {
+                area.set_zoomed_out(window, cx);
+            }
+            area.select_panel(panel_id, window, cx);
+        });
+    }
+
+    /// Adds a panel to the center region, zooming out first when its group would be hidden.
+    fn add_center_panel(
+        &self,
+        panel_view: Arc<dyn BasePanelView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dock_area.update(cx, |area, cx| {
+            let hidden = area
+                .zoomed_group()
+                .is_some_and(|zoomed| center_merge_group(area) != Some(zoomed));
+            if hidden {
+                area.set_zoomed_out(window, cx);
+            }
+            area.add_panel_view(panel_view, DockPlacement::Center, None, window, cx);
+        });
+    }
+
+    fn select_connection_panel(&self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel_id) = self
+            .consoles
+            .most_recent(id)
+            .map(|entry| entry.value.panel_id)
+        else {
+            return;
+        };
+        self.select_dock_panel(panel_id, window, cx);
+    }
+
+    /// Opens or focuses the log panel of a resource target.
+    fn open_logs(
+        &mut self,
+        connection_id: Uuid,
+        target: LogTarget,
+        title: String,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = log_key(connection_id, &target);
+        if let Some(tab) = self.log_panels.get(&key) {
+            let panel_id = PanelId::from(tab.panel.entity_id());
+            if self.dock_area.read(cx).panel(panel_id).is_some() {
+                if focus {
+                    self.select_dock_panel(panel_id, window, cx);
+                }
+                return;
+            }
+            self.log_panels.remove(&key);
+        }
+
+        let Some(provider) = self.connections.read(cx).logs(connection_id) else {
+            return;
+        };
+        let profile = self.profiles.read(cx).profile(connection_id).cloned();
+        let connection_color = profile.as_ref().and_then(|profile| profile.color);
+        let profile_kind = profile.as_ref().map(|profile| profile.kind);
+        let source = LogSource {
+            connection_id,
+            title: SharedString::from(title),
+            provider,
+            target,
+            follow: true,
+            tail_lines: Some(500),
+        };
+        let panel = cx.new(|cx| {
+            LogPanel::new_with_profile_kind(source, connection_color, profile_kind, window, cx)
+        });
+        let subscription = cx.subscribe_in(
+            &panel,
+            window,
+            |this, _panel, event: &LogPanelEvent, window, cx| match event {
+                LogPanelEvent::OpenTerminal {
+                    connection_id,
+                    namespace,
+                } => {
+                    this.request_terminal_launch(
+                        *connection_id,
+                        namespace.clone(),
+                        TerminalAction::Embedded,
+                        window,
+                        cx,
+                    );
+                }
+            },
+        );
+        let panel_view = panel_handle(panel.clone());
+        self.log_panels.insert(
+            key,
+            OpenTab {
+                panel: OpenPanel::Log(panel),
+                _subscription: Some(subscription),
+            },
+        );
+        self.add_center_panel(panel_view, window, cx);
+    }
+
+    /// Opens or focuses the YAML / Describe viewer of a resource.
+    fn open_resource(
+        &mut self,
+        connection_id: Uuid,
+        reference: ResourceRef,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = resource_key(connection_id, &reference);
+        if let Some(tab) = self.resource_panels.get(&key) {
+            let panel_id = PanelId::from(tab.panel.entity_id());
+            if self.dock_area.read(cx).panel(panel_id).is_some() {
+                if focus {
+                    self.select_dock_panel(panel_id, window, cx);
+                }
+                return;
+            }
+            self.resource_panels.remove(&key);
+        }
+
+        let Some(provider) = self.connections.read(cx).resources(connection_id) else {
+            return;
+        };
+        let connection_color = self
+            .profiles
+            .read(cx)
+            .profile(connection_id)
+            .and_then(|profile| profile.color);
+        let panel = cx
+            .new(|cx| ResourcePanel::new(connection_id, provider, reference, connection_color, cx));
+        let panel_view = panel_handle(panel.clone());
+        let subscription = cx.subscribe_in(
+            &panel,
+            window,
+            |this, _, event: &ResourcePanelEvent, window, cx| match event {
+                ResourcePanelEvent::OpenCopilot { focus, prompt } => {
+                    this.open_copilot_for_focus(focus.clone(), Some(prompt.clone()), window, cx);
+                }
+                ResourcePanelEvent::OpenTerminal {
+                    connection_id,
+                    namespace,
+                } => {
+                    this.request_terminal_launch(
+                        *connection_id,
+                        namespace.clone(),
+                        TerminalAction::Embedded,
+                        window,
+                        cx,
+                    );
+                }
+            },
+        );
+        self.resource_panels.insert(
+            key,
+            OpenTab {
+                panel: OpenPanel::Resource(panel),
+                _subscription: Some(subscription),
+            },
+        );
+        self.add_center_panel(panel_view, window, cx);
+    }
+
+    /// Whether the installed terminal backend is a simulated demo/test backend.
+    fn terminal_simulated(cx: &App) -> bool {
+        TerminalServices::global(cx).is_some_and(|services| services.backend.simulated())
+    }
+
+    fn terminal_read_only_message() -> &'static str {
+        "A shell can't enforce Read-Only. Turn it off on this connection first."
+    }
+
+    fn terminal_context_label(profile: &ConnectionProfile) -> String {
+        match &profile.auth {
+            AuthMethod::Kubeconfig { context, .. } if !context.trim().is_empty() => {
+                context.trim().to_string()
+            }
+            _ if !profile.host.trim().is_empty() => profile.host.trim().to_string(),
+            _ => "default".to_string(),
+        }
+    }
+
+    fn terminal_namespace_label(profile: &ConnectionProfile, namespace: Option<&str>) -> String {
+        namespace
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                profile
+                    .database
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "context default".to_string())
+    }
+
+    fn terminal_profile_matches(left: &ConnectionProfile, right: &ConnectionProfile) -> bool {
+        left.kind == right.kind
+            && left.host == right.host
+            && left.port == right.port
+            && left.auth == right.auth
+            && left.database == right.database
+            && left.name == right.name
+            && left.environment == right.environment
+            && left.read_only == right.read_only
+            && left.tls == right.tls
+    }
+
+    fn set_terminal_status_error(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        let message = StatusMessage::error(message);
+        self.profiles
+            .update(cx, |model, cx| model.set_status(message, cx));
+        cx.notify();
+    }
+
+    /// Runs the unified safety gate for opening, restarting or externally launching a terminal.
+    fn request_terminal_launch(
+        &mut self,
+        connection_id: Uuid,
+        namespace: Option<String>,
+        action: TerminalAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.profiles.read(cx).profile(connection_id).cloned() else {
+            self.set_terminal_status_error(
+                "Connection profile no longer exists — terminal cancelled",
+                cx,
+            );
+            return;
+        };
+        if profile.kind != ServiceKind::Kubernetes {
+            self.set_terminal_status_error(
+                "Interactive terminals are only available for Kubernetes connections",
+                cx,
+            );
+            return;
+        }
+
+        let simulated = Self::terminal_simulated(cx);
+        if simulated {
+            if matches!(action, TerminalAction::External) {
+                self.set_terminal_status_error("External terminals are disabled in demo mode", cx);
+                return;
+            }
+            self.run_terminal_action(action, profile, namespace, simulated, window, cx);
+            return;
+        }
+
+        if profile.read_only {
+            match action {
+                TerminalAction::Embedded => {
+                    self.open_blocked_terminal_tab(profile, namespace, window, cx);
+                }
+                TerminalAction::External => {
+                    self.set_terminal_status_error(Self::terminal_read_only_message(), cx);
+                }
+                TerminalAction::Restart(panel) => {
+                    self.next_terminal_restart_generation(panel.entity_id());
+                    panel.update(cx, |panel, cx| panel.restart_with_profile(profile, cx));
+                }
+            }
+            return;
+        }
+
+        if env_style::requires_write_confirmation(profile.environment, profile.read_only) {
+            self.open_terminal_confirm_dialog(profile, namespace, action, window, cx);
+            return;
+        }
+
+        self.run_terminal_action(action, profile, namespace, simulated, window, cx);
+    }
+
+    fn run_terminal_action(
+        &mut self,
+        action: TerminalAction,
+        profile: ConnectionProfile,
+        namespace: Option<String>,
+        simulated: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            TerminalAction::Embedded => {
+                self.spawn_embedded_terminal(profile, namespace, simulated, window, cx);
+            }
+            TerminalAction::External => {
+                self.spawn_external_terminal(profile, namespace, cx);
+            }
+            TerminalAction::Restart(panel) => {
+                self.restart_embedded_terminal(panel, profile, namespace, simulated, window, cx);
+            }
+        }
+    }
+
+    /// Allocates the next restart generation for a terminal panel.
+    fn next_terminal_restart_generation(&mut self, panel_id: EntityId) -> u64 {
+        let generation = self
+            .terminal_restart_generations
+            .entry(panel_id)
+            .or_insert(0);
+        *generation = generation.wrapping_add(1);
+        *generation
+    }
+
+    /// Stops the old shell, resolves a fresh [`ShellContext`] off the UI thread and restarts.
+    ///
+    /// Stale async results are discarded when the panel was closed or a newer restart started.
+    fn restart_embedded_terminal(
+        &mut self,
+        panel: Entity<K8sTerminalPanel>,
+        profile: ConnectionProfile,
+        namespace: Option<String>,
+        simulated: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        panel.update(cx, |panel, cx| panel.shutdown(cx));
+
+        let panel_id = panel.entity_id();
+        let generation = self.next_terminal_restart_generation(panel_id);
+
+        let Some(factory) = AppServices::global(cx).providers.get(profile.kind) else {
+            self.set_terminal_status_error("Kubernetes provider is not registered", cx);
+            return;
+        };
+        let secrets = AppServices::global(cx).secrets.clone();
+        let context_profile = profile.clone();
+        let context_namespace = namespace;
+        let task = runtime::spawn_blocking_io(cx, move || -> CoreResult<ShellContext> {
+            let ns = context_namespace
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            factory.shell_context(&context_profile, secrets.as_ref(), ns)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if !this.terminal_panels.contains_key(&panel_id)
+                    || this.terminal_restart_generations.get(&panel_id).copied() != Some(generation)
+                {
+                    return;
+                }
+                match outcome {
+                    Ok(context) => {
+                        let Some(live) = this.profiles.read(cx).profile(profile.id).cloned() else {
+                            this.set_terminal_status_error(
+                                "Connection profile was deleted — terminal cancelled",
+                                cx,
+                            );
+                            return;
+                        };
+                        if live.kind != ServiceKind::Kubernetes {
+                            this.set_terminal_status_error(
+                                "Connection changed — terminal cancelled",
+                                cx,
+                            );
+                            return;
+                        }
+                        if !simulated
+                            && (live.read_only || !Self::terminal_profile_matches(&profile, &live))
+                        {
+                            this.set_terminal_status_error(
+                                "Connection changed — terminal cancelled",
+                                cx,
+                            );
+                            return;
+                        }
+                        panel.update(cx, |panel, cx| {
+                            panel.restart_with(live, context, window, cx);
+                        });
+                    }
+                    Err(error) => {
+                        this.set_terminal_status_error(
+                            format!("Could not prepare terminal shell: {error}"),
+                            cx,
+                        );
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Opens the production confirmation gating every shell action on a writable Prod cluster.
+    fn open_terminal_confirm_dialog(
+        &mut self,
+        profile: ConnectionProfile,
+        namespace: Option<String>,
+        action: TerminalAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let context = Self::terminal_context_label(&profile);
+        let namespace_label = Self::terminal_namespace_label(&profile, namespace.as_deref());
+        let preview = format!(
+            "Cluster: {}\nContext: {}\nNamespace: {}",
+            profile.name, context, namespace_label
+        );
+        let database = Some(format!("{context} · {namespace_label}"));
+        let mut warning = "Commands run directly against Production.".to_string();
+        if matches!(action, TerminalAction::External) {
+            warning.push_str(" Already-open external shells cannot be revoked by Kestrel.");
+        }
+        let labels = dialogs::ProdConfirmLabels::new("Open Production Shell", "Open Shell");
+        let snapshot = profile.clone();
+        let connection_name = profile.name.clone();
+        let workspace = cx.entity().downgrade();
+        dialogs::open_prod_write_confirm_dialog_with_labels(
+            connection_name,
+            database,
+            preview,
+            None,
+            Some(warning),
+            labels,
+            move |window, cx| {
+                let snapshot = snapshot.clone();
+                let namespace = namespace.clone();
+                let action = action.clone();
+                let _ = workspace.update(cx, |this, cx| {
+                    this.confirm_terminal_launch(snapshot, namespace, action, window, cx);
+                });
+            },
+            window,
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Re-validates the live profile after the production confirmation callback fires.
+    fn confirm_terminal_launch(
+        &mut self,
+        snapshot: ConnectionProfile,
+        namespace: Option<String>,
+        action: TerminalAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(live) = self.profiles.read(cx).profile(snapshot.id).cloned() else {
+            self.set_terminal_status_error(
+                "Connection profile was deleted — terminal cancelled",
+                cx,
+            );
+            return;
+        };
+        if live.kind != ServiceKind::Kubernetes {
+            self.set_terminal_status_error("Connection changed — terminal cancelled", cx);
+            return;
+        }
+        if live.read_only {
+            self.set_terminal_status_error(Self::terminal_read_only_message(), cx);
+            return;
+        }
+        if !Self::terminal_profile_matches(&snapshot, &live) {
+            self.set_terminal_status_error("Connection changed — terminal cancelled", cx);
+            return;
+        }
+        let simulated = Self::terminal_simulated(cx);
+        self.run_terminal_action(action, live, namespace, simulated, window, cx);
+    }
+
+    fn open_blocked_terminal_tab(
+        &mut self,
+        profile: ConnectionProfile,
+        namespace: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let context = ShellContext {
+            kubeconfig: String::new(),
+            context: Self::terminal_context_label(&profile),
+            namespace: Self::terminal_namespace_label(&profile, namespace.as_deref()),
+            warnings: Vec::new(),
+        };
+        self.open_terminal_tab(profile, context, namespace, false, window, cx);
+    }
+
+    fn spawn_embedded_terminal(
+        &mut self,
+        profile: ConnectionProfile,
+        namespace: Option<String>,
+        simulated: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(factory) = AppServices::global(cx).providers.get(profile.kind) else {
+            self.set_terminal_status_error("Kubernetes provider is not registered", cx);
+            return;
+        };
+        let secrets = AppServices::global(cx).secrets.clone();
+        let context_profile = profile.clone();
+        let context_namespace = namespace.clone();
+        let task = runtime::spawn_blocking_io(cx, move || -> CoreResult<ShellContext> {
+            let ns = context_namespace
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            factory.shell_context(&context_profile, secrets.as_ref(), ns)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = task.await;
+            let _ = this.update_in(cx, |this, window, cx| match outcome {
+                Ok(context) => {
+                    let Some(live) = this.profiles.read(cx).profile(profile.id).cloned() else {
+                        this.set_terminal_status_error(
+                            "Connection profile was deleted — terminal cancelled",
+                            cx,
+                        );
+                        return;
+                    };
+                    if live.kind != ServiceKind::Kubernetes {
+                        this.set_terminal_status_error(
+                            "Connection changed — terminal cancelled",
+                            cx,
+                        );
+                        return;
+                    }
+                    if !simulated
+                        && (live.read_only || !Self::terminal_profile_matches(&profile, &live))
+                    {
+                        this.set_terminal_status_error(
+                            "Connection changed — terminal cancelled",
+                            cx,
+                        );
+                        return;
+                    }
+                    this.open_terminal_tab(live, context, namespace, simulated, window, cx);
+                }
+                Err(error) => {
+                    this.set_terminal_status_error(
+                        format!("Could not prepare terminal shell: {error}"),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn open_terminal_tab(
+        &mut self,
+        profile: ConnectionProfile,
+        context: ShellContext,
+        requested_namespace: Option<String>,
+        simulated: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let existing = self
+            .terminal_panels
+            .values()
+            .filter(|tab| {
+                matches!(
+                    &tab.panel,
+                    OpenPanel::Terminal(panel) if panel.read(cx).profile().id == profile.id
+                )
+            })
+            .count();
+        let ordinal = existing + 1;
+        let title = if ordinal <= 1 {
+            profile.name.clone()
+        } else {
+            format!("{} ({ordinal})", profile.name)
+        };
+
+        let panel_profile = profile.clone();
+        let panel_context = context.clone();
+        let panel_namespace = requested_namespace.clone();
+        let panel = cx.new(|cx| {
+            if simulated {
+                K8sTerminalPanel::new_with_simulated_read_only_and_requested_namespace(
+                    panel_profile,
+                    panel_context,
+                    panel_namespace,
+                    cx,
+                )
+            } else {
+                K8sTerminalPanel::new_with_requested_namespace(
+                    panel_profile,
+                    panel_context,
+                    panel_namespace,
+                    cx,
+                )
+            }
+        });
+        panel.update(cx, |panel, cx| panel.set_tab_title(title, cx));
+
+        let subscription = cx.subscribe_in(
+            &panel,
+            window,
+            |this, panel, event: &K8sTerminalEvent, window, cx| match event {
+                K8sTerminalEvent::OpenExternal {
+                    connection_id,
+                    namespace,
+                } => {
+                    this.request_terminal_launch(
+                        *connection_id,
+                        namespace.clone(),
+                        TerminalAction::External,
+                        window,
+                        cx,
+                    );
+                }
+                K8sTerminalEvent::EditConnection(id) => {
+                    if let Some(profile) = this.profiles.read(cx).profile(*id).cloned() {
+                        this.open_edit_connection_dialog(profile, window, cx);
+                    }
+                }
+                K8sTerminalEvent::RequestRestart => {
+                    let id = panel.read(cx).profile().id;
+                    let namespace = panel.read(cx).requested_namespace().map(str::to_string);
+                    this.request_terminal_launch(
+                        id,
+                        namespace,
+                        TerminalAction::Restart(panel.clone()),
+                        window,
+                        cx,
+                    );
+                }
+            },
+        );
+
+        let panel_view = panel_handle(panel.clone());
+        self.terminal_panels.insert(
+            panel.entity_id(),
+            OpenTab {
+                panel: OpenPanel::Terminal(panel),
+                _subscription: Some(subscription),
+            },
+        );
+        self.add_center_panel(panel_view, window, cx);
+        cx.notify();
+    }
+
+    fn spawn_external_terminal(
+        &mut self,
+        profile: ConnectionProfile,
+        namespace: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(services) = TerminalServices::global(cx).cloned() else {
+            self.set_terminal_status_error("Terminal services are not configured", cx);
+            return;
+        };
+        if services.backend.simulated() {
+            self.set_terminal_status_error("External terminals are disabled in demo mode", cx);
+            return;
+        }
+        let Some(factory) = AppServices::global(cx).providers.get(profile.kind) else {
+            self.set_terminal_status_error("Kubernetes provider is not registered", cx);
+            return;
+        };
+        let secrets = AppServices::global(cx).secrets.clone();
+        let task = runtime::spawn_blocking_io(cx, move || -> CoreResult<()> {
+            let ns = namespace
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            let context = factory.shell_context(&profile, secrets.as_ref(), ns)?;
+            if let Err(error) = sweep_stale_sessions() {
+                tracing::warn!(error = %error, "could not sweep stale terminal sessions");
+            }
+            let mut prepared = prepare_external_shell(&profile.name, &context, None)?;
+            match services.launcher.launch(&prepared) {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    prepared.cleanup();
+                    Err(error)
+                }
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            let _ = this.update(cx, |this, cx| match outcome {
+                Ok(()) => {
+                    this.ensure_external_sweeper(cx);
+                    cx.notify();
+                }
+                Err(error) => {
+                    this.set_terminal_status_error(
+                        format!("Could not open external terminal: {error}"),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn ensure_external_sweeper(&mut self, cx: &mut Context<Self>) {
+        if self.external_sweep_task.is_some() {
+            return;
+        }
+        self.external_sweep_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(60))
+                    .await;
+                let alive = this
+                    .update(cx, |_this, cx| {
+                        runtime::spawn_blocking_io(cx, || -> CoreResult<()> {
+                            if let Err(error) = sweep_stale_sessions() {
+                                tracing::warn!(
+                                    error = %error,
+                                    "could not sweep stale terminal sessions"
+                                );
+                            }
+                            Ok(())
+                        })
+                        .detach();
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Shuts down every open embedded terminal session during application quit.
+    pub fn shutdown_terminals(&mut self, cx: &mut Context<Self>) {
+        let panels: Vec<Entity<K8sTerminalPanel>> = self
+            .terminal_panels
+            .values()
+            .filter_map(|tab| match &tab.panel {
+                OpenPanel::Terminal(panel) => Some(panel.clone()),
+                _ => None,
+            })
+            .collect();
+        for panel in panels {
+            panel.update(cx, |panel, cx| panel.shutdown(cx));
+        }
+        cx.notify();
+    }
+
+    /// Opens or focuses the ER diagram tab identified by connection, database and scope.
+    fn open_diagram(
+        &mut self,
+        connection_id: Uuid,
+        database: Option<String>,
+        scope: DiagramScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.has_registered_sql_provider(connection_id, cx) {
+            return;
+        }
+        let Some(profile) = self.profiles.read(cx).profile(connection_id).cloned() else {
+            return;
+        };
+        let key = diagram_key(connection_id, database.as_deref(), &scope);
+        if let Some(tab) = self.diagram_panels.get(&key) {
+            let panel_id = tab.panel_id();
+            if self.dock_area.read(cx).panel(panel_id).is_some() {
+                self.select_dock_panel(panel_id, window, cx);
+                return;
+            }
+            self.diagram_panels.remove(&key);
+        }
+
+        let connections = self.connections.clone();
+        let db_for_connect = database.clone();
+        let id = profile.id;
+        self.connections
+            .update(cx, |manager, cx| match db_for_connect {
+                Some(database) => manager.ensure_database_connected(id, database, cx),
+                None => manager.ensure_connected(id, cx),
+            });
+
+        let panel =
+            cx.new(|cx| DiagramPanel::new(profile, connections, database, scope, window, cx));
+        let panel_view = panel_handle(panel.clone());
+        let subscription = cx.subscribe_in(
+            &panel,
+            window,
+            |this, panel, event: &DiagramPanelEvent, _window, cx| match event {
+                DiagramPanelEvent::Closed(_) => {
+                    this.diagram_panels
+                        .retain(|_, tab| tab.panel.entity_id() != panel.entity_id());
+                    cx.notify();
+                }
+                DiagramPanelEvent::TitleChanged => {
+                    this.dock_area.update(cx, |_, cx| cx.notify());
+                }
+            },
+        );
+        self.diagram_panels.insert(
+            key,
+            OpenTab {
+                panel: OpenPanel::Diagram(panel),
+                _subscription: Some(subscription),
+            },
+        );
+        self.add_center_panel(panel_view, window, cx);
+    }
+
+    /// Whether `connection_id` names a SQL connection whose provider is registered.
+    fn has_registered_sql_provider(&self, connection_id: Uuid, cx: &App) -> bool {
+        let Some(profile) = self.profiles.read(cx).profile(connection_id) else {
+            return false;
+        };
+        let providers = AppServices::global(cx).providers.clone();
+        panel_flavor(profile, providers.as_ref()) == PanelFlavor::Sql
+    }
+
+    /// Whether `connection_id` names a MongoDB connection whose provider is registered.
+    fn has_registered_document_provider(&self, connection_id: Uuid, cx: &App) -> bool {
+        let Some(profile) = self.profiles.read(cx).profile(connection_id) else {
+            return false;
+        };
+        let providers = AppServices::global(cx).providers.clone();
+        panel_flavor(profile, providers.as_ref()) == PanelFlavor::Document
+    }
+
+    /// Opens a dedicated MongoDB collection tab, or focuses the existing one.
+    fn open_mongo_collection(
+        &mut self,
+        connection_id: Uuid,
+        database: Option<String>,
+        table: TableRef,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.profiles.read(cx).profile(connection_id).cloned() else {
+            return;
+        };
+        let database = database.or_else(|| profile.database.clone());
+        let key = mongo_key(connection_id, database.as_deref(), Some(&table.name));
+        if let Some(tab) = self.mongo_panels.get(&key) {
+            let panel_id = tab.panel_id();
+            if self.dock_area.read(cx).panel(panel_id).is_some() {
+                self.select_dock_panel(panel_id, window, cx);
+                return;
+            }
+            self.mongo_panels.remove(&key);
+        }
+        let Some(database) = database else {
+            return;
+        };
+        let collection_type = collection_type_from_kind(&table.kind);
+        let profiles = self.profiles.clone();
+        let connections = self.connections.clone();
+        let panel = cx.new(|cx| {
+            MongoPanel::for_collection(
+                profile,
+                profiles,
+                connections,
+                database,
+                table.name.clone(),
+                collection_type,
+                window,
+                cx,
+            )
+        });
+        let open = OpenPanel::Mongo(panel);
+        let panel_view = self.build_domain_tab(connection_id, open, window, cx);
+        self.add_center_panel(panel_view, window, cx);
+    }
+
+    fn on_explorer_event(
+        &mut self,
+        event: ExplorerEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            ExplorerEvent::Selected(id) => {
+                // Selection alone never forces a tab open; only its title bar follows it.
+                self.profiles
+                    .update(cx, |model, cx| model.select(Some(id), cx));
+            }
+            ExplorerEvent::OpenConsole {
+                connection_id,
+                database,
+            } => {
+                if self.has_registered_sql_provider(connection_id, cx) {
+                    let switch_database = database.is_some();
+                    let _ = self.reuse_or_open_console(
+                        connection_id,
+                        database,
+                        switch_database,
+                        window,
+                        cx,
+                    );
+                } else {
+                    self.open_connection(connection_id, window, cx);
+                    if let Some(database) = database {
+                        self.with_sql_panel(connection_id, cx, |panel, cx| {
+                            panel.set_active_database(Some(database), cx);
+                        });
+                    }
+                }
+            }
+            ExplorerEvent::NewConsole {
+                connection_id,
+                database,
+            } => {
+                self.new_console(connection_id, database, window, cx);
+            }
+            ExplorerEvent::NewDataSource(kind) => {
+                // Close the dropdown menu before opening the dialog so its focus restoration
+                // cannot steal focus back from the new dialog.
+                cx.defer_in(window, move |this, window, cx| {
+                    this.open_new_connection_dialog(kind, window, cx);
+                });
+            }
+            ExplorerEvent::ImportFromDbeaver => {
+                cx.defer_in(window, move |this, window, cx| {
+                    this.open_dbeaver_import_dialog(window, cx);
+                });
+            }
+            ExplorerEvent::ImportFromDataGrip => {
+                cx.defer_in(window, move |this, window, cx| {
+                    this.open_datagrip_import_dialog(window, cx);
+                });
+            }
+            ExplorerEvent::OpenTable {
+                connection_id,
+                database,
+                table,
+            } => {
+                if self.has_registered_sql_provider(connection_id, cx) {
+                    self.open_table_console(connection_id, database, table, window, cx);
+                } else if self.has_registered_document_provider(connection_id, cx) {
+                    self.open_mongo_collection(connection_id, database, table, window, cx);
+                } else {
+                    self.open_connection(connection_id, window, cx);
+                }
+            }
+            ExplorerEvent::ShowDiagram {
+                connection_id,
+                database,
+                scope,
+            } => {
+                self.open_diagram(connection_id, database, scope, window, cx);
+            }
+            ExplorerEvent::InsertText {
+                connection_id,
+                text,
+            } => {
+                if self.has_registered_sql_provider(connection_id, cx) {
+                    if let Some(panel) =
+                        self.reuse_or_open_console(connection_id, None, false, window, cx)
+                    {
+                        panel.update(cx, |panel, cx| {
+                            panel.insert_text(&text, window, cx);
+                        });
+                    }
+                } else {
+                    self.open_connection(connection_id, window, cx);
+                }
+            }
+            ExplorerEvent::ShowRoutineDefinition {
+                connection_id,
+                database,
+                routine,
+            } => {
+                let provider = {
+                    let manager = self.connections.read(cx);
+                    manager.sql_for_database(connection_id, database.as_deref())
+                };
+                let Some(provider) = provider else {
+                    if let Some(panel) = self.open_new_console(connection_id, database, window, cx)
+                    {
+                        panel.update(cx, |panel, cx| {
+                            panel.set_editor_text(
+                                "-- Failed to load routine definition:\n\
+                                 -- No active connection for this database.",
+                                window,
+                                cx,
+                            );
+                        });
+                    }
+                    return;
+                };
+                let task = runtime::spawn_io(cx, async move {
+                    provider.get_routine_definition(&routine).await
+                });
+                cx.spawn_in(window, async move |this, cx| {
+                    let result = task.await;
+                    let text = match result {
+                        Ok(sql) => sql,
+                        Err(err) => routine_definition_error_comment(&err.to_string()),
+                    };
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        let Some(panel) =
+                            this.open_new_console(connection_id, database, window, cx)
+                        else {
+                            return;
+                        };
+                        panel.update(cx, |panel, cx| panel.set_editor_text(text, window, cx));
+                    });
+                })
+                .detach();
+            }
+            ExplorerEvent::Edit(id) => {
+                let profile = self.profiles.read(cx).profile(id).cloned();
+                if let Some(profile) = profile {
+                    self.open_edit_connection_dialog(profile, window, cx);
+                }
+            }
+            ExplorerEvent::ConfigureDatabases(id) => {
+                if self.profiles.read(cx).profile(id).is_some() {
+                    dialogs::open_database_picker_dialog(
+                        id,
+                        self.profiles.clone(),
+                        self.connections.clone(),
+                        window,
+                        cx,
+                    );
+                }
+            }
+            ExplorerEvent::Delete(id) => {
+                let profile = self.profiles.read(cx).profile(id).cloned();
+                if let Some(profile) = profile {
+                    self.confirm_delete(profile, window, cx);
+                }
+            }
+            ExplorerEvent::OpenLogs {
+                connection_id,
+                target,
+                title,
+            } => {
+                self.open_logs(connection_id, target, title, true, window, cx);
+            }
+            ExplorerEvent::InspectResource {
+                connection_id,
+                reference,
+            } => {
+                self.on_inspect_resource(connection_id, reference, window, cx);
+            }
+            ExplorerEvent::OpenTerminal {
+                connection_id,
+                namespace,
+                external,
+            } => {
+                self.request_terminal_launch(
+                    connection_id,
+                    namespace,
+                    if external {
+                        TerminalAction::External
+                    } else {
+                        TerminalAction::Embedded
+                    },
+                    window,
+                    cx,
+                );
+            }
+            ExplorerEvent::OpenRole {
+                connection_id,
+                role,
+            } => {
+                cx.defer_in(window, move |this, window, cx| {
+                    dialogs::open_role_dialog(
+                        connection_id,
+                        role.clone(),
+                        this.profiles.clone(),
+                        this.connections.clone(),
+                        window,
+                        cx,
+                    );
+                });
+            }
+            ExplorerEvent::InspectPrincipal {
+                connection_id,
+                database,
+                kind,
+                principal,
+            } => {
+                cx.defer_in(window, move |this, window, cx| {
+                    dialogs::open_principal_dialog(
+                        connection_id,
+                        database.clone(),
+                        kind,
+                        principal.clone(),
+                        this.connections.clone(),
+                        window,
+                        cx,
+                    );
+                });
+            }
+        }
+    }
+
+    /// Opens or focuses the panel that owns the inspected resource.
+    ///
+    /// Kubernetes and unknown kinds keep the generic resource viewer; Redis databases, RabbitMQ
+    /// virtual hosts, MinIO buckets and Jenkins jobs focus the matching domain panel instead.
+    fn on_inspect_resource(
+        &mut self,
+        connection_id: Uuid,
+        reference: ResourceRef,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.profiles.read(cx).profile(connection_id).cloned() else {
+            return;
+        };
+        let providers = AppServices::global(cx).providers.clone();
+        let flavor = panel_flavor(&profile, providers.as_ref());
+
+        match route_resource(flavor, &reference) {
+            ResourceRoute::KvDatabase(index) => {
+                self.open_connection(connection_id, window, cx);
+                if let Some(tab) = self.connection_panels.get(&connection_id)
+                    && let OpenPanel::Kv(panel) = &tab.panel
+                {
+                    let panel = panel.clone();
+                    panel.update(cx, |panel, cx| panel.focus_database(index, window, cx));
+                }
+            }
+            ResourceRoute::QueueVHost(vhost) => {
+                self.open_connection(connection_id, window, cx);
+                if let Some(tab) = self.connection_panels.get(&connection_id)
+                    && let OpenPanel::Queue(panel) = &tab.panel
+                {
+                    let panel = panel.clone();
+                    panel.update(cx, |panel, cx| panel.focus_vhost(vhost, window, cx));
+                }
+            }
+            ResourceRoute::Bucket(bucket) => {
+                self.open_connection(connection_id, window, cx);
+                if let Some(tab) = self.connection_panels.get(&connection_id)
+                    && let OpenPanel::Bucket(panel) = &tab.panel
+                {
+                    let panel = panel.clone();
+                    panel.update(cx, |panel, cx| panel.focus_bucket(bucket, window, cx));
+                }
+            }
+            ResourceRoute::CiCdJob(job) => {
+                self.open_connection(connection_id, window, cx);
+                if let Some(tab) = self.connection_panels.get(&connection_id)
+                    && let OpenPanel::CiCd(panel) = &tab.panel
+                {
+                    let panel = panel.clone();
+                    panel.update(cx, |panel, cx| panel.focus_job(job, window, cx));
+                }
+            }
+            ResourceRoute::Resource => {
+                self.open_resource(connection_id, reference, true, window, cx);
+            }
+        }
+    }
+
+    fn open_new_connection_dialog(
+        &mut self,
+        kind: ServiceKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        dialogs::open_new_connection_dialog(kind, self.profiles.clone(), window, cx);
+    }
+
+    fn open_edit_connection_dialog(
+        &mut self,
+        profile: ConnectionProfile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        dialogs::open_edit_connection_dialog(profile, self.profiles.clone(), window, cx);
+    }
+
+    fn open_service_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dbeaver_workspace = cx.entity();
+        let datagrip_workspace = cx.entity();
+        dialogs::open_service_picker_dialog_with_imports(
+            self.profiles.clone(),
+            Some(Rc::new(move |window, cx| {
+                let workspace = dbeaver_workspace.clone();
+                workspace.update(cx, |this, cx| {
+                    this.open_dbeaver_import_dialog(window, cx);
+                });
+            })),
+            Some(Rc::new(move |window, cx| {
+                let workspace = datagrip_workspace.clone();
+                workspace.update(cx, |this, cx| {
+                    this.open_datagrip_import_dialog(window, cx);
+                });
+            })),
+            window,
+            cx,
+        );
+    }
+
+    /// Opens the DBeaver import dialog for the current Kestrel profiles.
+    pub fn open_dbeaver_import_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let existing_profiles = self.profiles.read(cx).profiles.clone();
+        let workspace = cx.entity();
+        dialogs::open_dbeaver_import_dialog(
+            existing_profiles,
+            move |entries, _window, cx| {
+                let workspace = workspace.clone();
+                workspace.update(cx, |this, cx| {
+                    this.import_connections(entries, cx);
+                });
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Opens the DataGrip import dialog for the current Kestrel profiles.
+    pub fn open_datagrip_import_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let existing_profiles = self.profiles.read(cx).profiles.clone();
+        let workspace = cx.entity();
+        dialogs::open_datagrip_import_dialog(
+            existing_profiles,
+            move |entries, _window, cx| {
+                let workspace = workspace.clone();
+                workspace.update(cx, |this, cx| {
+                    this.import_connections_from(entries, "DataGrip", cx);
+                });
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Persists imported profiles and their non-empty secrets, then refreshes the profile list.
+    ///
+    /// Secrets go through the profile service's secret store keyed by profile id; plaintext
+    /// passwords are never written into the profile document. Each entry is validated and saved
+    /// independently so one invalid connection cannot roll back or hide the others.
+    pub fn import_connections(
+        &mut self,
+        entries: Vec<(ConnectionProfile, Option<String>)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.import_connections_from(entries, "DBeaver", cx);
+    }
+
+    /// Persists imported profiles and reports `source_label` in the status message.
+    pub fn import_connections_from(
+        &mut self,
+        entries: Vec<(ConnectionProfile, Option<String>)>,
+        source_label: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        if entries.is_empty() {
+            return;
+        }
+        let services = AppServices::global(cx);
+        let service = services.profile_service();
+        let task = runtime::spawn_blocking_io(cx, move || -> CoreResult<(usize, Vec<String>)> {
+            let mut imported_count = 0usize;
+            let mut failures = Vec::new();
+            for (profile, secret) in entries {
+                let label = profile.name.clone();
+                match service.save(profile, secret.filter(|secret| !secret.is_empty())) {
+                    Ok(()) => imported_count += 1,
+                    Err(error) => failures.push(format!("{label}: {error}")),
+                }
+            }
+            Ok((imported_count, failures))
+        });
+
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                let (imported_count, failures) = match result {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        this.profiles.update(cx, |model, cx| {
+                            model.set_status(
+                                StatusMessage::error(format!(
+                                    "{source_label} import failed: {error}"
+                                )),
+                                cx,
+                            );
+                        });
+                        cx.notify();
+                        return;
+                    }
+                };
+                if imported_count > 0 {
+                    let message = if failures.is_empty() {
+                        format!("Imported {imported_count} connections from {source_label}")
+                    } else {
+                        format!(
+                            "Imported {imported_count} from {source_label} ({} failed: {})",
+                            failures.len(),
+                            failures.join("; ")
+                        )
+                    };
+                    this.profiles.update(cx, |model, cx| {
+                        model.set_status(
+                            if failures.is_empty() {
+                                StatusMessage::success(message)
+                            } else {
+                                StatusMessage::error(message)
+                            },
+                            cx,
+                        );
+                        model.reload(cx);
+                    });
+                    cx.notify();
+                } else if !failures.is_empty() {
+                    let message = format!(
+                        "{source_label} import failed ({} failed: {})",
+                        failures.len(),
+                        failures.join("; ")
+                    );
+                    this.profiles.update(cx, |model, cx| {
+                        model.set_status(StatusMessage::error(message), cx);
+                    });
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn open_ai_settings_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        dialogs::open_ai_settings_dialog(window, cx);
+    }
+
+    /// Registers a SQL console and wires its events for both live opening and session restore.
+    fn build_console(
+        &mut self,
+        panel: Entity<SqlPanel>,
+        connection_id: Uuid,
+        ordinal: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Arc<dyn BasePanelView> {
+        let console_key = panel.entity_id();
+        let panel_id = PanelId::from(console_key);
+        let subscription = cx.subscribe_in(
+            &panel,
+            window,
+            move |this, _panel, event: &SqlPanelEvent, window, cx| match event {
+                SqlPanelEvent::Closed(_) => {
+                    if this.consoles.remove(console_key).is_some() {
+                        cx.notify();
+                    }
+                }
+                SqlPanelEvent::Activated => this.consoles.touch(console_key),
+                SqlPanelEvent::TitleChanged => {
+                    this.dock_area.update(cx, |_, cx| cx.notify());
+                }
+                SqlPanelEvent::SessionChanged => {
+                    this.mark_session_dirty(cx);
+                    if this.center_tabs(None, cx).1 == Some(panel_id) {
+                        this.sync_copilot_context(cx);
+                    }
+                }
+                SqlPanelEvent::OpenCopilot { focus, prompt } => {
+                    this.open_copilot_for_focus(focus.clone(), prompt.clone(), window, cx);
+                }
+                SqlPanelEvent::ToggleResultOrientation => {
+                    this.toggle_sql_result_orientation(cx);
+                }
+            },
+        );
+
+        panel.update(cx, |panel, cx| panel.set_console_ordinal(ordinal, cx));
+        let orientation = self.sql_result_orientation;
+        panel.update(cx, |panel, cx| {
+            panel.set_external_result_pane(true);
+            panel.set_result_orientation(orientation, cx);
+        });
+        let result_view = cx.new(|cx| SqlResultIslandView::new(panel.clone(), cx));
+        let panel_view = panel_handle(panel.clone());
+        self.consoles.insert(
+            console_key,
+            connection_id,
+            ordinal,
+            ConsoleTab {
+                panel,
+                panel_id,
+                result_view,
+                _subscription: subscription,
+            },
+        );
+        panel_view
+    }
+
+    /// Registers a domain or summary panel and wires its events for live opening and restore.
+    fn build_domain_tab(
+        &mut self,
+        connection_id: Uuid,
+        open: OpenPanel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Arc<dyn BasePanelView> {
+        let subscription = match &open {
+            OpenPanel::Generic(panel) => cx.subscribe_in(
+                panel,
+                window,
+                |this, panel, event: &ConnectionPanelEvent, window, cx| {
+                    let ConnectionPanelEvent::Closed(id) = event;
+                    this.forget_closed_panel(*id, panel.entity_id(), window, cx);
+                },
+            ),
+            OpenPanel::Kv(panel) => cx.subscribe_in(
+                panel,
+                window,
+                |this, panel, event: &KvPanelEvent, window, cx| match event {
+                    KvPanelEvent::Closed(id) => {
+                        this.forget_closed_panel(*id, panel.entity_id(), window, cx);
+                    }
+                    KvPanelEvent::SessionChanged => {
+                        let panel_id = PanelId::from(panel.entity_id());
+                        this.mark_session_dirty(cx);
+                        if this.center_tabs(None, cx).1 == Some(panel_id) {
+                            this.sync_copilot_context(cx);
+                        }
+                    }
+                },
+            ),
+            OpenPanel::Queue(panel) => cx.subscribe_in(
+                panel,
+                window,
+                |this, panel, event: &QueuePanelEvent, window, cx| match event {
+                    QueuePanelEvent::Closed(id) => {
+                        this.forget_closed_panel(*id, panel.entity_id(), window, cx);
+                    }
+                    QueuePanelEvent::OpenCopilot { focus, prompt } => {
+                        this.open_copilot_for_focus(
+                            focus.clone(),
+                            Some(prompt.clone()),
+                            window,
+                            cx,
+                        );
+                    }
+                    QueuePanelEvent::SessionChanged => {
+                        let panel_id = PanelId::from(panel.entity_id());
+                        this.mark_session_dirty(cx);
+                        if this.center_tabs(None, cx).1 == Some(panel_id) {
+                            this.sync_copilot_context(cx);
+                        }
+                    }
+                },
+            ),
+            OpenPanel::Bucket(panel) => cx.subscribe_in(
+                panel,
+                window,
+                |this, panel, event: &BucketPanelEvent, window, cx| match event {
+                    BucketPanelEvent::Closed(id) => {
+                        this.forget_closed_panel(*id, panel.entity_id(), window, cx);
+                    }
+                    BucketPanelEvent::SessionChanged => {
+                        let panel_id = PanelId::from(panel.entity_id());
+                        this.mark_session_dirty(cx);
+                        if this.center_tabs(None, cx).1 == Some(panel_id) {
+                            this.sync_copilot_context(cx);
+                        }
+                    }
+                },
+            ),
+            OpenPanel::CiCd(panel) => cx.subscribe_in(
+                panel,
+                window,
+                |this, panel, event: &CiCdPanelEvent, window, cx| match event {
+                    CiCdPanelEvent::Closed(id) => {
+                        this.forget_closed_panel(*id, panel.entity_id(), window, cx);
+                    }
+                    CiCdPanelEvent::OpenCopilot { focus, prompt } => {
+                        this.open_copilot_for_focus(
+                            focus.clone(),
+                            Some(prompt.clone()),
+                            window,
+                            cx,
+                        );
+                    }
+                    CiCdPanelEvent::OpenLogs {
+                        connection_id,
+                        target,
+                        title,
+                    } => {
+                        this.open_logs(
+                            *connection_id,
+                            target.clone(),
+                            title.clone(),
+                            true,
+                            window,
+                            cx,
+                        );
+                    }
+                    CiCdPanelEvent::SessionChanged => {
+                        let panel_id = PanelId::from(panel.entity_id());
+                        this.mark_session_dirty(cx);
+                        if this.center_tabs(None, cx).1 == Some(panel_id) {
+                            this.sync_copilot_context(cx);
+                        }
+                    }
+                },
+            ),
+            OpenPanel::Mongo(panel) => cx.subscribe_in(
+                panel,
+                window,
+                |this, panel, event: &MongoPanelEvent, _window, cx| match event {
+                    MongoPanelEvent::Closed(_) => {
+                        this.mongo_panels
+                            .retain(|_, tab| tab.panel.entity_id() != panel.entity_id());
+                        cx.notify();
+                    }
+                    MongoPanelEvent::SessionChanged => {
+                        let panel_id = PanelId::from(panel.entity_id());
+                        this.mark_session_dirty(cx);
+                        if this.center_tabs(None, cx).1 == Some(panel_id) {
+                            this.sync_copilot_context(cx);
+                        }
+                    }
+                },
+            ),
+            OpenPanel::Log(_)
+            | OpenPanel::Resource(_)
+            | OpenPanel::Diagram(_)
+            | OpenPanel::Terminal(_) => {
+                unreachable!("auxiliary viewers are not domain connection tabs")
+            }
+        };
+
+        let tab = OpenTab {
+            panel: open,
+            _subscription: Some(subscription),
+        };
+        let key = match &tab.panel {
+            OpenPanel::Mongo(panel) => Some(mongo_key(
+                connection_id,
+                panel.read(cx).database(),
+                panel.read(cx).collection(),
+            )),
+            _ => None,
+        };
+        let panel_view = tab.panel.panel_view();
+        if let Some(key) = key {
+            self.mongo_panels.insert(key, tab);
+        } else {
+            self.connection_panels.insert(connection_id, tab);
+        }
+        panel_view
+    }
+
+    fn open_connection(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(profile) = self.profiles.read(cx).profile(id).cloned() else {
+            return;
+        };
+
+        self.profiles
+            .update(cx, |model, cx| model.select(Some(id), cx));
+
+        if profile.kind == ServiceKind::MongoDb {
+            let mut candidates: Vec<(String, PanelId, bool)> = self
+                .mongo_panels
+                .iter()
+                .filter_map(|(key, tab)| match &tab.panel {
+                    OpenPanel::Mongo(panel) if panel.read(cx).profile().id == id => Some((
+                        key.clone(),
+                        tab.panel_id(),
+                        panel.read(cx).collection().is_none(),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            candidates
+                .sort_by(|left, right| right.2.cmp(&left.2).then_with(|| left.0.cmp(&right.0)));
+            if let Some((_, panel_id, _)) = candidates.into_iter().next() {
+                self.select_dock_panel(panel_id, window, cx);
+                return;
+            }
+            let profiles = self.profiles.clone();
+            let connections = self.connections.clone();
+            let panel = cx.new(|cx| MongoPanel::new(profile, profiles, connections, window, cx));
+            let open = OpenPanel::Mongo(panel);
+            let panel_view = self.build_domain_tab(id, open, window, cx);
+            self.add_center_panel(panel_view, window, cx);
+            return;
+        }
+
+        if let Some(tab) = self.connection_panels.get(&id) {
+            let panel_id = PanelId::from(tab.panel.entity_id());
+            self.select_dock_panel(panel_id, window, cx);
+            return;
+        }
+
+        let profiles = self.profiles.clone();
+        let connections = self.connections.clone();
+        let providers = AppServices::global(cx).providers.clone();
+
+        let open = match panel_flavor(&profile, providers.as_ref()) {
+            PanelFlavor::Sql => {
+                let _ = self.reuse_or_open_console(id, None, false, window, cx);
+                return;
+            }
+            PanelFlavor::Kv => {
+                let panel = cx.new(|cx| KvPanel::new(profile, profiles, connections, window, cx));
+                OpenPanel::Kv(panel)
+            }
+            PanelFlavor::Queue => {
+                let panel =
+                    cx.new(|cx| QueuePanel::new(profile, profiles, connections, window, cx));
+                OpenPanel::Queue(panel)
+            }
+            PanelFlavor::Bucket => {
+                let panel =
+                    cx.new(|cx| BucketPanel::new(profile, profiles, connections, window, cx));
+                OpenPanel::Bucket(panel)
+            }
+            PanelFlavor::CiCd => {
+                let panel = cx.new(|cx| CiCdPanel::new(profile, profiles, connections, window, cx));
+                OpenPanel::CiCd(panel)
+            }
+            PanelFlavor::Document => {
+                let panel =
+                    cx.new(|cx| MongoPanel::new(profile, profiles, connections, window, cx));
+                OpenPanel::Mongo(panel)
+            }
+            PanelFlavor::Generic => {
+                let panel = cx.new(|cx| ConnectionPanel::new(profile, cx));
+                OpenPanel::Generic(panel)
+            }
+        };
+
+        let panel_view = self.build_domain_tab(id, open, window, cx);
+        self.add_center_panel(panel_view, window, cx);
+    }
+
+    /// Opens a brand-new SQL console on `connection_id`, optionally starting on `database`.
+    fn new_console(
+        &mut self,
+        connection_id: Uuid,
+        database: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.open_new_console(connection_id, database, window, cx);
+    }
+
+    /// Lowest unused positive ordinal for consoles of `connection_id` in one numbering pool.
+    ///
+    /// Manual consoles and table preview tabs are numbered independently so table tabs never
+    /// consume `console_1`, `console_2`, … from manually created consoles.
+    fn next_console_ordinal(&self, connection_id: Uuid, table_console: bool, cx: &App) -> u32 {
+        self.consoles.next_ordinal_where(connection_id, |entry| {
+            entry.value.panel.read(cx).table_source().is_some() == table_console
+        })
+    }
+
+    fn open_new_console(
+        &mut self,
+        connection_id: Uuid,
+        database: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<SqlPanel>> {
+        if !self.has_registered_sql_provider(connection_id, cx) {
+            return None;
+        }
+        let profile = self.profiles.read(cx).profile(connection_id).cloned()?;
+        let profiles = self.profiles.clone();
+        let connections = self.connections.clone();
+        let ordinal = self.next_console_ordinal(connection_id, false, cx);
+        let panel = cx.new(|cx| SqlPanel::new(profile, profiles, connections, window, cx));
+        let panel_view = self.build_console(panel.clone(), connection_id, ordinal, window, cx);
+        if let Some(database) = database {
+            panel.update(cx, |panel, cx| {
+                panel.set_active_database(Some(database), cx)
+            });
+        }
+        self.add_center_panel(panel_view, window, cx);
+
+        let panel_for_focus = panel.clone();
+        cx.defer_in(window, move |_this, window, cx| {
+            panel_for_focus.update(cx, |panel, cx| panel.focus_editor(window, cx));
+        });
+        Some(panel)
+    }
+
+    /// Opens a dedicated SQL console tab for `table`, or focuses its existing tab.
+    ///
+    /// DataGrip/DBeaver style: each table preview gets its own tab titled with the table name,
+    /// and double-clicking the same table again focuses that tab instead of duplicating it or
+    /// overwriting another console's query.
+    fn open_table_console(
+        &mut self,
+        connection_id: Uuid,
+        database: Option<String>,
+        table: TableRef,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let source = OpenedTableSource {
+            connection_id,
+            database: database.clone(),
+            schema: table.schema.clone(),
+            name: table.name.clone(),
+        };
+        let existing = self
+            .consoles
+            .iter_connection(connection_id)
+            .find(|entry| entry.value.panel.read(cx).table_source() == Some(&source))
+            .map(|entry| (entry.key, entry.value.panel.clone(), entry.value.panel_id));
+        if let Some((key, panel, panel_id)) = existing {
+            self.consoles.touch(key);
+            self.select_dock_panel(panel_id, window, cx);
+            cx.defer_in(window, move |_this, window, cx| {
+                panel.update(cx, |panel, cx| panel.focus_editor(window, cx));
+            });
+            return;
+        }
+
+        let Some(profile) = self.profiles.read(cx).profile(connection_id).cloned() else {
+            return;
+        };
+        let profiles = self.profiles.clone();
+        let connections = self.connections.clone();
+        let ordinal = self.next_console_ordinal(connection_id, true, cx);
+        let panel = cx.new(|cx| SqlPanel::new(profile, profiles, connections, window, cx));
+        panel.update(cx, |panel, cx| {
+            panel.set_table_source(Some(source), cx);
+        });
+        let panel_view = self.build_console(panel.clone(), connection_id, ordinal, window, cx);
+        self.add_center_panel(panel_view, window, cx);
+        panel.update(cx, |panel, cx| {
+            panel.preview_table(&table, database, window, cx);
+        });
+
+        let panel_for_focus = panel.clone();
+        cx.defer_in(window, move |_this, window, cx| {
+            panel_for_focus.update(cx, |panel, cx| panel.focus_editor(window, cx));
+        });
+    }
+
+    /// Focuses the most recent SQL console of `connection_id`, or opens `console_1` when none
+    /// is open.
+    fn reuse_or_open_console(
+        &mut self,
+        connection_id: Uuid,
+        database: Option<String>,
+        switch_database: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<SqlPanel>> {
+        if let Some((key, panel, panel_id)) = self
+            .consoles
+            .most_recent(connection_id)
+            .map(|entry| (entry.key, entry.value.panel.clone(), entry.value.panel_id))
+        {
+            self.consoles.touch(key);
+            self.select_dock_panel(panel_id, window, cx);
+            if switch_database {
+                let differs = panel.read(cx).active_database().map(str::to_string) != database;
+                if differs {
+                    panel.update(cx, |panel, cx| panel.set_active_database(database, cx));
+                    self.dock_area.update(cx, |_, cx| cx.notify());
+                }
+            }
+            cx.defer_in(window, move |_this, window, cx| {
+                panel.update(cx, |panel, cx| panel.focus_editor(window, cx));
+            });
+            return self
+                .consoles
+                .most_recent(connection_id)
+                .map(|entry| entry.value.panel.clone());
+        }
+
+        self.new_console(connection_id, database, window, cx);
+        self.consoles
+            .most_recent(connection_id)
+            .map(|entry| entry.value.panel.clone())
+    }
+
+    /// Runs `update` against the most recently used SQL console of `id` when one is open.
+    fn with_sql_panel(
+        &mut self,
+        id: Uuid,
+        cx: &mut Context<Self>,
+        update: impl FnOnce(&mut SqlPanel, &mut Context<SqlPanel>),
+    ) {
+        let Some(panel) = self
+            .consoles
+            .most_recent(id)
+            .map(|entry| entry.value.panel.clone())
+        else {
+            return;
+        };
+        panel.update(cx, update);
+    }
+
+    /// Drops a closed panel from the map, unless a newer panel reused the connection id.
+    fn forget_closed_panel(
+        &mut self,
+        id: Uuid,
+        entity_id: EntityId,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let matches = self
+            .connection_panels
+            .get(&id)
+            .is_some_and(|tab| tab.panel.entity_id() == entity_id);
+        if matches {
+            // Dropping the tab also drops its subscription, so the panel is left unobserved.
+            self.connection_panels.remove(&id);
+        }
+        cx.notify();
+    }
+
+    /// Closes the tab of `id` and removes it from the dock.
+    fn close_panel(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.connection_panels.remove(&id) else {
+            return;
+        };
+        // The tab is already unlinked from the map, so a `Closed` event raised while the panel
+        // is removed finds no entry; the subscription drops together with the tab.
+        match tab.panel {
+            OpenPanel::Generic(panel) => {
+                panel.update(cx, |panel, cx| panel.mark_missing(cx));
+                self.dock_area
+                    .update(cx, |area, cx| area.remove_panel(panel, window, cx));
+            }
+            OpenPanel::Kv(panel) => {
+                panel.update(cx, |panel, cx| panel.mark_missing(cx));
+                self.dock_area
+                    .update(cx, |area, cx| area.remove_panel(panel, window, cx));
+            }
+            OpenPanel::Queue(panel) => {
+                panel.update(cx, |panel, cx| panel.mark_missing(cx));
+                self.dock_area
+                    .update(cx, |area, cx| area.remove_panel(panel, window, cx));
+            }
+            OpenPanel::Bucket(panel) => {
+                panel.update(cx, |panel, cx| panel.mark_missing(cx));
+                self.dock_area
+                    .update(cx, |area, cx| area.remove_panel(panel, window, cx));
+            }
+            OpenPanel::CiCd(panel) => {
+                panel.update(cx, |panel, cx| panel.mark_missing(cx));
+                self.dock_area
+                    .update(cx, |area, cx| area.remove_panel(panel, window, cx));
+            }
+            OpenPanel::Log(panel) => {
+                self.dock_area
+                    .update(cx, |area, cx| area.remove_panel(panel, window, cx));
+            }
+            OpenPanel::Resource(panel) => {
+                self.dock_area
+                    .update(cx, |area, cx| area.remove_panel(panel, window, cx));
+            }
+            OpenPanel::Diagram(panel) => {
+                panel.update(cx, |panel, cx| panel.mark_missing(cx));
+                self.dock_area
+                    .update(cx, |area, cx| area.remove_panel(panel, window, cx));
+            }
+            OpenPanel::Mongo(panel) => {
+                panel.update(cx, |panel, cx| panel.mark_missing(cx));
+                self.dock_area
+                    .update(cx, |area, cx| area.remove_panel(panel, window, cx));
+            }
+            OpenPanel::Terminal(panel) => {
+                panel.update(cx, |panel, cx| panel.shutdown(cx));
+                self.dock_area
+                    .update(cx, |area, cx| area.remove_panel(panel, window, cx));
+            }
+        }
+    }
+
+    /// Closes every SQL console of `id`, marking each panel as pointing at a missing profile.
+    fn close_consoles(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let removed = self.consoles.remove_connection(id);
+        for entry in removed {
+            let panel = entry.value.panel;
+            panel.update(cx, |panel, cx| panel.mark_missing(cx));
+            self.dock_area
+                .update(cx, |area, cx| area.remove_panel(panel, window, cx));
+        }
+    }
+
+    /// Closes one dock tab and forgets its owner in the matching registry.
+    ///
+    /// Removing the registry entry before the dock panel means the panel's removal callback
+    /// cannot release a lease or drop an entry twice. Closing a console only drops its lease;
+    /// the shared [`ConnectionManager`] session stays open for the explorer and other consoles.
+    fn close_tab(&mut self, panel_id: PanelId, window: &mut Window, cx: &mut Context<Self>) {
+        let console_key = self
+            .consoles
+            .iter()
+            .find(|entry| PanelId::from(entry.key) == panel_id)
+            .map(|entry| entry.key);
+        let connection_id = self
+            .connection_panels
+            .iter()
+            .find(|(_, tab)| tab.panel_id() == panel_id)
+            .map(|(id, _)| *id);
+        let log_key = self
+            .log_panels
+            .iter()
+            .find(|(_, tab)| tab.panel_id() == panel_id)
+            .map(|(key, _)| key.clone());
+        let resource_key = self
+            .resource_panels
+            .iter()
+            .find(|(_, tab)| tab.panel_id() == panel_id)
+            .map(|(key, _)| key.clone());
+        let diagram_key = self
+            .diagram_panels
+            .iter()
+            .find(|(_, tab)| tab.panel_id() == panel_id)
+            .map(|(key, _)| key.clone());
+        let mongo_key_value = self
+            .mongo_panels
+            .iter()
+            .find(|(_, tab)| tab.panel_id() == panel_id)
+            .map(|(key, _)| key.clone());
+        let terminal_key = self
+            .terminal_panels
+            .iter()
+            .find(|(_, tab)| tab.panel_id() == panel_id)
+            .map(|(key, _)| *key);
+
+        if let Some(key) = console_key {
+            if let Some(entry) = self.consoles.remove(key) {
+                let panel = entry.value.panel;
+                self.dock_area
+                    .update(cx, |area, cx| area.remove_panel(panel, window, cx));
+            }
+        } else if let Some(id) = connection_id {
+            if let Some(tab) = self.connection_panels.remove(&id) {
+                match tab.panel {
+                    OpenPanel::Generic(panel) => {
+                        self.dock_area
+                            .update(cx, |area, cx| area.remove_panel(panel, window, cx));
+                    }
+                    OpenPanel::Kv(panel) => {
+                        self.dock_area
+                            .update(cx, |area, cx| area.remove_panel(panel, window, cx));
+                    }
+                    OpenPanel::Queue(panel) => {
+                        self.dock_area
+                            .update(cx, |area, cx| area.remove_panel(panel, window, cx));
+                    }
+                    OpenPanel::Bucket(panel) => {
+                        self.dock_area
+                            .update(cx, |area, cx| area.remove_panel(panel, window, cx));
+                    }
+                    OpenPanel::CiCd(panel) => {
+                        self.dock_area
+                            .update(cx, |area, cx| area.remove_panel(panel, window, cx));
+                    }
+                    OpenPanel::Log(panel) => {
+                        self.dock_area
+                            .update(cx, |area, cx| area.remove_panel(panel, window, cx));
+                    }
+                    OpenPanel::Resource(panel) => {
+                        self.dock_area
+                            .update(cx, |area, cx| area.remove_panel(panel, window, cx));
+                    }
+                    OpenPanel::Diagram(panel) => {
+                        self.dock_area
+                            .update(cx, |area, cx| area.remove_panel(panel, window, cx));
+                    }
+                    OpenPanel::Mongo(panel) => {
+                        self.dock_area
+                            .update(cx, |area, cx| area.remove_panel(panel, window, cx));
+                    }
+                    OpenPanel::Terminal(panel) => {
+                        panel.update(cx, |panel, cx| panel.shutdown(cx));
+                        self.dock_area
+                            .update(cx, |area, cx| area.remove_panel(panel, window, cx));
+                    }
+                }
+            }
+        } else if let Some(key) = mongo_key_value {
+            if let Some(tab) = self.mongo_panels.remove(&key)
+                && let OpenPanel::Mongo(panel) = tab.panel
+            {
+                self.dock_area
+                    .update(cx, |area, cx| area.remove_panel(panel, window, cx));
+            }
+        } else if let Some(key) = log_key {
+            if let Some(tab) = self.log_panels.remove(&key)
+                && let OpenPanel::Log(panel) = tab.panel
+            {
+                self.dock_area
+                    .update(cx, |area, cx| area.remove_panel(panel, window, cx));
+            }
+        } else if let Some(key) = resource_key {
+            if let Some(tab) = self.resource_panels.remove(&key)
+                && let OpenPanel::Resource(panel) = tab.panel
+            {
+                self.dock_area
+                    .update(cx, |area, cx| area.remove_panel(panel, window, cx));
+            }
+        } else if let Some(key) = diagram_key {
+            if let Some(tab) = self.diagram_panels.remove(&key)
+                && let OpenPanel::Diagram(panel) = tab.panel
+            {
+                self.dock_area
+                    .update(cx, |area, cx| area.remove_panel(panel, window, cx));
+            }
+        } else if let Some(key) = terminal_key {
+            if let Some(tab) = self.terminal_panels.remove(&key)
+                && let OpenPanel::Terminal(panel) = tab.panel
+            {
+                panel.update(cx, |panel, cx| panel.shutdown(cx));
+                self.dock_area
+                    .update(cx, |area, cx| area.remove_panel(panel, window, cx));
+            }
+        } else {
+            return;
+        }
+
+        if self.dock_area.read(cx).is_empty(DockPlacement::Center, cx) {
+            self.focus_handle.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Closes the terminal, log, resource and diagram tabs of a deleted profile.
+    fn close_connection_extras(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let terminal_keys: Vec<EntityId> = self
+            .terminal_panels
+            .iter()
+            .filter(|(_, tab)| {
+                matches!(&tab.panel, OpenPanel::Terminal(panel) if panel.read(cx).profile().id == id)
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        for key in terminal_keys {
+            if let Some(OpenTab {
+                panel: OpenPanel::Terminal(panel),
+                ..
+            }) = self.terminal_panels.remove(&key)
+            {
+                panel.update(cx, |panel, cx| panel.mark_missing(cx));
+                self.dock_area
+                    .update(cx, |area, cx| area.remove_panel(panel, window, cx));
+            }
+        }
+
+        let log_keys: Vec<String> = self
+            .log_panels
+            .iter()
+            .filter(|(_, tab)| {
+                matches!(&tab.panel, OpenPanel::Log(panel) if panel.read(cx).connection_id() == id)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in log_keys {
+            if let Some(OpenTab {
+                panel: OpenPanel::Log(panel),
+                ..
+            }) = self.log_panels.remove(&key)
+            {
+                self.dock_area
+                    .update(cx, |area, cx| area.remove_panel(panel, window, cx));
+            }
+        }
+
+        let resource_keys: Vec<String> = self
+            .resource_panels
+            .iter()
+            .filter(|(_, tab)| {
+                matches!(&tab.panel, OpenPanel::Resource(panel) if panel.read(cx).connection_id() == id)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in resource_keys {
+            if let Some(OpenTab {
+                panel: OpenPanel::Resource(panel),
+                ..
+            }) = self.resource_panels.remove(&key)
+            {
+                self.dock_area
+                    .update(cx, |area, cx| area.remove_panel(panel, window, cx));
+            }
+        }
+
+        let mongo_keys: Vec<String> = self
+            .mongo_panels
+            .iter()
+            .filter(|(_, tab)| {
+                matches!(&tab.panel, OpenPanel::Mongo(panel) if panel.read(cx).profile().id == id)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in mongo_keys {
+            if let Some(OpenTab {
+                panel: OpenPanel::Mongo(panel),
+                ..
+            }) = self.mongo_panels.remove(&key)
+            {
+                panel.update(cx, |panel, cx| panel.mark_missing(cx));
+                self.dock_area
+                    .update(cx, |area, cx| area.remove_panel(panel, window, cx));
+            }
+        }
+
+        let mut diagram_keys: Vec<String> = self
+            .diagram_panels
+            .iter()
+            .filter(|(_, tab)| {
+                matches!(&tab.panel, OpenPanel::Diagram(panel) if panel.read(cx).profile().id == id)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        diagram_keys.sort();
+        for key in diagram_keys {
+            if let Some(OpenTab {
+                panel: OpenPanel::Diagram(panel),
+                ..
+            }) = self.diagram_panels.remove(&key)
+            {
+                self.dock_area
+                    .update(cx, |area, cx| area.remove_panel(panel, window, cx));
+            }
+        }
+    }
+
+    fn sync_connection_panels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let profiles = self.profiles.read(cx).profiles.clone();
+        let providers = AppServices::global(cx).providers.clone();
+        let current: HashMap<Uuid, ConnectionProfile> = profiles
+            .iter()
+            .map(|profile| (profile.id, profile.clone()))
+            .collect();
+
+        // Deleted profiles: drop the session and every tab it owned. The explorer also observes
+        // the profile list, so its rows and expanded state disappear on their own.
+        let removed: Vec<Uuid> = self
+            .known_profiles
+            .keys()
+            .filter(|id| !current.contains_key(*id))
+            .copied()
+            .collect();
+        for id in removed {
+            self.connections
+                .update(cx, |manager, cx| manager.remove_profile(id, cx));
+            self.close_consoles(id, window, cx);
+            self.close_panel(id, window, cx);
+            self.close_connection_extras(id, window, cx);
+        }
+
+        // Edited profiles: reconnect active sessions with the new endpoint.
+        for (id, profile) in &current {
+            if self
+                .known_profiles
+                .get(id)
+                .is_some_and(|known| connection_parameters_changed(known, profile))
+            {
+                self.connections.update(cx, |manager, cx| {
+                    manager.invalidate_profile(*id, true, cx);
+                });
+            }
+        }
+
+        let mut updates = Vec::new();
+        let mut close = Vec::new();
+
+        for (id, tab) in &self.connection_panels {
+            match current.get(id) {
+                Some(profile) => {
+                    let opens_expected = tab
+                        .panel
+                        .flavor()
+                        .is_some_and(|flavor| flavor == panel_flavor(profile, providers.as_ref()));
+                    if !opens_expected {
+                        // The service kind moved between panels (or lost its provider); the old
+                        // tab cannot represent the edited profile any more.
+                        close.push(*id);
+                    } else {
+                        updates.push((*id, profile.clone()));
+                    }
+                }
+                None => close.push(*id),
+            }
+        }
+
+        for (id, profile) in updates {
+            let Some(tab) = self.connection_panels.get(&id) else {
+                continue;
+            };
+            match &tab.panel {
+                OpenPanel::Generic(panel) => {
+                    let panel = panel.clone();
+                    panel.update(cx, |panel, cx| panel.set_profile(profile, cx));
+                }
+                OpenPanel::Kv(panel) => {
+                    let panel = panel.clone();
+                    panel.update(cx, |panel, cx| panel.set_profile(profile, cx));
+                }
+                OpenPanel::Queue(panel) => {
+                    let panel = panel.clone();
+                    panel.update(cx, |panel, cx| panel.set_profile(profile, cx));
+                }
+                OpenPanel::Bucket(panel) => {
+                    let panel = panel.clone();
+                    panel.update(cx, |panel, cx| panel.set_profile(profile, cx));
+                }
+                OpenPanel::CiCd(panel) => {
+                    let panel = panel.clone();
+                    panel.update(cx, |panel, cx| panel.set_profile(profile, cx));
+                }
+                OpenPanel::Mongo(panel) => {
+                    let panel = panel.clone();
+                    panel.update(cx, |panel, cx| panel.set_profile(profile, cx));
+                }
+                OpenPanel::Log(_)
+                | OpenPanel::Resource(_)
+                | OpenPanel::Diagram(_)
+                | OpenPanel::Terminal(_) => {}
+            }
+        }
+
+        for id in close {
+            self.close_panel(id, window, cx);
+        }
+
+        // MongoDB collection tabs are tracked in `mongo_panels`; keep every open collection on
+        // a valid Document connection and drop tabs whose connection vanished or changed kind.
+        let mut mongo_updates: Vec<(Entity<MongoPanel>, ConnectionProfile)> = Vec::new();
+        let mut mongo_close: Vec<String> = Vec::new();
+        for (key, tab) in &self.mongo_panels {
+            let OpenPanel::Mongo(panel) = &tab.panel else {
+                continue;
+            };
+            let id = panel.read(cx).profile().id;
+            match current.get(&id) {
+                Some(profile)
+                    if panel_flavor(profile, providers.as_ref()) == PanelFlavor::Document =>
+                {
+                    mongo_updates.push((panel.clone(), profile.clone()));
+                }
+                _ => mongo_close.push(key.clone()),
+            }
+        }
+        mongo_close.sort();
+        for key in mongo_close {
+            if let Some(OpenTab {
+                panel: OpenPanel::Mongo(panel),
+                ..
+            }) = self.mongo_panels.remove(&key)
+            {
+                panel.update(cx, |panel, cx| panel.mark_missing(cx));
+                self.dock_area
+                    .update(cx, |area, cx| area.remove_panel(panel, window, cx));
+            }
+        }
+        for (panel, profile) in mongo_updates {
+            panel.update(cx, |panel, cx| panel.set_profile(profile, cx));
+        }
+
+        // Diagram tabs stay open across color/name edits, but drop when their profile vanishes
+        // or no longer belongs to a SQL provider.
+        let mut diagram_updates: Vec<(Entity<DiagramPanel>, ConnectionProfile, bool)> = Vec::new();
+        let mut diagram_close: Vec<String> = Vec::new();
+        for (key, tab) in &self.diagram_panels {
+            let OpenPanel::Diagram(panel) = &tab.panel else {
+                continue;
+            };
+            let id = panel.read(cx).profile().id;
+            match current.get(&id) {
+                Some(profile) if panel_flavor(profile, providers.as_ref()) == PanelFlavor::Sql => {
+                    let params_changed = self
+                        .known_profiles
+                        .get(&id)
+                        .is_some_and(|known| connection_parameters_changed(known, profile));
+                    diagram_updates.push((panel.clone(), profile.clone(), params_changed));
+                }
+                _ => diagram_close.push(key.clone()),
+            }
+        }
+        diagram_close.sort();
+        for key in diagram_close {
+            if let Some(OpenTab {
+                panel: OpenPanel::Diagram(panel),
+                ..
+            }) = self.diagram_panels.remove(&key)
+            {
+                self.dock_area
+                    .update(cx, |area, cx| area.remove_panel(panel, window, cx));
+            }
+        }
+        for (panel, profile, params_changed) in diagram_updates {
+            panel.update(cx, |panel, cx| {
+                panel.set_profile(profile, cx);
+                if params_changed {
+                    panel.refresh(cx);
+                }
+            });
+        }
+
+        // SQL consoles are tracked outside `connection_panels`; sync every console of each
+        // connection and drop those whose profile vanished or no longer opens a SQL panel.
+        let mut console_connections: HashMap<Uuid, Vec<Entity<SqlPanel>>> = HashMap::new();
+        for entry in self.consoles.iter() {
+            console_connections
+                .entry(entry.connection_id)
+                .or_default()
+                .push(entry.value.panel.clone());
+        }
+        for (id, panels) in console_connections {
+            let Some(profile) = current.get(&id) else {
+                self.close_consoles(id, window, cx);
+                continue;
+            };
+            if panel_flavor(profile, providers.as_ref()) != PanelFlavor::Sql {
+                self.close_consoles(id, window, cx);
+                continue;
+            }
+
+            let params_changed = self
+                .known_profiles
+                .get(&id)
+                .is_some_and(|known| connection_parameters_changed(known, profile));
+            for panel in panels {
+                let needs_connect = panel.read(cx).needs_connect();
+                panel.update(cx, |panel, cx| {
+                    panel.set_profile(profile.clone(), cx);
+                    if params_changed && !needs_connect {
+                        let database = panel.active_database().map(str::to_string);
+                        panel.set_active_database(database, cx);
+                    }
+                });
+            }
+            if params_changed {
+                self.dock_area.update(cx, |_, cx| cx.notify());
+            }
+        }
+
+        // Embedded terminals stay open across color/name edits, but stop their shell immediately
+        // when the profile is deleted, becomes read-only, changes kind or changes endpoint.
+        let mut terminal_updates: Vec<(Entity<K8sTerminalPanel>, ConnectionProfile)> = Vec::new();
+        let mut terminal_close: Vec<EntityId> = Vec::new();
+        for (key, tab) in &self.terminal_panels {
+            let OpenPanel::Terminal(panel) = &tab.panel else {
+                continue;
+            };
+            let id = panel.read(cx).profile().id;
+            match current.get(&id) {
+                Some(profile) if profile.kind == ServiceKind::Kubernetes => {
+                    terminal_updates.push((panel.clone(), profile.clone()));
+                }
+                _ => terminal_close.push(*key),
+            }
+        }
+        for key in terminal_close {
+            if let Some(OpenTab {
+                panel: OpenPanel::Terminal(panel),
+                ..
+            }) = self.terminal_panels.remove(&key)
+            {
+                panel.update(cx, |panel, cx| panel.mark_missing(cx));
+                self.dock_area
+                    .update(cx, |area, cx| area.remove_panel(panel, window, cx));
+            }
+        }
+        for (panel, profile) in terminal_updates {
+            panel.update(cx, |panel, cx| panel.set_profile(profile, cx));
+        }
+
+        // Log and resource viewers only need the color tag and service kind, not the full profile.
+        for tab in self.log_panels.values() {
+            if let OpenPanel::Log(panel) = &tab.panel {
+                let id = panel.read(cx).connection_id();
+                let profile = current.get(&id);
+                let color = profile.and_then(|profile| profile.color);
+                let kind = profile.map(|profile| profile.kind);
+                panel.update(cx, |panel, cx| {
+                    panel.set_connection_color(color, cx);
+                    panel.set_profile_kind(kind, cx);
+                });
+            }
+        }
+        for tab in self.resource_panels.values() {
+            if let OpenPanel::Resource(panel) = &tab.panel {
+                let color = current
+                    .get(&panel.read(cx).connection_id())
+                    .and_then(|profile| profile.color);
+                panel.update(cx, |panel, cx| panel.set_connection_color(color, cx));
+            }
+        }
+
+        // Panel entities repaint themselves, but the dock's tab bar reads their titles from the
+        // area, so it needs a nudge to redraw renamed or removed connections.
+        self.dock_area.update(cx, |_, cx| cx.notify());
+        self.known_profiles = current;
+        if self.copilot_open {
+            self.sync_copilot_context(cx);
+        }
+    }
+
+    fn confirm_delete(
+        &mut self,
+        profile: ConnectionProfile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = profile.id;
+        let name = profile.name.clone();
+        let environment = profile.environment;
+        let profiles = self.profiles.clone();
+
+        window.open_alert_dialog(cx, move |alert, _window, _cx| {
+            let profiles = profiles.clone();
+            alert
+                .confirm()
+                .title("Delete connection")
+                .description(format!(
+                    "Delete \"{name}\" ({})? Its stored secret is removed as well.",
+                    env_style::display_name(environment)
+                ))
+                .ok_text("Delete")
+                .ok_variant(ButtonVariant::Danger)
+                .on_ok(move |_, _window, cx| {
+                    profiles.update(cx, |model, cx| model.delete(id, cx).detach());
+                    true
+                })
+        });
+    }
+
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_collapsed = !self.sidebar_collapsed;
+        self.sidebar_anim_seq = self.sidebar_anim_seq.wrapping_add(1);
+        let seq = self.sidebar_anim_seq;
+        if self.sidebar_collapsed {
+            self.sidebar_animating_expand = false;
+        } else {
+            self.sidebar_animating_expand = true;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(SIDEBAR_TOGGLE_ANIMATION)
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.sidebar_anim_seq == seq && this.sidebar_animating_expand {
+                        this.sidebar_animating_expand = false;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        self.mark_session_dirty(cx);
+        cx.notify();
+    }
+
+    /// Opens or closes the right-side Copilot island.
+    pub fn toggle_copilot(&mut self, cx: &mut Context<Self>) {
+        let open = !self.copilot_open;
+        self.animate_copilot(open, cx);
+    }
+
+    /// Applies the new logical Copilot state and runs the 200ms width animation toward it.
+    fn animate_copilot(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.start_copilot_transition(open, cx);
+        if open {
+            self.sync_copilot_context(cx);
+        }
+    }
+
+    /// Starts the Copilot open/close transition without changing its context.
+    fn start_copilot_transition(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.copilot_open = open;
+        self.copilot_anim_seq = self.copilot_anim_seq.wrapping_add(1);
+        let seq = self.copilot_anim_seq;
+        self.copilot_animating = Some(if open {
+            CopilotAnim::Opening
+        } else {
+            CopilotAnim::Closing
+        });
+        self.mark_session_dirty(cx);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(COPILOT_TOGGLE_ANIMATION)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.copilot_anim_seq == seq {
+                    this.copilot_animating = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn close_copilot(&mut self, cx: &mut Context<Self>) {
+        if !self.copilot_open {
+            return;
+        }
+        self.animate_copilot(false, cx);
+    }
+
+    /// Reads the active center tab's environment, connection, database and focus for Copilot.
+    fn active_copilot_context(
+        &self,
+        cx: &App,
+    ) -> (
+        Option<Environment>,
+        Option<Uuid>,
+        Option<String>,
+        Option<AgentFocus>,
+    ) {
+        let active_panel = self.center_tabs(None, cx).1;
+        if let Some(panel_id) = active_panel {
+            let console = self
+                .consoles
+                .iter()
+                .find(|entry| entry.value.panel_id == panel_id)
+                .map(|entry| entry.value.panel.clone());
+            if let Some(panel) = console {
+                let panel = panel.read(cx);
+                let profile = panel.profile();
+                return (
+                    Some(profile.environment),
+                    Some(profile.id),
+                    panel.active_database().map(str::to_string),
+                    Some(panel.agent_focus(cx)),
+                );
+            }
+
+            let domain_tab = self
+                .connection_panels
+                .values()
+                .find(|tab| tab.panel_id() == panel_id);
+            if let Some(tab) = domain_tab {
+                match &tab.panel {
+                    OpenPanel::Generic(panel) => {
+                        let profile = panel.read(cx).profile().clone();
+                        return (
+                            Some(profile.environment),
+                            Some(profile.id),
+                            None,
+                            Some(AgentFocus::General),
+                        );
+                    }
+                    OpenPanel::Kv(panel) => {
+                        let panel = panel.read(cx);
+                        let profile = panel.profile().clone();
+                        return (
+                            Some(profile.environment),
+                            Some(profile.id),
+                            None,
+                            Some(panel.agent_focus()),
+                        );
+                    }
+                    OpenPanel::Queue(panel) => {
+                        let panel = panel.read(cx);
+                        let profile = panel.profile().clone();
+                        return (
+                            Some(profile.environment),
+                            Some(profile.id),
+                            None,
+                            Some(panel.agent_focus()),
+                        );
+                    }
+                    OpenPanel::Bucket(panel) => {
+                        let panel = panel.read(cx);
+                        let profile = panel.profile().clone();
+                        return (
+                            Some(profile.environment),
+                            Some(profile.id),
+                            None,
+                            Some(panel.agent_focus()),
+                        );
+                    }
+                    OpenPanel::CiCd(panel) => {
+                        let panel = panel.read(cx);
+                        let profile = panel.profile().clone();
+                        return (
+                            Some(profile.environment),
+                            Some(profile.id),
+                            None,
+                            Some(panel.agent_focus()),
+                        );
+                    }
+                    OpenPanel::Mongo(panel) => {
+                        let panel = panel.read(cx);
+                        let profile = panel.profile().clone();
+                        return (
+                            Some(profile.environment),
+                            Some(profile.id),
+                            panel.database().map(str::to_string),
+                            Some(panel.agent_focus()),
+                        );
+                    }
+                    OpenPanel::Log(_) | OpenPanel::Resource(_) | OpenPanel::Diagram(_) => {}
+                    OpenPanel::Terminal(panel) => {
+                        let panel = panel.read(cx);
+                        let profile = panel.profile().clone();
+                        return (
+                            Some(profile.environment),
+                            Some(profile.id),
+                            None,
+                            Some(AgentFocus::General),
+                        );
+                    }
+                }
+            }
+
+            let mongo_tab = self
+                .mongo_panels
+                .values()
+                .find(|tab| tab.panel_id() == panel_id);
+            if let Some(tab) = mongo_tab
+                && let OpenPanel::Mongo(panel) = &tab.panel
+            {
+                let panel = panel.read(cx);
+                let profile = panel.profile().clone();
+                return (
+                    Some(profile.environment),
+                    Some(profile.id),
+                    panel.database().map(str::to_string),
+                    Some(panel.agent_focus()),
+                );
+            }
+
+            let diagram = self
+                .diagram_panels
+                .values()
+                .find(|tab| tab.panel_id() == panel_id)
+                .and_then(|tab| match &tab.panel {
+                    OpenPanel::Diagram(panel) => Some(panel.clone()),
+                    _ => None,
+                });
+            if let Some(panel) = diagram {
+                let panel = panel.read(cx);
+                let profile = panel.profile();
+                return (
+                    Some(profile.environment),
+                    Some(profile.id),
+                    panel.database().map(str::to_string),
+                    Some(AgentFocus::General),
+                );
+            }
+
+            let log_connection = self
+                .log_panels
+                .values()
+                .find(|tab| tab.panel_id() == panel_id)
+                .and_then(|tab| match &tab.panel {
+                    OpenPanel::Log(panel) => Some(panel.read(cx).connection_id()),
+                    _ => None,
+                });
+            if let Some(id) = log_connection {
+                let profile = self.profiles.read(cx).profile(id).cloned();
+                return (
+                    profile.as_ref().map(|profile| profile.environment),
+                    Some(id),
+                    None,
+                    Some(AgentFocus::General),
+                );
+            }
+
+            let resource_panel = self
+                .resource_panels
+                .values()
+                .find(|tab| tab.panel_id() == panel_id)
+                .and_then(|tab| match &tab.panel {
+                    OpenPanel::Resource(panel) => Some(panel.clone()),
+                    _ => None,
+                });
+            if let Some(panel) = resource_panel {
+                let panel = panel.read(cx);
+                let id = panel.connection_id();
+                let profile = self.profiles.read(cx).profile(id).cloned();
+                return (
+                    profile.as_ref().map(|profile| profile.environment),
+                    Some(id),
+                    None,
+                    Some(panel.agent_focus()),
+                );
+            }
+
+            let terminal_panel = self
+                .terminal_panels
+                .values()
+                .find(|tab| tab.panel_id() == panel_id)
+                .and_then(|tab| match &tab.panel {
+                    OpenPanel::Terminal(panel) => Some(panel.clone()),
+                    _ => None,
+                });
+            if let Some(panel) = terminal_panel {
+                let panel = panel.read(cx);
+                let profile = panel.profile();
+                return (
+                    Some(profile.environment),
+                    Some(profile.id),
+                    None,
+                    Some(AgentFocus::General),
+                );
+            }
+        }
+
+        if let Some(id) = self.profiles.read(cx).selected {
+            let profile = self.profiles.read(cx).profile(id).cloned();
+            return (
+                profile.as_ref().map(|profile| profile.environment),
+                Some(id),
+                None,
+                Some(AgentFocus::General),
+            );
+        }
+        (None, None, None, None)
+    }
+
+    fn sync_copilot_context(&mut self, cx: &mut Context<Self>) {
+        let (environment, connection, database, focus) = self.active_copilot_context(cx);
+        self.copilot.update(cx, |copilot, cx| {
+            copilot.set_context(environment, connection, database, focus, cx);
+        });
+    }
+
+    fn open_copilot_for_focus(
+        &mut self,
+        focus: AgentFocus,
+        prompt: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if prompt.is_some() && self.copilot.read(cx).is_running() {
+            self.copilot.update(cx, |panel, cx| panel.notify_busy(cx));
+            cx.notify();
+            return;
+        }
+        if !self.copilot_open {
+            self.start_copilot_transition(true, cx);
+        }
+        let (environment, connection, database) = match &focus {
+            AgentFocus::General => {
+                let (environment, connection, database, _) = self.active_copilot_context(cx);
+                (environment, connection, database)
+            }
+            AgentFocus::Sql {
+                connection,
+                database,
+                ..
+            } => {
+                let environment = self
+                    .profiles
+                    .read(cx)
+                    .profile(*connection)
+                    .map(|profile| profile.environment);
+                (environment, Some(*connection), database.clone())
+            }
+            AgentFocus::Document {
+                connection,
+                database,
+                ..
+            } => {
+                let environment = self
+                    .profiles
+                    .read(cx)
+                    .profile(*connection)
+                    .map(|profile| profile.environment);
+                (environment, Some(*connection), database.clone())
+            }
+            AgentFocus::Queue { connection, .. }
+            | AgentFocus::Resource { connection, .. }
+            | AgentFocus::Key { connection, .. }
+            | AgentFocus::Object { connection, .. }
+            | AgentFocus::Build { connection, .. } => {
+                let environment = self
+                    .profiles
+                    .read(cx)
+                    .profile(*connection)
+                    .map(|profile| profile.environment);
+                (environment, Some(*connection), None)
+            }
+        };
+        let focus_for_panel = focus.clone();
+        self.copilot.update(cx, |copilot, cx| {
+            copilot.set_context(
+                environment,
+                connection,
+                database,
+                Some(focus_for_panel.clone()),
+                cx,
+            );
+            if let Some(prompt) = prompt {
+                copilot.launch_with_prompt(prompt, Some(focus_for_panel), window, cx);
+            } else {
+                cx.notify();
+            }
+        });
+        self.mark_session_dirty(cx);
+        cx.notify();
+    }
+
+    fn on_copilot_event(
+        &mut self,
+        event: CopilotEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            CopilotEvent::CloseRequested => self.close_copilot(cx),
+            CopilotEvent::OpenAiSettings => self.open_ai_settings_dialog(window, cx),
+            CopilotEvent::InsertSql {
+                connection,
+                database,
+                sql,
+            } => {
+                let switch_database = database.is_some();
+                if let Some(panel) =
+                    self.reuse_or_open_console(connection, database, switch_database, window, cx)
+                {
+                    panel.update(cx, |panel, cx| panel.insert_text(&sql, window, cx));
+                }
+            }
+            CopilotEvent::RunSql {
+                connection,
+                database,
+                sql,
+            } => {
+                let switch_database = database.is_some();
+                let existing_has_sql = self
+                    .consoles
+                    .most_recent(connection)
+                    .is_some_and(|entry| !entry.value.panel.read(cx).editor_is_empty(cx));
+                let panel = if existing_has_sql {
+                    // Never overwrite SQL the user already has in their console; open a fresh one.
+                    self.open_new_console(connection, database, window, cx)
+                } else {
+                    self.reuse_or_open_console(connection, database, switch_database, window, cx)
+                };
+                if let Some(panel) = panel {
+                    panel.update(cx, |panel, cx| panel.run_proposed_sql(sql, window, cx));
+                }
+            }
+        }
+    }
+
+    /// Opens a new SQL console on whichever connection the current focus or selection targets.
+    fn new_query_console(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let explorer_handle = self.explorer.read(cx).focus_handle(cx);
+        let explorer_focused =
+            explorer_handle.is_focused(window) || explorer_handle.contains_focused(window, cx);
+        let explorer_target = self.explorer.read(cx).console_target(cx);
+
+        let focused_console = if explorer_focused {
+            None
+        } else {
+            self.consoles.iter().find_map(|entry| {
+                let panel = entry.value.panel.read(cx);
+                panel
+                    .focus_handle(cx)
+                    .contains_focused(window, cx)
+                    .then(|| {
+                        (
+                            entry.connection_id,
+                            panel.active_database().map(str::to_string),
+                        )
+                    })
+            })
+        };
+
+        let target = if explorer_focused {
+            explorer_target
+        } else if focused_console.is_some() {
+            focused_console
+        } else if explorer_target.is_some() {
+            explorer_target
+        } else {
+            self.consoles.most_recent_any().map(|entry| {
+                let panel = entry.value.panel.read(cx);
+                (
+                    entry.connection_id,
+                    panel.active_database().map(str::to_string),
+                )
+            })
+        };
+
+        if let Some((connection_id, database)) = target {
+            self.new_console(connection_id, database, window, cx);
+        } else {
+            self.profiles.update(cx, |model, cx| {
+                model.set_status(
+                    StatusMessage::success("Select a PostgreSQL or MSSQL connection"),
+                    cx,
+                );
+            });
+        }
+    }
+
+    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let theme_icon = if theme.is_dark() {
+            IconName::Sun
+        } else {
+            IconName::Moon
+        };
+        TitleBar::new()
+            .bg(theme.title_bar)
+            .border_color(theme.title_bar)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .items_center()
+                    .gap_2()
+                    // The button is an interactive island inside TitleBar's Drag area, so
+                    // Windows WM_NCHITTEST treats it as HTCLIENT instead of HTCAPTION.
+                    .child(
+                        h_flex().occlude().child(
+                            Button::new("titlebar-toggle-sidebar")
+                                .ghost()
+                                .small()
+                                .icon(IconName::PanelLeft)
+                                .accessibility_label("Toggle sidebar")
+                                .tooltip("Toggle sidebar (Ctrl+B)")
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
+                        ),
+                    )
+                    .child(img(brand::LOGO_PATH).size(px(18.)).flex_shrink_0())
+                    .child(div().text_sm().font_semibold().child("Kestrel")),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .pr_2()
+                    .items_center()
+                    // Block hit-testing against TitleBar's underlying Drag area so
+                    // Windows WM_NCHITTEST treats these buttons as HTCLIENT, not HTCAPTION.
+                    .occlude()
+                    .child(
+                        Button::new("titlebar-copilot-toggle")
+                            .small()
+                            .ghost()
+                            .icon(Icon::from(Lucide::Sparkles))
+                            .selected(self.copilot_open)
+                            .accessibility_label("Toggle AI Copilot")
+                            .tooltip("Toggle AI Copilot (Ctrl+Shift+I)")
+                            .debug_selector(|| "titlebar-copilot-toggle".to_string())
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_copilot(cx))),
+                    )
+                    .child(
+                        Button::new("titlebar-toggle-theme")
+                            .small()
+                            .ghost()
+                            .icon(theme_icon)
+                            .accessibility_label("Toggle theme")
+                            .tooltip("Toggle theme (Ctrl+Shift+T)")
+                            .on_click(|_, window, cx| {
+                                theme::toggle_theme(window, cx);
+                            }),
+                    ),
+            )
+    }
+
+    fn render_sidebar_rail(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let workspace = cx.weak_entity();
+        let rail = div().id("sidebar-rail").size_full().child(
+            v_flex()
+                .w_full()
+                .items_center()
+                .py_2()
+                .gap_2()
+                .child(
+                    Button::new("rail-toggle-sidebar")
+                        .ghost()
+                        .small()
+                        .icon(IconName::PanelLeftOpen)
+                        .accessibility_label("Show explorer")
+                        .tooltip("Show explorer (Ctrl+B)")
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
+                )
+                .child(div().w(px(20.)).h(px(1.)).bg(theme.border))
+                .child(
+                    Button::new("rail-new-connection")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Plus)
+                        .accessibility_label("New connection")
+                        .tooltip("New connection (Ctrl+N)")
+                        .dropdown_menu_with_anchor(Anchor::RightCenter, move |menu, _, _| {
+                            let pick_workspace = workspace.clone();
+                            let import_dbeaver_workspace = workspace.clone();
+                            let import_datagrip_workspace = workspace.clone();
+                            service_menu::service_menu_with_import(
+                                menu,
+                                move |kind, window, cx| {
+                                    let workspace = pick_workspace.clone();
+                                    let _ = workspace.update(cx, |_, cx| {
+                                        cx.defer_in(window, move |this, window, cx| {
+                                            this.open_new_connection_dialog(kind, window, cx);
+                                        });
+                                    });
+                                },
+                                move |window, cx| {
+                                    let workspace = import_dbeaver_workspace.clone();
+                                    let _ = workspace.update(cx, |_, cx| {
+                                        cx.defer_in(window, move |this, window, cx| {
+                                            this.open_dbeaver_import_dialog(window, cx);
+                                        });
+                                    });
+                                },
+                                move |window, cx| {
+                                    let workspace = import_datagrip_workspace.clone();
+                                    let _ = workspace.update(cx, |_, cx| {
+                                        cx.defer_in(window, move |this, window, cx| {
+                                            this.open_datagrip_import_dialog(window, cx);
+                                        });
+                                    });
+                                },
+                            )
+                        }),
+                ),
+        );
+        let container = div().h_full().flex_shrink_0().child(islands::island(
+            "rail-island",
+            islands::RADIUS,
+            rail,
+            cx,
+        ));
+        if self.sidebar_anim_seq > 0 {
+            let from_w = self.sidebar_width;
+            let to_w = SIDEBAR_RAIL_WIDTH;
+            container
+                .with_animation(
+                    ("sidebar-collapse-anim", self.sidebar_anim_seq),
+                    Animation::new(SIDEBAR_TOGGLE_ANIMATION).with_easing(ease_out_quint()),
+                    move |el, t| el.w(from_w + (to_w - from_w) * t),
+                )
+                .into_any_element()
+        } else {
+            container.w(SIDEBAR_RAIL_WIDTH).into_any_element()
+        }
+    }
+
+    fn render_workspace_body(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.sidebar_collapsed {
+            h_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .items_stretch()
+                .gap(islands::GAP)
+                .px(islands::GAP)
+                .pt(px(2.))
+                .pb(px(2.))
+                .child(self.render_sidebar_rail(cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .child(self.render_center_and_copilot(cx)),
+                )
+                .into_any_element()
+        } else if self.sidebar_animating_expand {
+            let from_w = SIDEBAR_RAIL_WIDTH;
+            let to_w = self.sidebar_width;
+            h_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .items_stretch()
+                .gap(islands::GAP)
+                .px(islands::GAP)
+                .pt(px(2.))
+                .pb(px(2.))
+                .child(
+                    div()
+                        .h_full()
+                        .flex_shrink_0()
+                        .child(islands::island(
+                            "explorer-island",
+                            islands::RADIUS,
+                            self.explorer.clone(),
+                            cx,
+                        ))
+                        .with_animation(
+                            ("sidebar-expand-anim", self.sidebar_anim_seq),
+                            Animation::new(SIDEBAR_TOGGLE_ANIMATION).with_easing(ease_out_quint()),
+                            move |el, t| el.w(from_w + (to_w - from_w) * t),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .child(self.render_center_and_copilot(cx)),
+                )
+                .into_any_element()
+        } else {
+            let workspace = cx.weak_entity();
+            h_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .items_stretch()
+                .px(islands::GAP)
+                .pt(px(2.))
+                .pb(px(2.))
+                .child(
+                    div().flex_1().min_w_0().h_full().child(
+                        h_resizable("workspace-split")
+                            .with_state(&self.sidebar_state)
+                            .with_handle_appearance(islands::gutter_handle())
+                            .on_resize(move |state, _window, cx| {
+                                let Some(width) = state.read(cx).sizes().first().copied() else {
+                                    return;
+                                };
+                                let width = clamp_sidebar_width(width);
+                                let _ = workspace.update(cx, |this, cx| {
+                                    if this.sidebar_width != width {
+                                        this.sidebar_width = width;
+                                        this.mark_session_dirty(cx);
+                                    }
+                                });
+                            })
+                            .child(
+                                resizable_panel()
+                                    .size(self.sidebar_width)
+                                    .size_range(SIDEBAR_MIN_WIDTH..SIDEBAR_MAX_WIDTH)
+                                    .child(div().size_full().pr(islands::HALF_GAP).child(
+                                        islands::island(
+                                            "explorer-island",
+                                            islands::RADIUS,
+                                            self.explorer.clone(),
+                                            cx,
+                                        ),
+                                    )),
+                            )
+                            .child(
+                                resizable_panel().child(
+                                    div()
+                                        .size_full()
+                                        .pl(islands::HALF_GAP)
+                                        .child(self.render_center_and_copilot(cx)),
+                                ),
+                            ),
+                    ),
+                )
+                .into_any_element()
+        }
+    }
+}
+
+impl Render for WorkspaceView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+
+        v_flex()
+            .id("kestrel-workspace")
+            .size_full()
+            .bg(islands::canvas(cx))
+            .text_color(theme.foreground)
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &NewConnection, window, cx| {
+                this.open_service_picker(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NewQueryConsole, window, cx| {
+                this.new_query_console(window, cx);
+            }))
+            .on_action(cx.listener(|_: &mut Self, _: &ToggleTheme, window, cx| {
+                theme::toggle_theme(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                this.toggle_sidebar(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleCopilot, _, cx| {
+                this.toggle_copilot(cx);
+            }))
+            .child(self.render_title_bar(cx))
+            .child(self.render_workspace_body(cx))
+            .child(self.status_bar.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::fs;
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use gpui_kit::component::Root;
+    use gpui_kit::component::dock::{DockPlacement, Panel as _};
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext, px};
+    use kestrel_core::{
+        AdminObjectKind, AgentFocus, AiAssistant, AuthMethod, BuildStatus, BuildSummary,
+        CiCdProvider, CollectionIndexInfo, CollectionRef, CollectionType, ColumnMeta,
+        ConnectionColor, ConnectionProfile, ConnectionProvider, CoreError, CoreResult,
+        DiagramColumn, DiagramRelation, DiagramSchema, DiagramScope, DiagramTable, Dialect,
+        DocumentAggregateRequest, DocumentFindRequest, DocumentPage, DocumentProvider, DocumentRow,
+        Environment, ExchangeInfo, InMemoryProfileStore, InMemorySecretStore, JobSummary,
+        ObjectData, ObjectEntry, ObjectStorageProvider, PeekedMessage, PrincipalInfo,
+        ProfileService, ProfileStore, ProviderFactory, ProviderRegistry, PublishOutcome,
+        PublishRequest, QueryRequest, QueueInfo, QueueProvider, ResourceDetail, ResourceKind,
+        ResourceProvider, ResourceRef, ResourceSummary, RoutineKind, RoutineRef, SecretKey,
+        SecretStore, ServiceKind, ShellContext, SqlProposal, SqlProvider, SqlVerification, TableId,
+        TableRef, TabularResult, TlsMode, TriggerOutcome,
+    };
+    use kestrel_terminal::{
+        EventSink, ExternalTerminalLauncher, PreparedShell, ShellSpec, TermHandle, TerminalBackend,
+        TerminalSession, TerminalSize,
+    };
+    use uuid::Uuid;
+
+    use super::{
+        OpenPanel, PanelFlavor, ResourceRoute, SessionPhase, WorkspaceView,
+        connection_parameters_changed, is_sql_kind, panel_flavor_for, route_resource,
+    };
+    use crate::connections::ConnectionStatus;
+    use crate::explorer::ExplorerEvent;
+    use crate::panels::{
+        DiagramLoadState, DiagramPanel, K8sTerminalState, SqlPanel, TerminalServices,
+    };
+    use crate::runtime::TokioRuntime;
+    use crate::session::{
+        LoadOutcome, MongoTabMode, ResultSplitOrientation, SESSION_VERSION, SavedCopilot,
+        SavedSidebar, SavedTab, SessionStore, SharedSessionStore, WorkspaceSession,
+    };
+    use crate::state::AppServices;
+    use crate::{NewConnection, NewQueryConsole, ToggleCopilot};
+
+    #[test]
+    fn only_sql_server_kinds_use_the_sql_panel() {
+        assert!(is_sql_kind(ServiceKind::Postgres));
+        assert!(is_sql_kind(ServiceKind::Mssql));
+        assert!(!is_sql_kind(ServiceKind::Kubernetes));
+        assert!(!is_sql_kind(ServiceKind::Redis));
+        assert!(!is_sql_kind(ServiceKind::RabbitMq));
+        assert!(!is_sql_kind(ServiceKind::Minio));
+        assert!(!is_sql_kind(ServiceKind::Jenkins));
+        assert!(!is_sql_kind(ServiceKind::MongoDb));
+    }
+
+    #[test]
+    fn registered_service_kinds_route_to_their_domain_panel() {
+        assert_eq!(
+            panel_flavor_for(ServiceKind::Postgres, true),
+            PanelFlavor::Sql
+        );
+        assert_eq!(panel_flavor_for(ServiceKind::Mssql, true), PanelFlavor::Sql);
+        assert_eq!(panel_flavor_for(ServiceKind::Redis, true), PanelFlavor::Kv);
+        assert_eq!(
+            panel_flavor_for(ServiceKind::RabbitMq, true),
+            PanelFlavor::Queue
+        );
+        assert_eq!(
+            panel_flavor_for(ServiceKind::Minio, true),
+            PanelFlavor::Bucket
+        );
+        assert_eq!(
+            panel_flavor_for(ServiceKind::Jenkins, true),
+            PanelFlavor::CiCd
+        );
+        assert_eq!(
+            panel_flavor_for(ServiceKind::Kubernetes, true),
+            PanelFlavor::Generic,
+            "Kubernetes keeps the generic connection panel"
+        );
+        assert_eq!(
+            panel_flavor_for(ServiceKind::MongoDb, true),
+            PanelFlavor::Document,
+            "MongoDB opens the document collection panel"
+        );
+    }
+
+    #[test]
+    fn missing_providers_fall_back_to_the_generic_panel() {
+        for kind in ServiceKind::ALL {
+            assert_eq!(
+                panel_flavor_for(kind, false),
+                PanelFlavor::Generic,
+                "{kind:?} without a registered provider cannot open a domain panel"
+            );
+        }
+    }
+
+    #[test]
+    fn exploration_inspects_route_to_the_open_domain_panel() {
+        let database = ResourceRef {
+            kind: ResourceKind::Other("Database".to_string()),
+            namespace: None,
+            name: "db3".to_string(),
+        };
+        assert_eq!(
+            route_resource(PanelFlavor::Kv, &database),
+            ResourceRoute::KvDatabase(3)
+        );
+
+        let vhost = ResourceRef {
+            kind: ResourceKind::Other("VHost".to_string()),
+            namespace: None,
+            name: "/".to_string(),
+        };
+        assert_eq!(
+            route_resource(PanelFlavor::Queue, &vhost),
+            ResourceRoute::QueueVHost("/".to_string())
+        );
+
+        let bucket = ResourceRef {
+            kind: ResourceKind::Other("Bucket".to_string()),
+            namespace: None,
+            name: "photos".to_string(),
+        };
+        assert_eq!(
+            route_resource(PanelFlavor::Bucket, &bucket),
+            ResourceRoute::Bucket("photos".to_string())
+        );
+
+        let job = ResourceRef {
+            kind: ResourceKind::Other("Job".to_string()),
+            namespace: Some("team".to_string()),
+            name: "deploy".to_string(),
+        };
+        assert_eq!(
+            route_resource(PanelFlavor::CiCd, &job),
+            ResourceRoute::CiCdJob("team/deploy".to_string())
+        );
+    }
+
+    #[test]
+    fn kubernetes_and_unknown_labels_keep_the_resource_viewer() {
+        let pod = ResourceRef {
+            kind: ResourceKind::Pod,
+            namespace: Some("payments".to_string()),
+            name: "api-0".to_string(),
+        };
+        assert_eq!(
+            route_resource(PanelFlavor::Generic, &pod),
+            ResourceRoute::Resource
+        );
+
+        let database = ResourceRef {
+            kind: ResourceKind::Other("Database".to_string()),
+            namespace: None,
+            name: "0".to_string(),
+        };
+        assert_eq!(
+            route_resource(PanelFlavor::Bucket, &database),
+            ResourceRoute::Resource,
+            "a mismatched label must not open another provider's panel"
+        );
+
+        let unknown = ResourceRef {
+            kind: ResourceKind::Other("CronJob".to_string()),
+            namespace: None,
+            name: "cleanup".to_string(),
+        };
+        assert_eq!(
+            route_resource(PanelFlavor::CiCd, &unknown),
+            ResourceRoute::Resource
+        );
+    }
+
+    #[test]
+    fn connection_edits_only_reconnect_when_the_endpoint_changes() {
+        let profile = ConnectionProfile::new(
+            "app",
+            ServiceKind::Postgres,
+            Environment::Dev,
+            "localhost",
+            AuthMethod::Credentials {
+                username: "kestrel".to_string(),
+                secret_key: SecretKey::for_profile(Uuid::new_v4()),
+            },
+        );
+
+        let mut renamed = profile.clone();
+        renamed.name = "renamed".to_string();
+        renamed.environment = Environment::Test;
+        renamed.tags = vec!["edited".to_string()];
+        assert!(!connection_parameters_changed(&profile, &renamed));
+
+        let mut moved = profile.clone();
+        moved.host = "db.internal".to_string();
+        assert!(connection_parameters_changed(&profile, &moved));
+
+        let mut read_only = profile.clone();
+        read_only.read_only = !profile.read_only;
+        assert!(connection_parameters_changed(&profile, &read_only));
+
+        let mut filtered = profile.clone();
+        filtered.visible_databases = Some(vec!["analytics".to_string()]);
+        assert!(
+            !connection_parameters_changed(&profile, &filtered),
+            "changing database visibility must never reconnect"
+        );
+
+        let mut colored = profile.clone();
+        colored.color = Some(ConnectionColor::Rose);
+        assert!(
+            !connection_parameters_changed(&profile, &colored),
+            "changing only the accent color must never reconnect"
+        );
+
+        let mut auth_source = profile.clone();
+        auth_source.auth_source = Some("admin".to_string());
+        assert!(
+            connection_parameters_changed(&profile, &auth_source),
+            "changing auth_source must reconnect"
+        );
+
+        let mut tls = profile.clone();
+        tls.tls = TlsMode::Require;
+        assert!(
+            connection_parameters_changed(&profile, &tls),
+            "changing the TLS mode must reconnect"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn editing_only_the_connection_color_updates_open_panels_without_reconnecting(
+        cx: &mut TestAppContext,
+    ) {
+        let counters = Arc::new(SqlCounters::default());
+        let postgres = test_profile("local");
+        let postgres_id = postgres.id;
+        let minio = test_minio_profile("objects");
+        let minio_id = minio.id;
+        let (workspace, vcx) =
+            build_workspace_with(cx, vec![postgres, minio], None, counters.clone());
+
+        open_new_console(&workspace, vcx, postgres_id, None);
+        emit_explorer_event(
+            &workspace,
+            vcx,
+            ExplorerEvent::OpenConsole {
+                connection_id: minio_id,
+                database: None,
+            },
+        );
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                let manager = this.connections.read(cx);
+                manager.status(postgres_id) == ConnectionStatus::Ready
+                    && manager.status(minio_id) == ConnectionStatus::Ready
+            })
+        });
+        let connects_before = counters.connects();
+        assert_eq!(
+            connects_before, 1,
+            "only the SQL console opens a provider connection"
+        );
+
+        let mut colored_postgres = workspace.read_with(vcx, |this, cx| {
+            this.profiles
+                .read(cx)
+                .profile(postgres_id)
+                .expect("postgres profile loaded")
+                .clone()
+        });
+        colored_postgres.color = Some(ConnectionColor::Rose);
+        let mut colored_minio = workspace.read_with(vcx, |this, cx| {
+            this.profiles
+                .read(cx)
+                .profile(minio_id)
+                .expect("minio profile loaded")
+                .clone()
+        });
+        colored_minio.color = Some(ConnectionColor::Teal);
+
+        vcx.update(|_, cx| {
+            workspace.update(cx, |this, cx| {
+                this.profiles.update(cx, |model, cx| {
+                    model.save(colored_postgres, None, cx).detach();
+                    model.save(colored_minio, None, cx).detach();
+                });
+            });
+        });
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                let saved = this
+                    .profiles
+                    .read(cx)
+                    .profile(postgres_id)
+                    .is_some_and(|profile| profile.color == Some(ConnectionColor::Rose))
+                    && this
+                        .profiles
+                        .read(cx)
+                        .profile(minio_id)
+                        .is_some_and(|profile| profile.color == Some(ConnectionColor::Teal));
+                let sql_updated = !this.consoles.is_empty()
+                    && this.consoles.iter().all(|entry| {
+                        entry.value.panel.read(cx).profile().color == Some(ConnectionColor::Rose)
+                    });
+                let bucket_updated = matches!(
+                    this.connection_panels.get(&minio_id).map(|tab| &tab.panel),
+                    Some(OpenPanel::Bucket(panel))
+                        if panel.read(cx).profile().color == Some(ConnectionColor::Teal)
+                );
+                saved && sql_updated && bucket_updated
+            })
+        });
+        for _ in 0..20 {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert_eq!(
+            counters.connects(),
+            connects_before,
+            "editing only the color must never reconnect"
+        );
+        assert_eq!(
+            workspace.read_with(vcx, |this, cx| {
+                let manager = this.connections.read(cx);
+                (manager.status(postgres_id), manager.status(minio_id))
+            }),
+            (ConnectionStatus::Ready, ConnectionStatus::Ready)
+        );
+    }
+
+    #[gpui_kit::test]
+    fn new_connection_action_opens_the_service_picker_before_the_connection_form(
+        cx: &mut TestAppContext,
+    ) {
+        let profile = test_profile("local");
+        let (_workspace, vcx) = build_workspace(cx, vec![profile]);
+
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            window.dispatch_action(Box::new(NewConnection), cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+
+        assert!(
+            vcx.debug_bounds("service-picker-dialog").is_some(),
+            "Ctrl+N opens the service picker first"
+        );
+        assert!(
+            vcx.debug_bounds("connection-dialog").is_none(),
+            "the connection form must wait until a service is chosen"
+        );
+
+        vcx.simulate_keystrokes("down");
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+
+        assert!(
+            vcx.debug_bounds("connection-dialog").is_some(),
+            "choosing a service opens the service-specific connection form"
+        );
+        assert!(
+            vcx.debug_bounds("connection-dialog-title-mssql").is_some(),
+            "arrow down + Enter chose MSSQL before opening the form"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn service_picker_import_action_opens_the_dbeaver_dialog(cx: &mut TestAppContext) {
+        let profile = test_profile("local");
+        let (_workspace, vcx) = build_workspace(cx, vec![profile]);
+
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            window.dispatch_action(Box::new(NewConnection), cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+
+        assert!(
+            vcx.debug_bounds("service-picker-dialog").is_some(),
+            "Ctrl+N opens the service picker"
+        );
+        assert!(
+            vcx.debug_bounds("service-picker-import-dbeaver").is_some(),
+            "the service picker footer offers the DBeaver import"
+        );
+
+        vcx.update(|window, cx| {
+            window.click("service-picker-import-dbeaver", cx);
+        });
+        vcx.run_until_parked();
+        for _ in 0..3 {
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            vcx.run_until_parked();
+        }
+
+        assert!(
+            vcx.debug_bounds("dbeaver-import-dialog").is_some(),
+            "choosing Import from DBeaver opens the DBeaver import dialog"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn explorer_import_event_opens_the_dbeaver_dialog(cx: &mut TestAppContext) {
+        let profile = test_profile("local");
+        let (workspace, vcx) = build_workspace(cx, vec![profile]);
+
+        emit_explorer_event(&workspace, vcx, ExplorerEvent::ImportFromDbeaver);
+        for _ in 0..3 {
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            vcx.run_until_parked();
+        }
+        assert!(
+            vcx.debug_bounds("dbeaver-import-dialog").is_some(),
+            "the explorer menu event opens the DBeaver import dialog"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn explorer_open_role_event_opens_the_role_dialog(cx: &mut TestAppContext) {
+        let profile = test_profile("local");
+        let profile_id = profile.id;
+        let (workspace, vcx) = build_workspace(cx, vec![profile]);
+
+        emit_explorer_event(
+            &workspace,
+            vcx,
+            ExplorerEvent::OpenRole {
+                connection_id: profile_id,
+                role: None,
+            },
+        );
+        for _ in 0..3 {
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            vcx.run_until_parked();
+        }
+        assert!(
+            vcx.debug_bounds("role-dialog").is_some(),
+            "the explorer OpenRole event opens the role dialog"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn explorer_inspect_principal_event_opens_the_principal_dialog(cx: &mut TestAppContext) {
+        let profile = test_profile("local");
+        let profile_id = profile.id;
+        let (workspace, vcx) = build_workspace(cx, vec![profile]);
+
+        emit_explorer_event(
+            &workspace,
+            vcx,
+            ExplorerEvent::InspectPrincipal {
+                connection_id: profile_id,
+                database: None,
+                kind: AdminObjectKind::ServerPrincipals,
+                principal: PrincipalInfo {
+                    name: "sa".to_string(),
+                    type_code: "S".to_string(),
+                    type_desc: "SQL_LOGIN".to_string(),
+                    is_role: false,
+                    is_fixed: false,
+                    is_disabled: false,
+                    default_database: Some("master".to_string()),
+                    default_schema: None,
+                    login_name: Some("sa".to_string()),
+                    owner: None,
+                },
+            },
+        );
+        for _ in 0..3 {
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            vcx.run_until_parked();
+        }
+        assert!(
+            vcx.debug_bounds("principal-dialog").is_some(),
+            "the explorer InspectPrincipal event opens the principal inspector"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn dbeaver_import_connections_persists_profiles_and_secrets(cx: &mut TestAppContext) {
+        let store = Arc::new(InMemoryProfileStore::new());
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            let secrets_for_service = secrets.clone();
+            let profiles = Arc::new(ProfileService::new(store.clone(), secrets_for_service));
+            let providers = ProviderRegistry::new();
+            providers.register(Arc::new(TestSqlFactory {
+                counters: Arc::new(SqlCounters::default()),
+            }));
+            cx.set_global(TokioRuntime::new().expect("test I/O runtime"));
+            cx.set_global(AppServices {
+                profiles,
+                secrets: secrets.clone(),
+                providers: Arc::new(providers),
+                ai: Arc::new(crate::test_support::TestAiAssistant::new()),
+                startup_warning: None,
+            });
+        });
+        cx.executor().allow_parking();
+        let (workspace, vcx) = add_workspace_window(cx);
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| this.profiles.read(cx).loaded)
+        });
+
+        let pg_id = Uuid::new_v4();
+        let mut postgres = ConnectionProfile::new(
+            "Imported PG",
+            ServiceKind::Postgres,
+            Environment::Dev,
+            "pg.internal",
+            AuthMethod::Credentials {
+                username: "app".to_string(),
+                secret_key: SecretKey::for_profile(pg_id),
+            },
+        );
+        postgres.id = pg_id;
+        postgres.database = Some("app".to_string());
+
+        let windows_id = Uuid::new_v4();
+        let mut windows = ConnectionProfile::new(
+            "Windows SQL",
+            ServiceKind::Mssql,
+            Environment::Prod,
+            "sql.internal",
+            AuthMethod::WindowsAuth,
+        );
+        windows.id = windows_id;
+
+        vcx.update(|_, cx| {
+            workspace.update(cx, |this, cx| {
+                this.import_connections(
+                    vec![
+                        (postgres.clone(), Some("pg-pass".to_string())),
+                        (windows.clone(), None),
+                    ],
+                    cx,
+                );
+            });
+        });
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                let model = this.profiles.read(cx);
+                model.profiles.len() == 2
+                    && model.profiles.iter().any(|p| p.id == pg_id)
+                    && model.profiles.iter().any(|p| p.id == windows_id)
+                    && model.last_status.as_ref().is_some_and(|status| {
+                        !status.is_error && status.text == "Imported 2 connections from DBeaver"
+                    })
+            })
+        });
+
+        let stored = store.load_all().expect("imported profiles are persisted");
+        assert_eq!(stored.len(), 2);
+        assert!(stored.iter().any(|profile| profile.id == pg_id));
+        assert!(stored.iter().any(|profile| profile.id == windows_id));
+        assert_eq!(
+            secrets
+                .get(&SecretKey::for_profile(pg_id))
+                .expect("read imported secret"),
+            Some("pg-pass".to_string())
+        );
+        assert_eq!(
+            secrets
+                .get(&SecretKey::for_profile(windows_id))
+                .expect("read windows auth secret"),
+            None
+        );
+        let serialized = serde_json::to_string(&stored).expect("serialize profiles");
+        assert!(
+            !serialized.contains("pg-pass"),
+            "plaintext secrets must never be written into the profile store"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn dbeaver_import_connections_continues_after_invalid_entry(cx: &mut TestAppContext) {
+        let store = Arc::new(InMemoryProfileStore::new());
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            let secrets_for_service = secrets.clone();
+            let profiles = Arc::new(ProfileService::new(store.clone(), secrets_for_service));
+            let providers = ProviderRegistry::new();
+            providers.register(Arc::new(TestSqlFactory {
+                counters: Arc::new(SqlCounters::default()),
+            }));
+            cx.set_global(TokioRuntime::new().expect("test I/O runtime"));
+            cx.set_global(AppServices {
+                profiles,
+                secrets: secrets.clone(),
+                providers: Arc::new(providers),
+                ai: Arc::new(crate::test_support::TestAiAssistant::new()),
+                startup_warning: None,
+            });
+        });
+        cx.executor().allow_parking();
+        let (workspace, vcx) = add_workspace_window(cx);
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| this.profiles.read(cx).loaded)
+        });
+
+        let valid_id = Uuid::new_v4();
+        let mut valid = ConnectionProfile::new(
+            "Imported PG",
+            ServiceKind::Postgres,
+            Environment::Dev,
+            "pg.internal",
+            AuthMethod::Credentials {
+                username: "app".to_string(),
+                secret_key: SecretKey::for_profile(valid_id),
+            },
+        );
+        valid.id = valid_id;
+
+        let invalid_id = Uuid::new_v4();
+        let mut invalid = ConnectionProfile::new(
+            "Blank Username",
+            ServiceKind::Postgres,
+            Environment::Dev,
+            "pg2.internal",
+            AuthMethod::Credentials {
+                username: String::new(),
+                secret_key: SecretKey::for_profile(invalid_id),
+            },
+        );
+        invalid.id = invalid_id;
+
+        vcx.update(|_, cx| {
+            workspace.update(cx, |this, cx| {
+                this.import_connections(
+                    vec![
+                        (invalid.clone(), Some("should-not-save".to_string())),
+                        (valid.clone(), Some("pg-pass".to_string())),
+                    ],
+                    cx,
+                );
+            });
+        });
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                let model = this.profiles.read(cx);
+                model.profiles.len() == 1
+                    && model.profiles[0].id == valid_id
+                    && model.last_status.as_ref().is_some_and(|status| {
+                        status.is_error
+                            && status.text.contains("Imported 1 from DBeaver (1 failed:")
+                            && status.text.contains("Blank Username")
+                    })
+            })
+        });
+
+        let stored = store.load_all().expect("imported profiles are persisted");
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].id, valid_id);
+        assert_eq!(
+            secrets
+                .get(&SecretKey::for_profile(valid_id))
+                .expect("read imported secret"),
+            Some("pg-pass".to_string())
+        );
+        assert_eq!(
+            secrets
+                .get(&SecretKey::for_profile(invalid_id))
+                .expect("invalid entry must not write a secret"),
+            None
+        );
+    }
+
+    #[gpui_kit::test]
+    fn service_picker_offers_and_opens_the_datagrip_dialog(cx: &mut TestAppContext) {
+        let profile = test_profile("local");
+        let (_workspace, vcx) = build_workspace(cx, vec![profile]);
+
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            window.dispatch_action(Box::new(NewConnection), cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+
+        assert!(
+            vcx.debug_bounds("service-picker-dialog").is_some(),
+            "Ctrl+N opens the service picker"
+        );
+        assert!(
+            vcx.debug_bounds("service-picker-import-dbeaver").is_some(),
+            "the service picker footer keeps the DBeaver import"
+        );
+        assert!(
+            vcx.debug_bounds("service-picker-import-datagrip").is_some(),
+            "the service picker footer offers the DataGrip import"
+        );
+
+        vcx.update(|window, cx| {
+            window.click("service-picker-import-datagrip", cx);
+        });
+        for _ in 0..3 {
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            vcx.run_until_parked();
+        }
+
+        assert!(
+            vcx.debug_bounds("datagrip-import-dialog").is_some(),
+            "choosing Import from DataGrip opens the DataGrip import dialog"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn explorer_import_event_opens_the_datagrip_dialog(cx: &mut TestAppContext) {
+        let profile = test_profile("local");
+        let (workspace, vcx) = build_workspace(cx, vec![profile]);
+
+        emit_explorer_event(&workspace, vcx, ExplorerEvent::ImportFromDataGrip);
+        for _ in 0..3 {
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            vcx.run_until_parked();
+        }
+        assert!(
+            vcx.debug_bounds("datagrip-import-dialog").is_some(),
+            "the explorer menu event opens the DataGrip import dialog"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn datagrip_import_connections_persists_profiles_and_reports_source(cx: &mut TestAppContext) {
+        let store = Arc::new(InMemoryProfileStore::new());
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            let secrets_for_service = secrets.clone();
+            let profiles = Arc::new(ProfileService::new(store.clone(), secrets_for_service));
+            let providers = ProviderRegistry::new();
+            providers.register(Arc::new(TestSqlFactory {
+                counters: Arc::new(SqlCounters::default()),
+            }));
+            cx.set_global(TokioRuntime::new().expect("test I/O runtime"));
+            cx.set_global(AppServices {
+                profiles,
+                secrets: secrets.clone(),
+                providers: Arc::new(providers),
+                ai: Arc::new(crate::test_support::TestAiAssistant::new()),
+                startup_warning: None,
+            });
+        });
+        cx.executor().allow_parking();
+        let (workspace, vcx) = add_workspace_window(cx);
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| this.profiles.read(cx).loaded)
+        });
+
+        let pg_id = Uuid::new_v4();
+        let mut postgres = ConnectionProfile::new(
+            "Imported PG",
+            ServiceKind::Postgres,
+            Environment::Dev,
+            "pg.internal",
+            AuthMethod::Credentials {
+                username: "app".to_string(),
+                secret_key: SecretKey::for_profile(pg_id),
+            },
+        );
+        postgres.id = pg_id;
+        postgres.database = Some("app".to_string());
+        postgres.color = Some(ConnectionColor::Rose);
+
+        let windows_id = Uuid::new_v4();
+        let mut windows = ConnectionProfile::new(
+            "Windows SQL",
+            ServiceKind::Mssql,
+            Environment::Prod,
+            "sql.internal",
+            AuthMethod::WindowsAuth,
+        );
+        windows.id = windows_id;
+
+        vcx.update(|_, cx| {
+            workspace.update(cx, |this, cx| {
+                this.import_connections_from(
+                    vec![(postgres.clone(), None), (windows.clone(), None)],
+                    "DataGrip",
+                    cx,
+                );
+            });
+        });
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                let model = this.profiles.read(cx);
+                model.profiles.len() == 2
+                    && model.profiles.iter().any(|p| p.id == pg_id)
+                    && model.profiles.iter().any(|p| p.id == windows_id)
+                    && model.last_status.as_ref().is_some_and(|status| {
+                        !status.is_error && status.text == "Imported 2 connections from DataGrip"
+                    })
+            })
+        });
+
+        let stored = store.load_all().expect("imported profiles are persisted");
+        assert_eq!(stored.len(), 2);
+        assert!(stored.iter().any(|profile| profile.id == pg_id));
+        assert!(stored.iter().any(|profile| profile.id == windows_id));
+        assert_eq!(
+            secrets
+                .get(&SecretKey::for_profile(pg_id))
+                .expect("read imported secret"),
+            None,
+            "DataGrip imports never carry a password"
+        );
+        assert_eq!(
+            secrets
+                .get(&SecretKey::for_profile(windows_id))
+                .expect("read windows auth secret"),
+            None
+        );
+    }
+
+    fn test_profile(name: &str) -> ConnectionProfile {
+        let mut profile = ConnectionProfile::new(
+            name,
+            ServiceKind::Postgres,
+            Environment::Dev,
+            "127.0.0.1",
+            AuthMethod::Credentials {
+                username: "kestrel".to_string(),
+                secret_key: SecretKey::for_profile(Uuid::new_v4()),
+            },
+        );
+        profile.auth = AuthMethod::Credentials {
+            username: "kestrel".to_string(),
+            secret_key: SecretKey::for_profile(profile.id),
+        };
+        profile.database = Some("postgres".to_string());
+        profile
+    }
+
+    fn test_minio_profile(name: &str) -> ConnectionProfile {
+        let mut profile = ConnectionProfile::new(
+            name,
+            ServiceKind::Minio,
+            Environment::Dev,
+            "127.0.0.1",
+            AuthMethod::Credentials {
+                username: "minio".to_string(),
+                secret_key: SecretKey::for_profile(Uuid::new_v4()),
+            },
+        );
+        profile.auth = AuthMethod::Credentials {
+            username: "minio".to_string(),
+            secret_key: SecretKey::for_profile(profile.id),
+        };
+        profile
+    }
+
+    fn test_service_profile(
+        name: &str,
+        kind: ServiceKind,
+        environment: Environment,
+    ) -> ConnectionProfile {
+        let mut profile = ConnectionProfile::new(
+            name,
+            kind,
+            environment,
+            "127.0.0.1",
+            AuthMethod::Credentials {
+                username: "kestrel".to_string(),
+                secret_key: SecretKey::for_profile(Uuid::new_v4()),
+            },
+        );
+        profile.auth = AuthMethod::Credentials {
+            username: "kestrel".to_string(),
+            secret_key: SecretKey::for_profile(profile.id),
+        };
+        profile
+    }
+
+    fn test_kube_profile(
+        name: &str,
+        environment: Environment,
+        read_only: bool,
+    ) -> ConnectionProfile {
+        let mut profile = ConnectionProfile::new(
+            name,
+            ServiceKind::Kubernetes,
+            environment,
+            "",
+            AuthMethod::Kubeconfig {
+                path: None,
+                context: "prod-cluster".to_string(),
+            },
+        );
+        profile.database = Some("payments".to_string());
+        profile.read_only = read_only;
+        profile
+    }
+
+    fn install_terminal_services(
+        vcx: &mut VisualTestContext,
+        backend: Arc<dyn TerminalBackend>,
+        launcher: Arc<dyn ExternalTerminalLauncher>,
+    ) {
+        vcx.update(|_, cx| {
+            cx.set_global(TerminalServices { backend, launcher });
+        });
+    }
+
+    fn click_debug_id(vcx: &mut VisualTestContext, id: &'static str) {
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+        });
+        vcx.run_until_parked();
+    }
+
+    fn save_profile_from_model(
+        workspace: &Entity<WorkspaceView>,
+        vcx: &mut VisualTestContext,
+        profile: ConnectionProfile,
+    ) {
+        vcx.update(|_, cx| {
+            workspace.update(cx, |this, cx| {
+                this.profiles
+                    .update(cx, |model, cx| model.save(profile, None, cx).detach());
+            });
+        });
+        vcx.run_until_parked();
+    }
+
+    #[derive(Default)]
+    struct SqlCounters {
+        connects: AtomicUsize,
+        executes: AtomicUsize,
+        diagram_loads: AtomicUsize,
+    }
+
+    impl SqlCounters {
+        fn connects(&self) -> usize {
+            self.connects.load(Ordering::SeqCst)
+        }
+
+        fn executes(&self) -> usize {
+            self.executes.load(Ordering::SeqCst)
+        }
+
+        fn diagram_loads(&self) -> usize {
+            self.diagram_loads.load(Ordering::SeqCst)
+        }
+    }
+
+    fn sample_diagram_schema() -> DiagramSchema {
+        let column = |name: &str, is_pk: bool, is_fk: bool| DiagramColumn {
+            name: name.to_string(),
+            sql_type: "bigint".to_string(),
+            is_pk,
+            is_fk,
+            nullable: !is_pk,
+        };
+        DiagramSchema {
+            tables: vec![
+                DiagramTable {
+                    id: TableId {
+                        schema: "public".to_string(),
+                        name: "users".to_string(),
+                    },
+                    columns: vec![column("id", true, false), column("email", false, false)],
+                },
+                DiagramTable {
+                    id: TableId {
+                        schema: "public".to_string(),
+                        name: "orders".to_string(),
+                    },
+                    columns: vec![column("id", true, false), column("user_id", false, true)],
+                },
+            ],
+            relations: vec![DiagramRelation {
+                name: "fk_orders_users".to_string(),
+                from_table: TableId {
+                    schema: "public".to_string(),
+                    name: "orders".to_string(),
+                },
+                from_columns: vec!["user_id".to_string()],
+                to_table: TableId {
+                    schema: "public".to_string(),
+                    name: "users".to_string(),
+                },
+                to_columns: vec!["id".to_string()],
+            }],
+            truncated: false,
+        }
+    }
+
+    struct TestSqlProvider {
+        profile: ConnectionProfile,
+        counters: Arc<SqlCounters>,
+    }
+
+    #[async_trait]
+    impl ConnectionProvider for TestSqlProvider {
+        fn id(&self) -> Uuid {
+            self.profile.id
+        }
+
+        fn kind(&self) -> ServiceKind {
+            self.profile.kind
+        }
+
+        fn read_only(&self) -> bool {
+            self.profile.read_only
+        }
+
+        async fn test_connection(&self) -> CoreResult<()> {
+            Ok(())
+        }
+
+        async fn disconnect(&self) -> CoreResult<()> {
+            Ok(())
+        }
+
+        fn as_sql(self: Arc<Self>) -> Option<Arc<dyn SqlProvider>> {
+            Some(self)
+        }
+    }
+
+    #[async_trait]
+    impl SqlProvider for TestSqlProvider {
+        async fn list_databases(&self) -> CoreResult<Vec<String>> {
+            Ok(vec!["postgres".to_string(), "analytics".to_string()])
+        }
+
+        async fn list_tables(&self, _schema: Option<&str>) -> CoreResult<Vec<TableRef>> {
+            Ok(vec![TableRef {
+                schema: Some("public".to_string()),
+                name: "characters".to_string(),
+                kind: "table".to_string(),
+
+                row_estimate: None,
+            }])
+        }
+
+        async fn describe_table(&self, _table: &TableRef) -> CoreResult<Vec<ColumnMeta>> {
+            Ok(Vec::new())
+        }
+
+        async fn execute(&self, _request: QueryRequest) -> CoreResult<TabularResult> {
+            self.counters.executes.fetch_add(1, Ordering::SeqCst);
+            Ok(TabularResult::empty())
+        }
+
+        async fn load_diagram(&self, _scope: DiagramScope) -> CoreResult<DiagramSchema> {
+            self.counters.diagram_loads.fetch_add(1, Ordering::SeqCst);
+            Ok(sample_diagram_schema())
+        }
+
+        async fn get_routine_definition(&self, routine: &RoutineRef) -> CoreResult<String> {
+            if routine.name == "missing_routine" {
+                return Err(CoreError::Query(
+                    "Routine not found: public.missing_routine\nRefresh the explorer".to_string(),
+                ));
+            }
+            Ok(format!(
+                "CREATE FUNCTION {}.{}() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$;",
+                routine.schema.as_deref().unwrap_or("public"),
+                routine.name
+            ))
+        }
+    }
+
+    struct TestSqlFactory {
+        counters: Arc<SqlCounters>,
+    }
+
+    #[async_trait]
+    impl ProviderFactory for TestSqlFactory {
+        fn kind(&self) -> ServiceKind {
+            ServiceKind::Postgres
+        }
+
+        async fn connect(
+            &self,
+            profile: &ConnectionProfile,
+            _secrets: Arc<dyn SecretStore>,
+        ) -> CoreResult<Arc<dyn ConnectionProvider>> {
+            self.counters.connects.fetch_add(1, Ordering::SeqCst);
+            Ok(Arc::new(TestSqlProvider {
+                profile: profile.clone(),
+                counters: self.counters.clone(),
+            }))
+        }
+    }
+
+    struct TestMinioProvider {
+        profile: ConnectionProfile,
+    }
+
+    #[async_trait]
+    impl ConnectionProvider for TestMinioProvider {
+        fn id(&self) -> Uuid {
+            self.profile.id
+        }
+
+        fn kind(&self) -> ServiceKind {
+            ServiceKind::Minio
+        }
+
+        fn read_only(&self) -> bool {
+            self.profile.read_only
+        }
+
+        async fn test_connection(&self) -> CoreResult<()> {
+            Ok(())
+        }
+
+        async fn disconnect(&self) -> CoreResult<()> {
+            Ok(())
+        }
+
+        fn as_object(self: Arc<Self>) -> Option<Arc<dyn ObjectStorageProvider>> {
+            Some(self)
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStorageProvider for TestMinioProvider {
+        async fn list_buckets(&self) -> CoreResult<Vec<String>> {
+            Ok(vec!["photos".to_string(), "archive".to_string()])
+        }
+
+        async fn list_objects(
+            &self,
+            _bucket: &str,
+            _prefix: Option<&str>,
+            _cursor: Option<&str>,
+            _limit: usize,
+        ) -> CoreResult<(Vec<ObjectEntry>, Option<String>)> {
+            Ok((Vec::new(), None))
+        }
+
+        async fn get_object(
+            &self,
+            _bucket: &str,
+            _key: &str,
+            _max_bytes: Option<u64>,
+        ) -> CoreResult<ObjectData> {
+            Err(CoreError::Unsupported("test stub"))
+        }
+
+        async fn put_object(
+            &self,
+            _bucket: &str,
+            _key: &str,
+            _bytes: Vec<u8>,
+            _content_type: Option<&str>,
+        ) -> CoreResult<()> {
+            Ok(())
+        }
+
+        async fn delete_object(&self, _bucket: &str, _key: &str) -> CoreResult<()> {
+            Ok(())
+        }
+    }
+
+    struct TestMinioFactory;
+
+    #[async_trait]
+    impl ProviderFactory for TestMinioFactory {
+        fn kind(&self) -> ServiceKind {
+            ServiceKind::Minio
+        }
+
+        async fn connect(
+            &self,
+            profile: &ConnectionProfile,
+            _secrets: Arc<dyn SecretStore>,
+        ) -> CoreResult<Arc<dyn ConnectionProvider>> {
+            Ok(Arc::new(TestMinioProvider {
+                profile: profile.clone(),
+            }))
+        }
+    }
+
+    struct TestMongoProvider {
+        profile: ConnectionProfile,
+    }
+
+    #[async_trait]
+    impl ConnectionProvider for TestMongoProvider {
+        fn id(&self) -> Uuid {
+            self.profile.id
+        }
+
+        fn kind(&self) -> ServiceKind {
+            ServiceKind::MongoDb
+        }
+
+        fn read_only(&self) -> bool {
+            self.profile.read_only
+        }
+
+        async fn test_connection(&self) -> CoreResult<()> {
+            Ok(())
+        }
+
+        async fn disconnect(&self) -> CoreResult<()> {
+            Ok(())
+        }
+
+        fn as_document(self: Arc<Self>) -> Option<Arc<dyn DocumentProvider>> {
+            Some(self)
+        }
+    }
+
+    #[async_trait]
+    impl DocumentProvider for TestMongoProvider {
+        async fn list_databases(&self) -> CoreResult<Vec<String>> {
+            Ok(vec!["shop".to_string(), "analytics".to_string()])
+        }
+
+        async fn list_collections(&self, _database: &str) -> CoreResult<Vec<CollectionRef>> {
+            Ok(vec![
+                CollectionRef {
+                    name: "orders".to_string(),
+                    collection_type: CollectionType::Collection,
+                    doc_count_estimate: Some(12_430),
+                },
+                CollectionRef {
+                    name: "customers".to_string(),
+                    collection_type: CollectionType::Collection,
+                    doc_count_estimate: Some(42),
+                },
+                CollectionRef {
+                    name: "active_orders".to_string(),
+                    collection_type: CollectionType::View,
+                    doc_count_estimate: None,
+                },
+            ])
+        }
+
+        async fn list_indexes(
+            &self,
+            _database: &str,
+            _collection: &str,
+        ) -> CoreResult<Vec<CollectionIndexInfo>> {
+            Ok(Vec::new())
+        }
+
+        async fn find_documents(&self, _request: DocumentFindRequest) -> CoreResult<DocumentPage> {
+            Ok(DocumentPage {
+                documents: vec![DocumentRow {
+                    canonical: r#"{"_id":{"$oid":"64b000000000000000000001"},"name":"Ayla"}"#
+                        .to_string(),
+                    relaxed: r#"{"_id":{"$oid":"64b000000000000000000001"},"name":"Ayla"}"#
+                        .to_string(),
+                    id: Some(r#"{"$oid":"64b000000000000000000001"}"#.to_string()),
+                }],
+                has_more: false,
+                total: Some(1),
+                total_is_estimate: false,
+                elapsed_ms: 1,
+            })
+        }
+
+        async fn aggregate(&self, _request: DocumentAggregateRequest) -> CoreResult<DocumentPage> {
+            Ok(DocumentPage {
+                documents: Vec::new(),
+                has_more: false,
+                total: None,
+                total_is_estimate: false,
+                elapsed_ms: 1,
+            })
+        }
+
+        async fn insert_document(
+            &self,
+            _database: &str,
+            _collection: &str,
+            _doc_json: &str,
+        ) -> CoreResult<String> {
+            Ok(r#"{"$oid":"64b000000000000000000009"}"#.to_string())
+        }
+
+        async fn replace_document(
+            &self,
+            _database: &str,
+            _collection: &str,
+            _id_ejson: &str,
+            _doc_json: &str,
+        ) -> CoreResult<()> {
+            Ok(())
+        }
+
+        async fn delete_document(
+            &self,
+            _database: &str,
+            _collection: &str,
+            _id_ejson: &str,
+        ) -> CoreResult<bool> {
+            Ok(true)
+        }
+    }
+
+    struct TestMongoFactory;
+
+    #[async_trait]
+    impl ProviderFactory for TestMongoFactory {
+        fn kind(&self) -> ServiceKind {
+            ServiceKind::MongoDb
+        }
+
+        async fn connect(
+            &self,
+            profile: &ConnectionProfile,
+            _secrets: Arc<dyn SecretStore>,
+        ) -> CoreResult<Arc<dyn ConnectionProvider>> {
+            Ok(Arc::new(TestMongoProvider {
+                profile: profile.clone(),
+            }))
+        }
+    }
+
+    struct TestQueueProvider {
+        profile: ConnectionProfile,
+    }
+
+    #[async_trait]
+    impl ConnectionProvider for TestQueueProvider {
+        fn id(&self) -> Uuid {
+            self.profile.id
+        }
+
+        fn kind(&self) -> ServiceKind {
+            ServiceKind::RabbitMq
+        }
+
+        fn read_only(&self) -> bool {
+            true
+        }
+
+        async fn test_connection(&self) -> CoreResult<()> {
+            Ok(())
+        }
+
+        async fn disconnect(&self) -> CoreResult<()> {
+            Ok(())
+        }
+
+        fn as_queue(self: Arc<Self>) -> Option<Arc<dyn QueueProvider>> {
+            Some(self)
+        }
+    }
+
+    #[async_trait]
+    impl QueueProvider for TestQueueProvider {
+        async fn list_vhosts(&self) -> CoreResult<Vec<String>> {
+            Ok(vec!["/".to_string()])
+        }
+
+        async fn list_queues(&self, vhost: &str) -> CoreResult<Vec<QueueInfo>> {
+            Ok(vec![QueueInfo {
+                name: "orders".to_string(),
+                vhost: vhost.to_string(),
+                state: "running".to_string(),
+                durable: true,
+                messages_ready: 12,
+                messages_unacked: 0,
+                consumers: 0,
+                publish_rate: None,
+                deliver_rate: None,
+                queue_type: None,
+            }])
+        }
+
+        async fn list_exchanges(&self, _vhost: &str) -> CoreResult<Vec<ExchangeInfo>> {
+            Ok(Vec::new())
+        }
+
+        async fn peek_messages(
+            &self,
+            _vhost: &str,
+            _queue: &str,
+            _count: usize,
+        ) -> CoreResult<Vec<PeekedMessage>> {
+            Ok(Vec::new())
+        }
+
+        async fn publish_message(
+            &self,
+            _vhost: &str,
+            _exchange: &str,
+            _request: PublishRequest,
+        ) -> CoreResult<PublishOutcome> {
+            Ok(PublishOutcome { routed: true })
+        }
+    }
+
+    struct TestQueueFactory;
+
+    #[async_trait]
+    impl ProviderFactory for TestQueueFactory {
+        fn kind(&self) -> ServiceKind {
+            ServiceKind::RabbitMq
+        }
+
+        async fn connect(
+            &self,
+            profile: &ConnectionProfile,
+            _secrets: Arc<dyn SecretStore>,
+        ) -> CoreResult<Arc<dyn ConnectionProvider>> {
+            Ok(Arc::new(TestQueueProvider {
+                profile: profile.clone(),
+            }))
+        }
+    }
+
+    struct TestCiCdProvider {
+        profile: ConnectionProfile,
+    }
+
+    #[async_trait]
+    impl ConnectionProvider for TestCiCdProvider {
+        fn id(&self) -> Uuid {
+            self.profile.id
+        }
+
+        fn kind(&self) -> ServiceKind {
+            ServiceKind::Jenkins
+        }
+
+        fn read_only(&self) -> bool {
+            true
+        }
+
+        async fn test_connection(&self) -> CoreResult<()> {
+            Ok(())
+        }
+
+        async fn disconnect(&self) -> CoreResult<()> {
+            Ok(())
+        }
+
+        fn as_cicd(self: Arc<Self>) -> Option<Arc<dyn CiCdProvider>> {
+            Some(self)
+        }
+    }
+
+    #[async_trait]
+    impl CiCdProvider for TestCiCdProvider {
+        async fn list_jobs(&self, _folder: Option<&str>) -> CoreResult<Vec<JobSummary>> {
+            Ok(vec![JobSummary {
+                name: "deploy".to_string(),
+                full_name: "deploy".to_string(),
+                is_folder: false,
+                status: BuildStatus::Failure,
+                last_build: Some(7),
+            }])
+        }
+
+        async fn list_builds(
+            &self,
+            _job_path: &str,
+            _limit: usize,
+        ) -> CoreResult<Vec<BuildSummary>> {
+            Ok(vec![BuildSummary {
+                number: 7,
+                status: BuildStatus::Failure,
+                building: false,
+                timestamp_ms: Some(1_700_000_000_000),
+                duration_ms: Some(12_000),
+                display_name: Some("#7".to_string()),
+            }])
+        }
+
+        async fn trigger_build(&self, _job_path: &str) -> CoreResult<TriggerOutcome> {
+            Ok(TriggerOutcome { queue_url: None })
+        }
+    }
+
+    struct TestCiCdFactory;
+
+    #[async_trait]
+    impl ProviderFactory for TestCiCdFactory {
+        fn kind(&self) -> ServiceKind {
+            ServiceKind::Jenkins
+        }
+
+        async fn connect(
+            &self,
+            profile: &ConnectionProfile,
+            _secrets: Arc<dyn SecretStore>,
+        ) -> CoreResult<Arc<dyn ConnectionProvider>> {
+            Ok(Arc::new(TestCiCdProvider {
+                profile: profile.clone(),
+            }))
+        }
+    }
+
+    struct TestKubeProvider {
+        profile: ConnectionProfile,
+    }
+
+    #[async_trait]
+    impl ConnectionProvider for TestKubeProvider {
+        fn id(&self) -> Uuid {
+            self.profile.id
+        }
+
+        fn kind(&self) -> ServiceKind {
+            ServiceKind::Kubernetes
+        }
+
+        fn read_only(&self) -> bool {
+            true
+        }
+
+        async fn test_connection(&self) -> CoreResult<()> {
+            Ok(())
+        }
+
+        async fn disconnect(&self) -> CoreResult<()> {
+            Ok(())
+        }
+
+        fn as_resources(self: Arc<Self>) -> Option<Arc<dyn ResourceProvider>> {
+            Some(self)
+        }
+    }
+
+    #[async_trait]
+    impl ResourceProvider for TestKubeProvider {
+        fn root_kinds(&self) -> &[ResourceKind] {
+            &[ResourceKind::Pod]
+        }
+
+        fn child_kinds(&self, _parent: &ResourceKind) -> &[ResourceKind] {
+            &[]
+        }
+
+        async fn list(
+            &self,
+            _kind: &ResourceKind,
+            _namespace: Option<&str>,
+        ) -> CoreResult<Vec<ResourceSummary>> {
+            Ok(Vec::new())
+        }
+
+        async fn inspect(&self, reference: &ResourceRef) -> CoreResult<ResourceDetail> {
+            Ok(ResourceDetail {
+                yaml: format!("kind: Pod\nmetadata:\n  name: {}\n", reference.name),
+                describe: format!("Name: {}\nStatus: CrashLoopBackOff\n", reference.name),
+            })
+        }
+    }
+
+    struct TestKubeFactory;
+
+    #[async_trait]
+    impl ProviderFactory for TestKubeFactory {
+        fn kind(&self) -> ServiceKind {
+            ServiceKind::Kubernetes
+        }
+
+        async fn connect(
+            &self,
+            profile: &ConnectionProfile,
+            _secrets: Arc<dyn SecretStore>,
+        ) -> CoreResult<Arc<dyn ConnectionProvider>> {
+            Ok(Arc::new(TestKubeProvider {
+                profile: profile.clone(),
+            }))
+        }
+
+        fn shell_context(
+            &self,
+            profile: &ConnectionProfile,
+            _secrets: &dyn SecretStore,
+            namespace: Option<&str>,
+        ) -> CoreResult<ShellContext> {
+            let namespace = namespace
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .or_else(|| profile.database.clone())
+                .unwrap_or_else(|| "default".to_string());
+            let context = match &profile.auth {
+                AuthMethod::Kubeconfig { context, .. } => context.clone(),
+                _ => "test-context".to_string(),
+            };
+            Ok(ShellContext {
+                kubeconfig: format!(
+                    "{{\"profile\":\"{}\",\"context\":\"{}\",\"namespace\":\"{}\",\"environment\":\"{:?}\"}}",
+                    profile.name, context, namespace, profile.environment
+                ),
+                context,
+                namespace,
+                warnings: Vec::new(),
+            })
+        }
+    }
+
+    /// Backend wrapping the scripted backend with spawn/shutdown counters and a configurable
+    /// `simulated()` flag.
+    struct TrackingBackend {
+        inner: Arc<kestrel_terminal::ScriptedBackend>,
+        spawns: Arc<AtomicUsize>,
+        shutdowns: Arc<AtomicUsize>,
+        captured: Arc<Mutex<Vec<CapturedShell>>>,
+        simulated: bool,
+    }
+
+    #[derive(Debug, Clone)]
+    struct CapturedShell {
+        title: String,
+        kubeconfig: Option<String>,
+        env: Vec<(String, String)>,
+    }
+
+    impl TrackingBackend {
+        fn new(simulated: bool) -> (Arc<Self>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+            let spawns = Arc::new(AtomicUsize::new(0));
+            let shutdowns = Arc::new(AtomicUsize::new(0));
+            (
+                Arc::new(Self {
+                    inner: Arc::new(kestrel_terminal::ScriptedBackend::new()),
+                    spawns: spawns.clone(),
+                    shutdowns: shutdowns.clone(),
+                    captured: Arc::new(Mutex::new(Vec::new())),
+                    simulated,
+                }),
+                spawns,
+                shutdowns,
+            )
+        }
+
+        fn captured(&self) -> Vec<CapturedShell> {
+            self.captured
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        }
+    }
+
+    struct TrackingSession {
+        inner: Box<dyn TerminalSession>,
+        shutdowns: Arc<AtomicUsize>,
+    }
+
+    impl TerminalSession for TrackingSession {
+        fn term(&self) -> TermHandle {
+            self.inner.term()
+        }
+
+        fn write(&self, data: &[u8]) -> CoreResult<()> {
+            self.inner.write(data)
+        }
+
+        fn resize(&self, size: TerminalSize) -> CoreResult<()> {
+            self.inner.resize(size)
+        }
+
+        fn shutdown(&self) -> CoreResult<()> {
+            self.shutdowns.fetch_add(1, Ordering::SeqCst);
+            self.inner.shutdown()
+        }
+    }
+
+    impl TerminalBackend for TrackingBackend {
+        fn simulated(&self) -> bool {
+            self.simulated
+        }
+
+        fn spawn(
+            &self,
+            spec: ShellSpec,
+            size: TerminalSize,
+            events: EventSink,
+        ) -> CoreResult<Box<dyn TerminalSession>> {
+            self.spawns.fetch_add(1, Ordering::SeqCst);
+            let kubeconfig = spec
+                .env
+                .iter()
+                .find(|(key, _)| key == "KUBECONFIG")
+                .and_then(|(_, path)| std::fs::read_to_string(path).ok());
+            self.captured
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(CapturedShell {
+                    title: spec.title.clone(),
+                    kubeconfig,
+                    env: spec.env.clone(),
+                });
+            let inner = self.inner.spawn(spec, size, events)?;
+            Ok(Box::new(TrackingSession {
+                inner,
+                shutdowns: self.shutdowns.clone(),
+            }))
+        }
+    }
+
+    struct NoopLauncher;
+
+    impl ExternalTerminalLauncher for NoopLauncher {
+        fn launch(&self, prepared: &PreparedShell) -> CoreResult<()> {
+            let _ = prepared;
+            Ok(())
+        }
+    }
+
+    struct CountingLauncher {
+        launches: Arc<AtomicUsize>,
+    }
+
+    impl ExternalTerminalLauncher for CountingLauncher {
+        fn launch(&self, prepared: &PreparedShell) -> CoreResult<()> {
+            self.launches.fetch_add(1, Ordering::SeqCst);
+            let _ = kestrel_terminal::remove_session_dir(&prepared.session_dir);
+            Ok(())
+        }
+    }
+
+    struct GatedProfileStore {
+        gate: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl ProfileStore for GatedProfileStore {
+        fn load_all(&self) -> CoreResult<Vec<ConnectionProfile>> {
+            let (lock, cvar) = &*self.gate;
+            let mut released = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            while !*released {
+                released = cvar
+                    .wait(released)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            Err(CoreError::Internal(
+                "profile store unavailable in test".to_string(),
+            ))
+        }
+
+        fn upsert(&self, _profile: ConnectionProfile) -> CoreResult<()> {
+            Ok(())
+        }
+
+        fn remove(&self, _id: Uuid) -> CoreResult<()> {
+            Ok(())
+        }
+    }
+
+    fn release_gate(gate: &Arc<(Mutex<bool>, Condvar)>) {
+        let (lock, cvar) = &**gate;
+        *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+        cvar.notify_all();
+    }
+
+    struct ReleaseGateOnDrop(Arc<(Mutex<bool>, Condvar)>);
+
+    impl Drop for ReleaseGateOnDrop {
+        fn drop(&mut self) {
+            release_gate(&self.0);
+        }
+    }
+
+    fn install_test_services(
+        cx: &mut TestAppContext,
+        profile_store: Arc<dyn ProfileStore>,
+        session_store: Option<Arc<SessionStore>>,
+        counters: Arc<SqlCounters>,
+    ) {
+        install_test_services_with_ai(
+            cx,
+            profile_store,
+            session_store,
+            counters,
+            Arc::new(crate::test_support::TestAiAssistant::new()),
+        );
+    }
+
+    fn install_test_services_with_ai(
+        cx: &mut TestAppContext,
+        profile_store: Arc<dyn ProfileStore>,
+        session_store: Option<Arc<SessionStore>>,
+        counters: Arc<SqlCounters>,
+        ai: Arc<dyn AiAssistant>,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+            let profiles = Arc::new(ProfileService::new(profile_store, secrets.clone()));
+            let providers = ProviderRegistry::new();
+            providers.register(Arc::new(TestSqlFactory { counters }));
+            providers.register(Arc::new(TestMinioFactory));
+            providers.register(Arc::new(TestMongoFactory));
+            providers.register(Arc::new(TestQueueFactory));
+            providers.register(Arc::new(TestCiCdFactory));
+            providers.register(Arc::new(TestKubeFactory));
+            cx.set_global(TokioRuntime::new().expect("test I/O runtime"));
+            cx.set_global(AppServices {
+                profiles,
+                secrets,
+                providers: Arc::new(providers),
+                ai,
+                startup_warning: None,
+            });
+            if let Some(store) = session_store {
+                cx.set_global(SharedSessionStore(store));
+            } else if cx.has_global::<SharedSessionStore>() {
+                cx.remove_global::<SharedSessionStore>();
+            }
+        });
+        cx.executor().allow_parking();
+    }
+
+    fn add_workspace_window(
+        cx: &mut TestAppContext,
+    ) -> (Entity<WorkspaceView>, &mut VisualTestContext) {
+        let captured: Rc<RefCell<Option<Entity<WorkspaceView>>>> = Rc::default();
+        let capture = captured.clone();
+        let (_, vcx) = cx.add_window_view(move |window, cx| {
+            let workspace = cx.new(|cx| WorkspaceView::new(window, cx));
+            *capture.borrow_mut() = Some(workspace.clone());
+            Root::new(workspace, window, cx)
+        });
+        let workspace = captured
+            .borrow_mut()
+            .take()
+            .expect("the window builds the workspace");
+        (workspace, vcx)
+    }
+
+    /// Builds the workspace in a headless window with `profiles` already in the profile store.
+    fn build_workspace_with(
+        cx: &mut TestAppContext,
+        profiles: Vec<ConnectionProfile>,
+        session_store: Option<Arc<SessionStore>>,
+        counters: Arc<SqlCounters>,
+    ) -> (Entity<WorkspaceView>, &mut VisualTestContext) {
+        build_workspace_with_ai(
+            cx,
+            profiles,
+            session_store,
+            counters,
+            Arc::new(crate::test_support::TestAiAssistant::new()),
+        )
+    }
+
+    fn build_workspace_with_ai(
+        cx: &mut TestAppContext,
+        profiles: Vec<ConnectionProfile>,
+        session_store: Option<Arc<SessionStore>>,
+        counters: Arc<SqlCounters>,
+        ai: Arc<dyn AiAssistant>,
+    ) -> (Entity<WorkspaceView>, &mut VisualTestContext) {
+        let expected_profiles = profiles.len();
+        let store = Arc::new(InMemoryProfileStore::new());
+        for profile in &profiles {
+            store.upsert(profile.clone()).expect("store profile");
+        }
+        install_test_services_with_ai(cx, store, session_store, counters, ai);
+        let (workspace, vcx) = add_workspace_window(cx);
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                let model = this.profiles.read(cx);
+                model.loaded || model.load_error.is_some()
+            })
+        });
+        assert_eq!(workspace_profiles_len(&workspace, vcx), expected_profiles);
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        (workspace, vcx)
+    }
+
+    fn build_workspace(
+        cx: &mut TestAppContext,
+        profiles: Vec<ConnectionProfile>,
+    ) -> (Entity<WorkspaceView>, &mut VisualTestContext) {
+        build_workspace_with(cx, profiles, None, Arc::new(SqlCounters::default()))
+    }
+
+    fn workspace_profiles_len(workspace: &Entity<WorkspaceView>, cx: &VisualTestContext) -> usize {
+        workspace.read_with(cx, |this, cx| this.profiles.read(cx).profiles.len())
+    }
+
+    fn settle(cx: &mut VisualTestContext, mut ready: impl FnMut(&mut VisualTestContext) -> bool) {
+        for _ in 0..600 {
+            cx.run_until_parked();
+            if ready(cx) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        cx.run_until_parked();
+        assert!(ready(cx), "timed out waiting for the workspace condition");
+    }
+
+    fn emit_explorer_event(
+        workspace: &Entity<WorkspaceView>,
+        cx: &mut VisualTestContext,
+        event: ExplorerEvent,
+    ) {
+        cx.update(|window, cx| {
+            workspace.update(cx, |this, cx| this.on_explorer_event(event, window, cx));
+        });
+        cx.run_until_parked();
+    }
+
+    fn open_new_console(
+        workspace: &Entity<WorkspaceView>,
+        cx: &mut VisualTestContext,
+        connection_id: Uuid,
+        database: Option<String>,
+    ) {
+        emit_explorer_event(
+            workspace,
+            cx,
+            ExplorerEvent::NewConsole {
+                connection_id,
+                database,
+            },
+        );
+    }
+
+    fn console_titles(
+        workspace: &Entity<WorkspaceView>,
+        cx: &mut VisualTestContext,
+    ) -> Vec<String> {
+        workspace.read_with(cx, |this, cx| {
+            let mut entries: Vec<_> = this.consoles.iter().collect();
+            entries.sort_by_key(|entry| entry.ordinal);
+            entries
+                .into_iter()
+                .map(|entry| entry.value.panel.read(cx).console_title())
+                .collect()
+        })
+    }
+
+    #[gpui_kit::test]
+    fn closing_the_last_console_shows_welcome_and_keeps_shortcuts_reachable(
+        cx: &mut TestAppContext,
+    ) {
+        let profile = test_profile("local");
+        let id = profile.id;
+        let (workspace, vcx) = build_workspace(cx, vec![profile]);
+        assert_eq!(workspace_profiles_len(&workspace, vcx), 1);
+
+        open_new_console(&workspace, vcx, id, None);
+        let panel_id = workspace
+            .read_with(vcx, |this, _| {
+                this.consoles
+                    .most_recent(id)
+                    .map(|entry| entry.value.panel_id)
+            })
+            .expect("the console tab opens");
+
+        vcx.update(|window, cx| {
+            workspace.update(cx, |this, cx| this.close_tab(panel_id, window, cx));
+        });
+        vcx.run_until_parked();
+
+        assert!(
+            workspace.read_with(vcx, |this, _| this.consoles.is_empty()),
+            "closing the only console drops its registry entry"
+        );
+        assert!(
+            workspace.read_with(vcx, |this, cx| {
+                this.dock_area.read(cx).is_empty(DockPlacement::Center, cx)
+            }),
+            "closing the only console leaves the center dock empty so Welcome shows"
+        );
+        let focused = vcx.update(|window, cx| {
+            workspace.read_with(cx, |this, _| this.focus_handle.is_focused(window))
+        });
+        assert!(
+            focused,
+            "the empty dock hands keyboard focus back to the workspace"
+        );
+
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            window.dispatch_action(Box::new(NewQueryConsole), cx);
+        });
+        vcx.run_until_parked();
+        let status =
+            workspace.read_with(vcx, |this, cx| this.profiles.read(cx).last_status.clone());
+        assert_eq!(
+            status.map(|message| message.text),
+            Some("Select a PostgreSQL or MSSQL connection".to_string()),
+            "NewQueryConsole still reaches the workspace while the empty dock is focused"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn sql_console_renders_editor_and_result_islands_with_a_canvas_gutter(cx: &mut TestAppContext) {
+        let profile = test_profile("local");
+        let id = profile.id;
+        let (workspace, vcx) = build_workspace(cx, vec![profile]);
+        open_new_console(&workspace, vcx, id, None);
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                this.connections.read(cx).status(id) == ConnectionStatus::Ready
+            })
+        });
+        render_workspace(vcx);
+
+        let center = vcx
+            .debug_bounds("center-island")
+            .expect("the SQL editor island is painted");
+        let result = vcx
+            .debug_bounds("sql-result-island")
+            .expect("the SQL result island is painted");
+        let gap = (result.top() - center.bottom()).as_f32();
+        assert!(
+            (gap - 6.0).abs() <= 1.0,
+            "the editor-to-result gutter must be ~6px, got {gap}px (editor {center:?}, result {result:?})"
+        );
+        assert!(
+            (center.left() - result.left()).abs() <= px(1.)
+                && (center.right() - result.right()).abs() <= px(1.),
+            "the editor and result islands must align horizontally: editor {center:?}, result {result:?}"
+        );
+        assert!(
+            vcx.debug_bounds("sql-result-pane").is_some(),
+            "the result pane renders inside the result island"
+        );
+        assert!(
+            result.size.height >= px(180.) && result.size.height <= px(240.),
+            "the default result island height should be compact (~220px), got {:?}",
+            result.size.height
+        );
+        assert!(
+            vcx.debug_bounds("sql-editor-pane").is_none(),
+            "the external result split replaces the standalone editor pane wrapper"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn sql_result_orientation_toggles_between_bottom_and_right_and_persists(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("workspace_state.json");
+        let store = Arc::new(SessionStore::new(path));
+        let profile = test_profile("local");
+        let id = profile.id;
+        let (workspace, vcx) = build_workspace_with(
+            cx,
+            vec![profile],
+            Some(store.clone()),
+            Arc::new(SqlCounters::default()),
+        );
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, _| this.session_phase == SessionPhase::Active)
+        });
+        open_new_console(&workspace, vcx, id, None);
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                this.connections.read(cx).status(id) == ConnectionStatus::Ready
+            })
+        });
+        render_workspace(vcx);
+
+        assert_eq!(
+            workspace.read_with(vcx, |this, _| this.sql_result_orientation),
+            ResultSplitOrientation::Bottom
+        );
+        let center = vcx
+            .debug_bounds("center-island")
+            .expect("the SQL editor island is painted");
+        let result = vcx
+            .debug_bounds("sql-result-island")
+            .expect("the SQL result island is painted");
+        let vertical_gap = (result.top() - center.bottom()).as_f32();
+        assert!(
+            (vertical_gap - 6.0).abs() <= 1.0,
+            "bottom-docked results keep the 6px vertical gutter, got {vertical_gap}px"
+        );
+
+        vcx.update(|window, cx| {
+            window.click("sql-toggle-result-orientation", cx);
+        });
+        render_workspace(vcx);
+        assert_eq!(
+            workspace.read_with(vcx, |this, _| this.sql_result_orientation),
+            ResultSplitOrientation::Right
+        );
+        let center = vcx
+            .debug_bounds("center-island")
+            .expect("the SQL editor island stays painted");
+        let result = vcx
+            .debug_bounds("sql-result-island")
+            .expect("the SQL result island stays painted");
+        let horizontal_gap = (result.left() - center.right()).as_f32();
+        assert!(
+            (horizontal_gap - 6.0).abs() <= 1.0,
+            "right-docked results use a 6px horizontal gutter, got {horizontal_gap}px \
+             (center {center:?}, result {result:?})"
+        );
+        assert!(
+            (center.top() - result.top()).abs() <= px(1.)
+                && (center.bottom() - result.bottom()).abs() <= px(1.),
+            "center and result islands align vertically when docked right: \
+             center {center:?}, result {result:?}"
+        );
+        assert!(
+            result.size.width >= px(400.) && result.size.width <= px(440.),
+            "the default right-docked result width should be ~420px, got {:?}",
+            result.size.width
+        );
+
+        let snapshot = workspace.read_with(vcx, |this, cx| this.snapshot_session(cx));
+        assert_eq!(
+            snapshot.sql_result_orientation,
+            ResultSplitOrientation::Right
+        );
+        let json = serde_json::to_string(&snapshot).expect("encode session");
+        let decoded: WorkspaceSession = serde_json::from_str(&json).expect("decode session");
+        assert_eq!(
+            decoded.sql_result_orientation,
+            ResultSplitOrientation::Right
+        );
+        workspace.read_with(vcx, |this, cx| this.flush_session(cx));
+        match store.load() {
+            LoadOutcome::Loaded(saved) => {
+                assert_eq!(saved.sql_result_orientation, ResultSplitOrientation::Right)
+            }
+            other => panic!("expected a saved session, got {other:?}"),
+        }
+
+        vcx.update(|window, cx| {
+            window.click("sql-toggle-result-orientation", cx);
+        });
+        render_workspace(vcx);
+        assert_eq!(
+            workspace.read_with(vcx, |this, _| this.sql_result_orientation),
+            ResultSplitOrientation::Bottom
+        );
+        let center = vcx
+            .debug_bounds("center-island")
+            .expect("the SQL editor island is painted");
+        let result = vcx
+            .debug_bounds("sql-result-island")
+            .expect("the SQL result island is painted");
+        let vertical_gap = (result.top() - center.bottom()).as_f32();
+        assert!(
+            (vertical_gap - 6.0).abs() <= 1.0,
+            "toggling back restores bottom-docked results, got {vertical_gap}px"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn two_new_console_events_open_two_leased_consoles(cx: &mut TestAppContext) {
+        let profile = test_profile("local");
+        let id = profile.id;
+        let (workspace, vcx) = build_workspace(cx, vec![profile]);
+
+        open_new_console(&workspace, vcx, id, None);
+        open_new_console(&workspace, vcx, id, None);
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                this.connections.read(cx).status(id) == ConnectionStatus::Ready
+            })
+        });
+
+        let keys: Vec<_> = workspace.read_with(vcx, |this, _| {
+            let mut entries: Vec<_> = this.consoles.iter().collect();
+            entries.sort_by_key(|entry| entry.ordinal);
+            entries.into_iter().map(|entry| entry.key).collect()
+        });
+        assert_eq!(keys.len(), 2, "two events open two console tabs");
+        assert_ne!(keys[0], keys[1], "each console is a distinct panel entity");
+        assert_eq!(
+            console_titles(&workspace, vcx),
+            vec!["console_1 [local]", "console_2 [local]"]
+        );
+        assert_eq!(
+            workspace.read_with(vcx, |this, cx| this.connections.read(cx).lease_count(id)),
+            2,
+            "each open console holds one lease"
+        );
+
+        let close_panel_id = workspace
+            .read_with(vcx, |this, _| {
+                this.consoles
+                    .most_recent(id)
+                    .map(|entry| entry.value.panel_id)
+            })
+            .expect("a recent console is open");
+        vcx.update(|window, cx| {
+            workspace.update(cx, |this, cx| this.close_tab(close_panel_id, window, cx));
+        });
+        vcx.run_until_parked();
+
+        assert_eq!(
+            console_titles(&workspace, vcx),
+            vec!["console_1 [local]"],
+            "closing one console leaves the other tab open"
+        );
+        assert_eq!(
+            workspace.read_with(vcx, |this, cx| this.connections.read(cx).lease_count(id)),
+            1,
+            "closing one console releases exactly one lease"
+        );
+        assert_eq!(
+            workspace.read_with(vcx, |this, cx| { this.connections.read(cx).status(id) }),
+            ConnectionStatus::Ready,
+            "closing a console never disconnects the shared connection"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn double_clicking_tables_opens_dedicated_console_tabs_and_reuses_them(
+        cx: &mut TestAppContext,
+    ) {
+        let profile = test_profile("local");
+        let id = profile.id;
+        let (workspace, vcx) = build_workspace(cx, vec![profile]);
+
+        open_new_console(&workspace, vcx, id, None);
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                this.connections.read(cx).status(id) == ConnectionStatus::Ready
+            })
+        });
+        let manual = workspace.read_with(vcx, |this, cx| {
+            this.consoles
+                .iter_connection(id)
+                .find(|entry| entry.value.panel.read(cx).table_source().is_none())
+                .map(|entry| (entry.key, entry.value.panel.clone(), entry.value.panel_id))
+                .expect("the manual console exists")
+        });
+        assert_eq!(
+            manual.1.read_with(vcx, |panel, _| panel.console_title()),
+            "console_1 [local]"
+        );
+        let console_text = |panel: &Entity<SqlPanel>, vcx: &mut VisualTestContext| -> String {
+            panel.read_with(vcx, |panel, cx| match panel.saved_tab(cx) {
+                SavedTab::Sql { text, .. } => text,
+                other => panic!("expected a SQL tab, got {other:?}"),
+            })
+        };
+        assert!(console_text(&manual.1, vcx).is_empty());
+
+        let table = |name: &str| TableRef {
+            schema: Some("public".to_string()),
+            name: name.to_string(),
+            kind: "table".to_string(),
+            row_estimate: None,
+        };
+        let users = table("users");
+        let orders = table("orders");
+
+        // Double-clicking `users` opens a brand-new tab titled with the table name and leaves
+        // the existing manual console completely untouched.
+        emit_explorer_event(
+            &workspace,
+            vcx,
+            ExplorerEvent::OpenTable {
+                connection_id: id,
+                database: Some("analytics".to_string()),
+                table: users.clone(),
+            },
+        );
+        assert_eq!(
+            workspace.read_with(vcx, |this, _| this.consoles.iter().count()),
+            2,
+            "the table opens its own tab next to console_1"
+        );
+        let titles = console_titles(&workspace, vcx);
+        assert!(
+            titles.contains(&"console_1 [local]".to_string()),
+            "{titles:?}"
+        );
+        assert!(titles.contains(&"users".to_string()), "{titles:?}");
+        let users_entry = workspace.read_with(vcx, |this, cx| {
+            this.consoles
+                .iter_connection(id)
+                .find(|entry| {
+                    entry
+                        .value
+                        .panel
+                        .read(cx)
+                        .table_source()
+                        .is_some_and(|source| source.name == "users")
+                })
+                .map(|entry| (entry.key, entry.value.panel.clone(), entry.value.panel_id))
+                .expect("the users tab exists")
+        });
+        assert_eq!(
+            users_entry
+                .1
+                .read_with(vcx, |panel, _| panel.console_title()),
+            "users"
+        );
+        let users_text = console_text(&users_entry.1, vcx);
+        assert!(users_text.starts_with("SELECT * FROM"), "{users_text:?}");
+        assert!(
+            users_text.contains("\"public\".\"users\""),
+            "{users_text:?}"
+        );
+        assert!(
+            console_text(&manual.1, vcx).is_empty(),
+            "the existing console_1 query must stay untouched"
+        );
+        assert_eq!(
+            workspace.read_with(vcx, |this, _| {
+                this.consoles.most_recent(id).map(|entry| entry.key)
+            }),
+            Some(users_entry.0)
+        );
+        render_workspace(vcx);
+        assert!(
+            vcx.debug_bounds("sql-result-pane").is_some(),
+            "the table tab binds its external result pane"
+        );
+
+        // A second table gets its own tab and leaves the users tab and its query intact.
+        emit_explorer_event(
+            &workspace,
+            vcx,
+            ExplorerEvent::OpenTable {
+                connection_id: id,
+                database: Some("analytics".to_string()),
+                table: orders.clone(),
+            },
+        );
+        assert_eq!(
+            workspace.read_with(vcx, |this, _| this.consoles.iter().count()),
+            3
+        );
+        let titles = console_titles(&workspace, vcx);
+        assert!(
+            titles.contains(&"console_1 [local]".to_string())
+                && titles.contains(&"users".to_string())
+                && titles.contains(&"orders".to_string()),
+            "{titles:?}"
+        );
+        let orders_entry = workspace.read_with(vcx, |this, cx| {
+            this.consoles
+                .iter_connection(id)
+                .find(|entry| {
+                    entry
+                        .value
+                        .panel
+                        .read(cx)
+                        .table_source()
+                        .is_some_and(|source| source.name == "orders")
+                })
+                .map(|entry| (entry.key, entry.value.panel.clone()))
+                .expect("the orders tab exists")
+        });
+        let orders_text = console_text(&orders_entry.1, vcx);
+        assert!(orders_text.starts_with("SELECT * FROM"), "{orders_text:?}");
+        assert!(
+            orders_text.contains("\"public\".\"orders\""),
+            "{orders_text:?}"
+        );
+        assert_eq!(
+            console_text(&users_entry.1, vcx),
+            users_text,
+            "the users tab keeps its query"
+        );
+        assert!(console_text(&manual.1, vcx).is_empty());
+
+        // Double-clicking `users` again focuses its existing tab instead of duplicating it.
+        emit_explorer_event(
+            &workspace,
+            vcx,
+            ExplorerEvent::OpenTable {
+                connection_id: id,
+                database: Some("analytics".to_string()),
+                table: users.clone(),
+            },
+        );
+        assert_eq!(
+            workspace.read_with(vcx, |this, _| this.consoles.iter().count()),
+            3,
+            "reopening a table must not create a duplicate tab"
+        );
+        assert_eq!(
+            workspace.read_with(vcx, |this, _| {
+                this.consoles.most_recent(id).map(|entry| entry.key)
+            }),
+            Some(users_entry.0),
+            "the existing users tab becomes the most recent one"
+        );
+        assert_eq!(
+            workspace.read_with(vcx, |this, cx| this.center_tabs(None, cx).1),
+            Some(users_entry.2),
+            "the existing users tab is selected in the dock"
+        );
+        assert_eq!(console_text(&users_entry.1, vcx), users_text);
+        assert_eq!(console_text(&orders_entry.1, vcx), orders_text);
+    }
+
+    #[gpui_kit::test]
+    fn table_tabs_do_not_steal_manual_console_ordinals(cx: &mut TestAppContext) {
+        let profile = test_profile("local");
+        let id = profile.id;
+        let (workspace, vcx) = build_workspace(cx, vec![profile]);
+
+        emit_explorer_event(
+            &workspace,
+            vcx,
+            ExplorerEvent::OpenTable {
+                connection_id: id,
+                database: Some("analytics".to_string()),
+                table: TableRef {
+                    schema: Some("public".to_string()),
+                    name: "users".to_string(),
+                    kind: "table".to_string(),
+                    row_estimate: None,
+                },
+            },
+        );
+        open_new_console(&workspace, vcx, id, None);
+        open_new_console(&workspace, vcx, id, None);
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                this.connections.read(cx).status(id) == ConnectionStatus::Ready
+            })
+        });
+
+        let titles = console_titles(&workspace, vcx);
+        assert!(titles.contains(&"users".to_string()), "{titles:?}");
+        assert!(
+            titles.contains(&"console_1 [local]".to_string()),
+            "manual consoles still start at console_1: {titles:?}"
+        );
+        assert!(
+            titles.contains(&"console_2 [local]".to_string()),
+            "table tabs must not consume manual console numbers: {titles:?}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn table_console_tab_round_trips_through_the_saved_session(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("workspace_state.json");
+        let profile = test_profile("local");
+        let id = profile.id;
+        let users = TableRef {
+            schema: Some("public".to_string()),
+            name: "users".to_string(),
+            kind: "table".to_string(),
+            row_estimate: None,
+        };
+
+        let (workspace, vcx) = build_workspace_with(
+            cx,
+            vec![profile.clone()],
+            Some(Arc::new(SessionStore::new(path.clone()))),
+            Arc::new(SqlCounters::default()),
+        );
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, _| this.session_phase == SessionPhase::Active)
+        });
+        emit_explorer_event(
+            &workspace,
+            vcx,
+            ExplorerEvent::OpenTable {
+                connection_id: id,
+                database: Some("analytics".to_string()),
+                table: users.clone(),
+            },
+        );
+        let session = workspace.read_with(vcx, |this, cx| this.snapshot_session(cx));
+        let SavedTab::Sql {
+            table_source: Some(source),
+            text,
+            ..
+        } = session.tabs.first().expect("the table tab is saved")
+        else {
+            panic!("expected a table SQL tab, got {:?}", session.tabs);
+        };
+        assert_eq!(source.name, "users");
+        assert_eq!(source.connection_id, id);
+        assert_eq!(source.database.as_deref(), Some("analytics"));
+        assert_eq!(source.schema.as_deref(), Some("public"));
+        assert!(text.starts_with("SELECT * FROM"), "{text:?}");
+        let encoded = serde_json::to_string(&session).expect("encode session");
+        let decoded: WorkspaceSession = serde_json::from_str(&encoded).expect("decode session");
+        assert_eq!(decoded.tabs, session.tabs);
+
+        let restore_path = dir.path().join("restored_state.json");
+        SessionStore::new(restore_path.clone())
+            .save(1, &session)
+            .expect("seed restored session");
+        let (restored, vcx) = build_workspace_with(
+            cx,
+            vec![profile],
+            Some(Arc::new(SessionStore::new(restore_path))),
+            Arc::new(SqlCounters::default()),
+        );
+        settle(vcx, |vcx| {
+            restored.read_with(vcx, |this, _| this.session_phase == SessionPhase::Active)
+        });
+        assert_eq!(console_titles(&restored, vcx), vec!["users"]);
+        let restored_entry = restored.read_with(vcx, |this, cx| {
+            this.consoles
+                .iter_connection(id)
+                .next()
+                .map(|entry| {
+                    (
+                        entry.key,
+                        entry.value.panel_id,
+                        entry.value.panel.read(cx).console_title(),
+                        entry.value.panel.read(cx).table_source().cloned(),
+                    )
+                })
+                .expect("the restored table tab exists")
+        });
+        assert_eq!(restored_entry.2, "users");
+        assert_eq!(restored_entry.3, Some(source.clone()));
+
+        // Reopening the restored table focuses that tab instead of opening another one.
+        emit_explorer_event(
+            &restored,
+            vcx,
+            ExplorerEvent::OpenTable {
+                connection_id: id,
+                database: Some("analytics".to_string()),
+                table: users,
+            },
+        );
+        assert_eq!(
+            restored.read_with(vcx, |this, _| this.consoles.iter().count()),
+            1
+        );
+        assert_eq!(
+            restored.read_with(vcx, |this, _| {
+                this.consoles.most_recent(id).map(|entry| entry.key)
+            }),
+            Some(restored_entry.0)
+        );
+        assert_eq!(
+            restored.read_with(vcx, |this, cx| this.center_tabs(None, cx).1),
+            Some(restored_entry.1)
+        );
+    }
+
+    #[gpui_kit::test]
+    fn renaming_updates_both_console_titles_and_deleting_closes_both(cx: &mut TestAppContext) {
+        let profile = test_profile("local");
+        let id = profile.id;
+        let (workspace, vcx) = build_workspace(cx, vec![profile]);
+
+        open_new_console(&workspace, vcx, id, None);
+        open_new_console(&workspace, vcx, id, None);
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                this.connections.read(cx).status(id) == ConnectionStatus::Ready
+            })
+        });
+        assert_eq!(
+            console_titles(&workspace, vcx),
+            vec!["console_1 [local]", "console_2 [local]"]
+        );
+
+        let renamed = workspace.read_with(vcx, |this, cx| {
+            let mut profile = this
+                .profiles
+                .read(cx)
+                .profile(id)
+                .expect("profile loaded")
+                .clone();
+            profile.name = "renamed".to_string();
+            profile
+        });
+        vcx.update(|_, cx| {
+            workspace.update(cx, |this, cx| {
+                this.profiles.update(cx, |model, cx| {
+                    model.save(renamed, None, cx).detach();
+                });
+            });
+        });
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                this.profiles
+                    .read(cx)
+                    .profile(id)
+                    .is_some_and(|profile| profile.name == "renamed")
+                    && this
+                        .consoles
+                        .iter()
+                        .all(|entry| entry.value.panel.read(cx).profile().name == "renamed")
+            })
+        });
+        assert_eq!(
+            console_titles(&workspace, vcx),
+            vec!["console_1 [renamed]", "console_2 [renamed]"],
+            "renaming the profile updates every open console title"
+        );
+
+        vcx.update(|_, cx| {
+            workspace.update(cx, |this, cx| {
+                this.profiles.update(cx, |model, cx| {
+                    model.delete(id, cx).detach();
+                });
+            });
+        });
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                this.profiles.read(cx).profiles.is_empty()
+                    && this.consoles.is_empty()
+                    && this.dock_area.read(cx).is_empty(DockPlacement::Center, cx)
+            })
+        });
+        assert_eq!(
+            workspace.read_with(vcx, |this, cx| {
+                (
+                    this.connections.read(cx).status(id),
+                    this.connections.read(cx).lease_count(id),
+                )
+            }),
+            (ConnectionStatus::Idle, 0),
+            "deleting the profile closes both consoles and drops their leases/session"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn restored_workspace_round_trips_tabs_without_connecting_inactive_ones(
+        cx: &mut TestAppContext,
+    ) {
+        let counters = Arc::new(SqlCounters::default());
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("workspace_state.json");
+        let postgres = test_profile("local");
+        let minio = test_minio_profile("objects");
+        let session = WorkspaceSession {
+            version: SESSION_VERSION,
+            tabs: vec![
+                SavedTab::Sql {
+                    connection_id: postgres.id,
+                    ordinal: 2,
+                    database: Some("analytics".to_string()),
+                    text: "SELECT 2".to_string(),
+                    table_source: None,
+                },
+                SavedTab::Sql {
+                    connection_id: postgres.id,
+                    ordinal: 3,
+                    database: Some("warehouse".to_string()),
+                    text: "SELECT 3".to_string(),
+                    table_source: None,
+                },
+                SavedTab::Bucket {
+                    connection_id: minio.id,
+                    bucket: "photos".to_string(),
+                    prefix: "2024/".to_string(),
+                },
+                SavedTab::Sql {
+                    connection_id: postgres.id,
+                    ordinal: 1,
+                    database: Some("postgres".to_string()),
+                    text: "SELECT 1".to_string(),
+                    table_source: None,
+                },
+            ],
+            active_tab: Some(0),
+            sidebar: SavedSidebar {
+                collapsed: false,
+                width: Some(360.0),
+            },
+            copilot: SavedCopilot::default(),
+            sql_result_orientation: ResultSplitOrientation::Bottom,
+            window: None,
+        };
+        let seed_store = SessionStore::new(path.clone());
+        seed_store.save(1, &session).expect("seed session");
+
+        let workspace_store = Arc::new(SessionStore::new(path));
+        let (workspace, vcx) = build_workspace_with(
+            cx,
+            vec![postgres.clone(), minio.clone()],
+            Some(workspace_store),
+            counters.clone(),
+        );
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, _| this.session_phase == SessionPhase::Active)
+        });
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                this.connections
+                    .read(cx)
+                    .database_status(postgres.id, "analytics")
+                    == ConnectionStatus::Ready
+            })
+        });
+        for _ in 0..10 {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let restored = workspace.read_with(vcx, |this, cx| {
+            (
+                this.snapshot_session(cx),
+                this.consoles
+                    .most_recent(postgres.id)
+                    .map(|entry| entry.ordinal),
+                this.profiles.read(cx).selected,
+            )
+        });
+        let mut expected_session = session.clone();
+        expected_session.window = restored.0.window;
+        assert_eq!(
+            restored.0, expected_session,
+            "restored tabs keep their exact order, SQL text, databases, ordinals, active tab and sidebar"
+        );
+        assert_eq!(
+            restored.1,
+            Some(2),
+            "the active restored console becomes the most recently used one"
+        );
+        assert_eq!(
+            restored.2, None,
+            "restoring tabs must not change the explorer selection"
+        );
+        assert_eq!(
+            workspace.read_with(vcx, |this, cx| {
+                let manager = this.connections.read(cx);
+                (
+                    manager.status(postgres.id),
+                    manager.database_status(postgres.id, "analytics"),
+                    manager.database_status(postgres.id, "warehouse"),
+                    manager.status(minio.id),
+                    manager.lease_count(postgres.id),
+                    manager.lease_count(minio.id),
+                )
+            }),
+            (
+                ConnectionStatus::Idle,
+                ConnectionStatus::Ready,
+                ConnectionStatus::Idle,
+                ConnectionStatus::Idle,
+                3,
+                1,
+            ),
+            "only the active restored SQL console connects; inactive consoles and domain tabs stay idle"
+        );
+        assert_eq!(
+            counters.connects(),
+            1,
+            "exactly one provider connection is opened for the active tab"
+        );
+        assert_eq!(
+            counters.executes(),
+            0,
+            "restoring consoles must never execute SQL"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn editing_profile_does_not_connect_dormant_restored_consoles(cx: &mut TestAppContext) {
+        let counters = Arc::new(SqlCounters::default());
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("workspace_state.json");
+        let postgres = test_profile("local");
+        let id = postgres.id;
+        let session = WorkspaceSession {
+            version: SESSION_VERSION,
+            tabs: vec![
+                SavedTab::Sql {
+                    connection_id: id,
+                    ordinal: 1,
+                    database: Some("postgres".to_string()),
+                    text: "SELECT 1".to_string(),
+                    table_source: None,
+                },
+                SavedTab::Sql {
+                    connection_id: id,
+                    ordinal: 2,
+                    database: Some("analytics".to_string()),
+                    text: "SELECT 2".to_string(),
+                    table_source: None,
+                },
+            ],
+            active_tab: Some(0),
+            sidebar: SavedSidebar::default(),
+            copilot: SavedCopilot::default(),
+            sql_result_orientation: ResultSplitOrientation::Bottom,
+            window: None,
+        };
+        SessionStore::new(path.clone())
+            .save(1, &session)
+            .expect("seed session");
+        let workspace_store = Arc::new(SessionStore::new(path));
+        let (workspace, vcx) =
+            build_workspace_with(cx, vec![postgres], Some(workspace_store), counters.clone());
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, _| this.session_phase == SessionPhase::Active)
+        });
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                this.connections.read(cx).status(id) == ConnectionStatus::Ready
+            })
+        });
+        assert_eq!(
+            workspace.read_with(vcx, |this, cx| {
+                (
+                    this.connections.read(cx).database_status(id, "analytics"),
+                    this.connections.read(cx).lease_count(id),
+                )
+            }),
+            (ConnectionStatus::Idle, 2),
+            "only the active restored console connects; the dormant one stays idle"
+        );
+        assert_eq!(counters.connects(), 1);
+
+        let edited = workspace.read_with(vcx, |this, cx| {
+            let mut profile = this
+                .profiles
+                .read(cx)
+                .profile(id)
+                .expect("profile loaded")
+                .clone();
+            profile.host = "db.internal".to_string();
+            profile
+        });
+        vcx.update(|_, cx| {
+            workspace.update(cx, |this, cx| {
+                this.profiles
+                    .update(cx, |model, cx| model.save(edited, None, cx).detach());
+            });
+        });
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                this.profiles
+                    .read(cx)
+                    .profile(id)
+                    .is_some_and(|profile| profile.host == "db.internal")
+            })
+        });
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                this.connections.read(cx).status(id) == ConnectionStatus::Ready
+                    && counters.connects() >= 2
+            })
+        });
+        for _ in 0..20 {
+            vcx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert_eq!(
+            workspace.read_with(vcx, |this, cx| {
+                this.connections.read(cx).database_status(id, "analytics")
+            }),
+            ConnectionStatus::Idle,
+            "editing the profile must not open a dormant restored console's database"
+        );
+        assert_eq!(
+            counters.connects(),
+            2,
+            "only the active session reconnects with the edited profile"
+        );
+        let hosts: Vec<String> = workspace.read_with(vcx, |this, cx| {
+            this.consoles
+                .iter()
+                .map(|entry| entry.value.panel.read(cx).profile().host.clone())
+                .collect()
+        });
+        assert_eq!(
+            hosts,
+            vec!["db.internal".to_string(), "db.internal".to_string()],
+            "both active and dormant consoles pick up the edited profile snapshot"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn startup_guard_writes_nothing_and_keeps_existing_session_on_profile_error(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("workspace_state.json");
+        let existing = WorkspaceSession {
+            version: SESSION_VERSION,
+            tabs: vec![SavedTab::Summary {
+                connection_id: Uuid::new_v4(),
+            }],
+            active_tab: Some(0),
+            sidebar: SavedSidebar {
+                collapsed: false,
+                width: Some(300.0),
+            },
+            copilot: SavedCopilot::default(),
+            sql_result_orientation: ResultSplitOrientation::Bottom,
+            window: None,
+        };
+        let bytes = serde_json::to_vec_pretty(&existing).expect("encode session");
+        fs::write(&path, &bytes).expect("seed session");
+
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let _release_on_drop = ReleaseGateOnDrop(gate.clone());
+        let profile_store: Arc<dyn ProfileStore> =
+            Arc::new(GatedProfileStore { gate: gate.clone() });
+        let session_store = Arc::new(SessionStore::new(path.clone()));
+        install_test_services(
+            cx,
+            profile_store,
+            Some(session_store),
+            Arc::new(SqlCounters::default()),
+        );
+        let (workspace, vcx) = add_workspace_window(cx);
+
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, _| this.loaded_session.is_some())
+        });
+        assert!(
+            matches!(
+                workspace.read_with(vcx, |this, _| this.loaded_session.clone()),
+                Some(LoadOutcome::Loaded(_))
+            ),
+            "the existing session document is loaded before the profile list finishes"
+        );
+        vcx.update(|_, cx| {
+            workspace.update(cx, |this, cx| {
+                this.toggle_sidebar(cx);
+                this.mark_session_dirty(cx);
+                this.flush_session(cx);
+            });
+        });
+        std::thread::sleep(Duration::from_millis(820));
+        vcx.run_until_parked();
+
+        let before_release = fs::read(&path).expect("session file still exists");
+        let phase_while_waiting = workspace.read_with(vcx, |this, _| this.session_phase);
+        assert_eq!(
+            phase_while_waiting,
+            SessionPhase::Waiting,
+            "nothing may save while the profile load has not completed"
+        );
+        assert_eq!(
+            before_release, bytes,
+            "the existing session document must not be overwritten before restore"
+        );
+
+        release_gate(&gate);
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| this.profiles.read(cx).load_error.is_some())
+        });
+        assert_eq!(
+            workspace.read_with(vcx, |this, _| this.session_phase),
+            SessionPhase::Waiting,
+            "a profile load error keeps session restore waiting"
+        );
+        assert!(
+            !workspace.read_with(vcx, |this, cx| this.profiles.read(cx).loaded),
+            "a failed profile load never marks the profile model loaded"
+        );
+        assert_eq!(
+            fs::read(&path).expect("session file still exists"),
+            bytes,
+            "a failed profile load must leave the saved session untouched"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn closing_the_window_flushes_the_pending_session_save(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("workspace_state.json");
+        let profile = test_profile("local");
+        let id = profile.id;
+        let session_store = Arc::new(SessionStore::new(path.clone()));
+        let (workspace, vcx) = build_workspace_with(
+            cx,
+            vec![profile],
+            Some(session_store),
+            Arc::new(SqlCounters::default()),
+        );
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, _| this.session_phase == SessionPhase::Active)
+        });
+
+        open_new_console(&workspace, vcx, id, None);
+        let panel = workspace
+            .read_with(vcx, |this, _| {
+                this.consoles
+                    .most_recent(id)
+                    .map(|entry| entry.value.panel.clone())
+            })
+            .expect("the console opens");
+        vcx.update(|window, cx| {
+            panel.update(cx, |panel, cx| panel.focus_editor(window, cx));
+        });
+        vcx.run_until_parked();
+        vcx.simulate_input("SELECT 42");
+        vcx.run_until_parked();
+        assert!(
+            !path.exists(),
+            "the 750 ms debounce has not written the session yet"
+        );
+
+        vcx.update(|window, _cx| window.remove_window());
+        drop(workspace);
+        vcx.cx.update(|_| {});
+
+        let saved = fs::read_to_string(&path).expect("closing the window flushes the session");
+        let session: WorkspaceSession = serde_json::from_str(&saved).expect("valid session json");
+        assert_eq!(
+            session.tabs,
+            vec![SavedTab::Sql {
+                connection_id: id,
+                ordinal: 1,
+                database: Some("postgres".to_string()),
+                text: "SELECT 42".to_string(),
+                table_source: None,
+            }],
+            "the typed SQL is flushed before the debounce expires"
+        );
+        assert_eq!(session.active_tab, Some(0));
+    }
+
+    #[gpui_kit::test]
+    fn without_a_session_global_no_session_file_is_created(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("workspace_state.json");
+        let profile = test_profile("local");
+        let id = profile.id;
+        let (workspace, vcx) =
+            build_workspace_with(cx, vec![profile], None, Arc::new(SqlCounters::default()));
+        assert_eq!(
+            workspace.read_with(vcx, |this, _| this.session_phase),
+            SessionPhase::Disabled
+        );
+        assert!(workspace.read_with(vcx, |this, _| this.session_store.is_none()));
+
+        open_new_console(&workspace, vcx, id, None);
+        vcx.run_until_parked();
+        workspace.update(vcx, |this, cx| {
+            this.toggle_sidebar(cx);
+            this.mark_session_dirty(cx);
+            this.flush_session(cx);
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        vcx.run_until_parked();
+
+        vcx.update(|window, _cx| window.remove_window());
+        drop(workspace);
+        vcx.cx.update(|_| {});
+
+        assert!(
+            !path.exists(),
+            "without a SharedSessionStore global the workspace must never touch disk"
+        );
+        assert!(
+            fs::read_dir(dir.path())
+                .expect("read temp dir")
+                .next()
+                .is_none(),
+            "no session or temporary file may be created"
+        );
+    }
+
+    fn diagram_panel_entity(
+        workspace: &Entity<WorkspaceView>,
+        vcx: &VisualTestContext,
+    ) -> Option<Entity<DiagramPanel>> {
+        workspace.read_with(vcx, |this, _| {
+            this.diagram_panels
+                .values()
+                .find_map(|tab| match &tab.panel {
+                    OpenPanel::Diagram(panel) => Some(panel.clone()),
+                    _ => None,
+                })
+        })
+    }
+
+    #[gpui_kit::test]
+    fn show_diagram_opens_focuses_closes_and_never_persists_a_tab(cx: &mut TestAppContext) {
+        let counters = Arc::new(SqlCounters::default());
+        let profile = test_profile("local");
+        let id = profile.id;
+        let (workspace, vcx) = build_workspace_with(cx, vec![profile], None, counters.clone());
+
+        let event = ExplorerEvent::ShowDiagram {
+            connection_id: id,
+            database: Some("postgres".to_string()),
+            scope: DiagramScope::Database,
+        };
+        emit_explorer_event(&workspace, vcx, event.clone());
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                this.connections.read(cx).status(id) == ConnectionStatus::Ready
+                    && this.diagram_panels.values().any(|tab| {
+                        matches!(
+                            &tab.panel,
+                            OpenPanel::Diagram(panel)
+                                if matches!(panel.read(cx).load_state(), DiagramLoadState::Ready(_))
+                        )
+                    })
+            })
+        });
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+
+        let panel = diagram_panel_entity(&workspace, vcx).expect("diagram tab opens");
+        let panel_id = workspace.read_with(vcx, |this, _| {
+            assert_eq!(this.diagram_panels.len(), 1);
+            this.diagram_panels
+                .values()
+                .next()
+                .map(|tab| tab.panel_id())
+                .expect("diagram tab registered")
+        });
+        panel.read_with(vcx, |panel, _| {
+            assert_eq!(panel.scope(), &DiagramScope::Database);
+            assert_eq!(panel.database(), Some("postgres"));
+            assert_eq!(panel.diagram_title(), "diagram [postgres]");
+            let schema = panel.schema().expect("diagram loaded");
+            assert_eq!(schema.tables.len(), 2);
+            assert_eq!(schema.relations.len(), 1);
+            assert_eq!(panel.positions().len(), 2);
+        });
+        assert_eq!(
+            workspace.read_with(vcx, |this, cx| this.connections.read(cx).lease_count(id)),
+            1,
+            "the diagram panel holds one connection lease"
+        );
+        assert_eq!(counters.diagram_loads(), 1);
+        assert!(vcx.debug_bounds("diagram-panel").is_some());
+        assert!(vcx.debug_bounds("diagram-card-0").is_some());
+
+        // Reopening the same diagram focuses the existing tab instead of opening a second one.
+        emit_explorer_event(&workspace, vcx, event);
+        vcx.run_until_parked();
+        assert_eq!(
+            workspace.read_with(vcx, |this, _| this.diagram_panels.len()),
+            1,
+            "reopening the same diagram must not add another tab"
+        );
+        let reopened = diagram_panel_entity(&workspace, vcx).expect("diagram tab still open");
+        assert_eq!(reopened.entity_id(), panel.entity_id());
+        assert_eq!(
+            workspace.read_with(vcx, |this, cx| this.connections.read(cx).lease_count(id)),
+            1
+        );
+        assert_eq!(
+            workspace.read_with(vcx, |this, cx| this.center_tabs(None, cx).1),
+            Some(panel_id),
+            "the existing diagram tab is selected"
+        );
+        assert_eq!(
+            counters.diagram_loads(),
+            1,
+            "focusing the existing tab must not reload the diagram"
+        );
+
+        // Diagram tabs are session-only: snapshot_session ignores them.
+        let snapshot = workspace.read_with(vcx, |this, cx| this.snapshot_session(cx));
+        assert!(
+            snapshot.tabs.is_empty(),
+            "ER diagram tabs are not persisted in WorkspaceSession"
+        );
+
+        // Closing the tab forgets it, empties the center dock and releases the lease.
+        vcx.update(|window, cx| {
+            workspace.update(cx, |this, cx| this.close_tab(panel_id, window, cx));
+        });
+        vcx.run_until_parked();
+        assert!(
+            workspace.read_with(vcx, |this, _| this.diagram_panels.is_empty()),
+            "closing the tab drops the diagram registry entry"
+        );
+        assert!(
+            workspace.read_with(vcx, |this, cx| {
+                this.dock_area.read(cx).is_empty(DockPlacement::Center, cx)
+            }),
+            "closing the only diagram tab leaves the center dock empty"
+        );
+        assert_eq!(
+            workspace.read_with(vcx, |this, cx| this.connections.read(cx).lease_count(id)),
+            0,
+            "closing the diagram tab releases its lease"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn show_diagram_on_secondary_database_connects_that_database(cx: &mut TestAppContext) {
+        let counters = Arc::new(SqlCounters::default());
+        let profile = test_profile("local");
+        let id = profile.id;
+        let (workspace, vcx) = build_workspace_with(cx, vec![profile], None, counters.clone());
+
+        emit_explorer_event(
+            &workspace,
+            vcx,
+            ExplorerEvent::ShowDiagram {
+                connection_id: id,
+                database: Some("analytics".to_string()),
+                scope: DiagramScope::Database,
+            },
+        );
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                this.connections.read(cx).database_status(id, "analytics")
+                    == ConnectionStatus::Ready
+                    && this.diagram_panels.values().any(|tab| {
+                        matches!(
+                            &tab.panel,
+                            OpenPanel::Diagram(panel)
+                                if matches!(panel.read(cx).load_state(), DiagramLoadState::Ready(_))
+                        )
+                    })
+            })
+        });
+
+        let panel = diagram_panel_entity(&workspace, vcx).expect("diagram tab opens");
+        panel.read_with(vcx, |panel, _| {
+            assert_eq!(panel.database(), Some("analytics"));
+            assert_eq!(panel.diagram_title(), "diagram [analytics]");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn selected_table_diagram_order_focuses_the_same_tab(cx: &mut TestAppContext) {
+        let counters = Arc::new(SqlCounters::default());
+        let profile = test_profile("local");
+        let id = profile.id;
+        let (workspace, vcx) = build_workspace_with(cx, vec![profile], None, counters.clone());
+        let alpha = TableId {
+            schema: "public".to_string(),
+            name: "alpha".to_string(),
+        };
+        let beta = TableId {
+            schema: "public".to_string(),
+            name: "beta".to_string(),
+        };
+        let gamma = TableId {
+            schema: "public".to_string(),
+            name: "gamma".to_string(),
+        };
+
+        emit_explorer_event(
+            &workspace,
+            vcx,
+            ExplorerEvent::ShowDiagram {
+                connection_id: id,
+                database: Some("postgres".to_string()),
+                scope: DiagramScope::tables(vec![beta.clone(), alpha.clone()]),
+            },
+        );
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                this.connections.read(cx).status(id) == ConnectionStatus::Ready
+                    && this.diagram_panels.values().any(|tab| {
+                        matches!(
+                            &tab.panel,
+                            OpenPanel::Diagram(panel)
+                                if matches!(panel.read(cx).load_state(), DiagramLoadState::Ready(_))
+                        )
+                    })
+            })
+        });
+        let panel = diagram_panel_entity(&workspace, vcx).expect("scoped diagram tab opens");
+        let panel_id = workspace.read_with(vcx, |this, _| {
+            assert_eq!(this.diagram_panels.len(), 1);
+            this.diagram_panels
+                .values()
+                .next()
+                .map(|tab| tab.panel_id())
+                .expect("diagram tab registered")
+        });
+        panel.read_with(vcx, |panel, _| {
+            assert_eq!(panel.diagram_title(), "diagram [public.alpha, public.beta]");
+        });
+        assert_eq!(counters.diagram_loads(), 1);
+
+        // The reverse selection order resolves to the same canonical tab key.
+        emit_explorer_event(
+            &workspace,
+            vcx,
+            ExplorerEvent::ShowDiagram {
+                connection_id: id,
+                database: Some("postgres".to_string()),
+                scope: DiagramScope::Tables(vec![beta.clone(), alpha.clone()]),
+            },
+        );
+        vcx.run_until_parked();
+        assert_eq!(
+            workspace.read_with(vcx, |this, _| this.diagram_panels.len()),
+            1,
+            "selecting (A, B) and (B, A) must focus one diagram tab"
+        );
+        let focused = diagram_panel_entity(&workspace, vcx).expect("diagram tab still open");
+        assert_eq!(focused.entity_id(), panel.entity_id());
+        assert_eq!(
+            workspace.read_with(vcx, |this, cx| this.center_tabs(None, cx).1),
+            Some(panel_id)
+        );
+        assert_eq!(
+            counters.diagram_loads(),
+            1,
+            "focusing the existing selected-tables diagram must not reload it"
+        );
+
+        emit_explorer_event(
+            &workspace,
+            vcx,
+            ExplorerEvent::ShowDiagram {
+                connection_id: id,
+                database: Some("postgres".to_string()),
+                scope: DiagramScope::Tables(vec![gamma, beta, alpha]),
+            },
+        );
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, _| this.diagram_panels.len() == 2)
+        });
+        let titles: Vec<String> = workspace.read_with(vcx, |this, cx| {
+            this.diagram_panels
+                .values()
+                .filter_map(|tab| match &tab.panel {
+                    OpenPanel::Diagram(panel) => Some(panel.read(cx).diagram_title()),
+                    _ => None,
+                })
+                .collect()
+        });
+        assert!(
+            titles
+                .iter()
+                .any(|title| title == "diagram [public.alpha +2]"),
+            "expected the abbreviated 3+ table title, got {titles:?}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn editing_connection_endpoint_refreshes_open_diagram_panels(cx: &mut TestAppContext) {
+        let counters = Arc::new(SqlCounters::default());
+        let profile = test_profile("local");
+        let id = profile.id;
+        let (workspace, vcx) = build_workspace_with(cx, vec![profile], None, counters.clone());
+
+        emit_explorer_event(
+            &workspace,
+            vcx,
+            ExplorerEvent::ShowDiagram {
+                connection_id: id,
+                database: Some("postgres".to_string()),
+                scope: DiagramScope::Database,
+            },
+        );
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                this.connections.read(cx).status(id) == ConnectionStatus::Ready
+                    && this.diagram_panels.values().any(|tab| {
+                        matches!(
+                            &tab.panel,
+                            OpenPanel::Diagram(panel)
+                                if matches!(panel.read(cx).load_state(), DiagramLoadState::Ready(_))
+                        )
+                    })
+            })
+        });
+        assert_eq!(counters.diagram_loads(), 1);
+
+        let updated = workspace.read_with(vcx, |this, cx| {
+            let mut profile = this
+                .profiles
+                .read(cx)
+                .profile(id)
+                .expect("profile loaded")
+                .clone();
+            profile.host = "127.0.0.2".to_string();
+            profile
+        });
+        vcx.update(|_, cx| {
+            workspace.update(cx, |this, cx| {
+                this.profiles
+                    .update(cx, |model, cx| model.save(updated, None, cx).detach());
+            });
+        });
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                this.profiles
+                    .read(cx)
+                    .profile(id)
+                    .is_some_and(|profile| profile.host == "127.0.0.2")
+                    && this.diagram_panels.values().all(|tab| {
+                        matches!(
+                            &tab.panel,
+                            OpenPanel::Diagram(panel)
+                                if panel.read(cx).profile().host == "127.0.0.2"
+                                    && matches!(
+                                        panel.read(cx).load_state(),
+                                        DiagramLoadState::Ready(_)
+                                    )
+                        )
+                    })
+            })
+        });
+        assert_eq!(
+            counters.diagram_loads(),
+            2,
+            "editing the connection endpoint must reload open diagrams"
+        );
+        let panel = diagram_panel_entity(&workspace, vcx).expect("diagram tab open");
+        panel.read_with(vcx, |panel, _| {
+            assert_eq!(panel.profile().host, "127.0.0.2");
+            assert!(matches!(panel.load_state(), DiagramLoadState::Ready(_)));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn editing_only_the_connection_color_updates_open_diagram_panels(cx: &mut TestAppContext) {
+        let counters = Arc::new(SqlCounters::default());
+        let profile = test_profile("local");
+        let id = profile.id;
+        let (workspace, vcx) = build_workspace_with(cx, vec![profile], None, counters.clone());
+
+        emit_explorer_event(
+            &workspace,
+            vcx,
+            ExplorerEvent::ShowDiagram {
+                connection_id: id,
+                database: Some("postgres".to_string()),
+                scope: DiagramScope::Database,
+            },
+        );
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                this.connections.read(cx).status(id) == ConnectionStatus::Ready
+                    && this.diagram_panels.values().any(|tab| {
+                        matches!(
+                            &tab.panel,
+                            OpenPanel::Diagram(panel)
+                                if matches!(panel.read(cx).load_state(), DiagramLoadState::Ready(_))
+                        )
+                    })
+            })
+        });
+        assert_eq!(counters.connects(), 1);
+        assert_eq!(counters.diagram_loads(), 1);
+
+        let mut colored = workspace.read_with(vcx, |this, cx| {
+            let mut profile = this
+                .profiles
+                .read(cx)
+                .profile(id)
+                .expect("profile loaded")
+                .clone();
+            profile.color = Some(ConnectionColor::Emerald);
+            profile
+        });
+        colored.id = id;
+        vcx.update(|_, cx| {
+            workspace.update(cx, |this, cx| {
+                this.profiles
+                    .update(cx, |model, cx| model.save(colored, None, cx).detach());
+            });
+        });
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                this.profiles
+                    .read(cx)
+                    .profile(id)
+                    .is_some_and(|profile| profile.color == Some(ConnectionColor::Emerald))
+                    && this.diagram_panels.values().all(|tab| {
+                        matches!(
+                            &tab.panel,
+                            OpenPanel::Diagram(panel)
+                                if panel.read(cx).profile().color == Some(ConnectionColor::Emerald)
+                        )
+                    })
+            })
+        });
+        assert_eq!(
+            counters.connects(),
+            1,
+            "editing only the color must not reconnect the session"
+        );
+        assert_eq!(
+            counters.diagram_loads(),
+            1,
+            "a color edit must not reload the diagram"
+        );
+        let panel = diagram_panel_entity(&workspace, vcx).expect("diagram tab open");
+        panel.read_with(vcx, |panel, _| {
+            assert_eq!(panel.profile().color, Some(ConnectionColor::Emerald));
+            assert!(matches!(panel.load_state(), DiagramLoadState::Ready(_)));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn explorer_and_center_islands_have_a_gutter_and_toggle_to_the_rail_island(
+        cx: &mut TestAppContext,
+    ) {
+        let profile = test_profile("local");
+        let (workspace, vcx) = build_workspace(cx, vec![profile]);
+        vcx.update(|window, cx| window.render_frame(cx));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.render_frame(cx));
+
+        let explorer = vcx
+            .debug_bounds("explorer-island")
+            .expect("the explorer island is painted");
+        let center = vcx
+            .debug_bounds("center-island")
+            .expect("the center island is painted");
+        let gap = (center.left() - explorer.right()).as_f32();
+        assert!(
+            (gap - 6.0).abs() <= 1.0,
+            "the explorer-to-center gutter must be ~6px, got {gap}px (explorer {explorer:?}, center {center:?})"
+        );
+
+        workspace.update(vcx, |this, cx| this.toggle_sidebar(cx));
+        vcx.update(|window, cx| window.render_frame(cx));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.render_frame(cx));
+
+        assert!(
+            vcx.debug_bounds("explorer-island").is_none(),
+            "the collapsed sidebar replaces the explorer island with the rail"
+        );
+        let rail = vcx
+            .debug_bounds("rail-island")
+            .expect("the rail island is painted");
+        let center = vcx
+            .debug_bounds("center-island")
+            .expect("the center island stays painted");
+        let gap = (center.left() - rail.right()).as_f32();
+        assert!(
+            (gap - 6.0).abs() <= 1.0,
+            "the rail-to-center gutter must be ~6px, got {gap}px (rail {rail:?}, center {center:?})"
+        );
+    }
+
+    fn render_workspace(vcx: &mut VisualTestContext) {
+        vcx.run_until_parked();
+        for _ in 0..3 {
+            vcx.update(|window, cx| window.render_frame(cx));
+            vcx.run_until_parked();
+        }
+    }
+
+    /// Advances past the Copilot island toggle animation and renders the settled layout.
+    fn settle_copilot_animation(vcx: &mut VisualTestContext) {
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(250));
+        vcx.run_until_parked();
+        render_workspace(vcx);
+    }
+
+    #[gpui_kit::test]
+    fn copilot_island_toggles_with_gutter_persists_and_closes(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("workspace_state.json");
+        let store = Arc::new(SessionStore::new(path));
+        let profile = test_profile("local");
+        let (workspace, vcx) = build_workspace_with(
+            cx,
+            vec![profile],
+            Some(store.clone()),
+            Arc::new(SqlCounters::default()),
+        );
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, _| this.session_phase == SessionPhase::Active)
+        });
+
+        vcx.update(|window, cx| {
+            window.dispatch_action(Box::new(ToggleCopilot), cx);
+        });
+        settle_copilot_animation(vcx);
+        assert!(workspace.read_with(vcx, |this, _| this.copilot_open));
+
+        let center = vcx
+            .debug_bounds("center-island")
+            .expect("the center island stays painted");
+        let copilot = vcx
+            .debug_bounds("copilot-island")
+            .expect("the Copilot island is painted");
+        let gap = (copilot.left() - center.right()).as_f32();
+        assert!(
+            (gap - 6.0).abs() <= 1.0,
+            "the center-to-Copilot gutter must be ~6px, got {gap}px (center {center:?}, copilot {copilot:?})"
+        );
+
+        let snapshot = workspace.read_with(vcx, |this, cx| this.snapshot_session(cx));
+        assert_eq!(
+            snapshot.copilot,
+            SavedCopilot {
+                open: true,
+                width: 400.0,
+            }
+        );
+        let json = serde_json::to_string(&snapshot).expect("encode session");
+        let decoded: WorkspaceSession = serde_json::from_str(&json).expect("decode session");
+        assert_eq!(decoded.copilot, snapshot.copilot);
+        workspace.read_with(vcx, |this, cx| this.flush_session(cx));
+        let loaded = store.load();
+        match loaded {
+            LoadOutcome::Loaded(saved) => {
+                assert_eq!(saved.copilot, snapshot.copilot);
+            }
+            other => panic!("expected a saved session, got {other:?}"),
+        }
+
+        vcx.update(|window, cx| {
+            window.click("copilot-close", cx);
+        });
+        render_workspace(vcx);
+        assert!(
+            !workspace.read_with(vcx, |this, _| this.copilot_open),
+            "the close button emits CloseRequested and closes the island"
+        );
+        assert!(
+            vcx.debug_bounds("copilot-island").is_some(),
+            "the Copilot island stays mounted while its closing animation runs"
+        );
+        settle_copilot_animation(vcx);
+        assert!(vcx.debug_bounds("copilot-island").is_none());
+        assert!(vcx.debug_bounds("center-island").is_some());
+        let closed = workspace.read_with(vcx, |this, cx| this.snapshot_session(cx));
+        assert_eq!(
+            closed.copilot,
+            SavedCopilot {
+                open: false,
+                width: 400.0,
+            }
+        );
+    }
+
+    #[gpui_kit::test]
+    fn saved_copilot_island_restores_open_with_its_width(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("workspace_state.json");
+        let session = WorkspaceSession {
+            copilot: SavedCopilot {
+                open: true,
+                width: 480.0,
+            },
+            ..WorkspaceSession::default()
+        };
+        SessionStore::new(path.clone())
+            .save(1, &session)
+            .expect("seed session");
+        let store = Arc::new(SessionStore::new(path));
+        let profile = test_profile("local");
+        let (workspace, vcx) = build_workspace_with(
+            cx,
+            vec![profile],
+            Some(store),
+            Arc::new(SqlCounters::default()),
+        );
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, _| this.session_phase == SessionPhase::Active)
+        });
+        render_workspace(vcx);
+
+        assert!(workspace.read_with(vcx, |this, _| this.copilot_open));
+        assert_eq!(
+            workspace.read_with(vcx, |this, _| f32::from(this.copilot_width)),
+            480.0
+        );
+        assert!(vcx.debug_bounds("copilot-island").is_some());
+    }
+
+    #[gpui_kit::test]
+    fn copilot_run_sql_opens_new_console_when_existing_editor_has_sql(cx: &mut TestAppContext) {
+        let profile = test_profile("local");
+        let id = profile.id;
+        let counters = Arc::new(SqlCounters::default());
+        let ai = Arc::new(crate::test_support::TestAiAssistant::new());
+        let (workspace, vcx) = build_workspace_with_ai(cx, vec![profile], None, counters, ai);
+        open_new_console(&workspace, vcx, id, None);
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                this.connections.read(cx).status(id) == ConnectionStatus::Ready
+            })
+        });
+        let original = workspace
+            .read_with(vcx, |this, _| {
+                this.consoles
+                    .most_recent(id)
+                    .map(|entry| entry.value.panel.clone())
+            })
+            .expect("console opened");
+        vcx.update(|window, cx| {
+            original.update(cx, |panel, cx| {
+                panel.insert_text("SELECT existing", window, cx);
+            });
+        });
+        vcx.update(|window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.on_copilot_event(
+                    crate::copilot::CopilotEvent::RunSql {
+                        connection: id,
+                        database: None,
+                        sql: "SELECT proposed".to_string(),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        vcx.run_until_parked();
+        let consoles = workspace.read_with(vcx, |this, cx| {
+            this.consoles
+                .iter()
+                .map(|entry| {
+                    let panel = entry.value.panel.clone();
+                    let text = match panel.read(cx).saved_tab(cx) {
+                        SavedTab::Sql { text, .. } => text,
+                        other => panic!("expected SQL tab, got {other:?}"),
+                    };
+                    (panel.entity_id(), text)
+                })
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(consoles.len(), 2, "a second console must be opened");
+        let original_id = original.entity_id();
+        assert_eq!(
+            consoles
+                .iter()
+                .find(|(entity_id, _)| *entity_id == original_id)
+                .map(|(_, text)| text.as_str()),
+            Some("SELECT existing"),
+            "the user's existing editor SQL must not be overwritten"
+        );
+        assert!(
+            consoles
+                .iter()
+                .any(|(entity_id, text)| *entity_id != original_id && text == "SELECT proposed"),
+            "the proposed SQL must open in the new console"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn copilot_run_proposal_on_writable_prod_routes_through_sql_panel_confirmation(
+        cx: &mut TestAppContext,
+    ) {
+        let counters = Arc::new(SqlCounters::default());
+        let mut prod = test_profile("prod");
+        prod.environment = Environment::Prod;
+        prod.read_only = false;
+        prod.database = Some("postgres".to_string());
+        let ai = Arc::new(crate::test_support::TestAiAssistant::new());
+        let sql = "DELETE FROM characters;".to_string();
+        ai.set_agent_proposals(vec![SqlProposal {
+            connection: prod.id,
+            database: Some("postgres".to_string()),
+            dialect: Dialect::Postgres,
+            sql: sql.clone(),
+            explanation: "Cleanup".to_string(),
+            verification: SqlVerification::Verified,
+        }]);
+        let (workspace, vcx) =
+            build_workspace_with_ai(cx, vec![prod.clone()], None, counters.clone(), ai);
+        open_new_console(&workspace, vcx, prod.id, Some("postgres".to_string()));
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                this.connections.read(cx).status(prod.id) == ConnectionStatus::Ready
+            })
+        });
+        workspace.update(vcx, |this, cx| this.toggle_copilot(cx));
+        settle_copilot_animation(vcx);
+
+        let copilot = workspace.read_with(vcx, |this, _| this.copilot());
+        vcx.update(|window, cx| {
+            copilot.update(cx, |panel, cx| {
+                panel.launch_with_prompt("Delete stale characters".to_string(), None, window, cx);
+            });
+        });
+        settle(vcx, |vcx| {
+            copilot.read_with(vcx, |panel, _| {
+                !panel.is_running()
+                    && panel.turns().iter().any(|turn| {
+                        matches!(
+                            turn,
+                            crate::copilot::CopilotTurn::Assistant { proposals, .. }
+                                if !proposals.is_empty()
+                        )
+                    })
+            })
+        });
+        render_workspace(vcx);
+        assert!(vcx.debug_bounds("copilot-sql-run-1-0").is_some());
+
+        let run_bounds = vcx
+            .debug_bounds("copilot-sql-run-1-0")
+            .expect("the proposal Run button is painted");
+        vcx.simulate_click(run_bounds.center(), gpui_kit::Modifiers::default());
+        render_workspace(vcx);
+        assert!(
+            vcx.debug_bounds("prod-query-confirm-dialog").is_some(),
+            "running a write proposal on writable Prod must open the confirmation dialog"
+        );
+        assert_eq!(
+            counters.executes(),
+            0,
+            "the production write must never execute before confirmation"
+        );
+        let panel = workspace
+            .read_with(vcx, |this, _| {
+                this.consoles
+                    .most_recent(prod.id)
+                    .map(|entry| entry.value.panel.clone())
+            })
+            .expect("a SQL console exists for the proposal");
+        panel.read_with(vcx, |panel, cx| match panel.saved_tab(cx) {
+            SavedTab::Sql { text, .. } => assert_eq!(text, sql),
+            other => panic!("expected a SQL tab, got {other:?}"),
+        });
+    }
+
+    fn wait_for_copilot_prompt(
+        copilot: &Entity<crate::copilot::CopilotPanel>,
+        vcx: &mut VisualTestContext,
+        prefix: &str,
+    ) {
+        settle(vcx, |vcx| {
+            copilot.read_with(vcx, |panel, _| {
+                !panel.is_running()
+                    && panel.turns().iter().any(|turn| {
+                        matches!(
+                            turn,
+                            crate::copilot::CopilotTurn::User { text } if text.starts_with(prefix)
+                        )
+                    })
+            })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn quick_action_buttons_open_copilot_and_launch_prompts(cx: &mut TestAppContext) {
+        let dev = test_profile("local");
+        let queue = test_service_profile("broker", ServiceKind::RabbitMq, Environment::Dev);
+        let jenkins = test_service_profile("ci", ServiceKind::Jenkins, Environment::Test);
+        let kube = test_service_profile("cluster", ServiceKind::Kubernetes, Environment::Test);
+        let ai = Arc::new(crate::test_support::TestAiAssistant::new());
+        let (workspace, vcx) = build_workspace_with_ai(
+            cx,
+            vec![dev.clone(), queue.clone(), jenkins.clone(), kube.clone()],
+            None,
+            Arc::new(SqlCounters::default()),
+            ai,
+        );
+        let copilot = workspace.read_with(vcx, |this, _| this.copilot());
+
+        // RabbitMQ queue panel: select the queue, then click "Investigate Queue".
+        emit_explorer_event(
+            &workspace,
+            vcx,
+            ExplorerEvent::OpenConsole {
+                connection_id: queue.id,
+                database: None,
+            },
+        );
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                this.connection_panels
+                    .get(&queue.id)
+                    .is_some_and(|tab| match &tab.panel {
+                        OpenPanel::Queue(panel) => panel.read(cx).queue_len() > 0,
+                        _ => false,
+                    })
+            })
+        });
+        render_workspace(vcx);
+        vcx.update(|window, cx| {
+            window.click(("queue-row", 0usize), cx);
+        });
+        render_workspace(vcx);
+        assert!(vcx.debug_bounds("queue-investigate-ai").is_some());
+        vcx.update(|window, cx| {
+            window.click("queue-investigate-ai", cx);
+        });
+        render_workspace(vcx);
+        assert!(workspace.read_with(vcx, |this, _| this.copilot_open));
+        wait_for_copilot_prompt(&copilot, vcx, "Investigate why this queue");
+        copilot.read_with(vcx, |panel, _| {
+            assert_eq!(panel.environment(), Some(Environment::Dev));
+        });
+
+        // Jenkins CI/CD panel: select the job/build, then click the build investigation button.
+        emit_explorer_event(
+            &workspace,
+            vcx,
+            ExplorerEvent::OpenConsole {
+                connection_id: jenkins.id,
+                database: None,
+            },
+        );
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                this.connection_panels
+                    .get(&jenkins.id)
+                    .is_some_and(|tab| match &tab.panel {
+                        OpenPanel::CiCd(panel) => panel.read(cx).job_count() == 1,
+                        _ => false,
+                    })
+            })
+        });
+        render_workspace(vcx);
+        vcx.update(|window, cx| {
+            window.click(("cicd-row", 0usize), cx);
+        });
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                this.connection_panels
+                    .get(&jenkins.id)
+                    .is_some_and(|tab| match &tab.panel {
+                        OpenPanel::CiCd(panel) => panel.read(cx).build_count() == 1,
+                        _ => false,
+                    })
+            })
+        });
+        render_workspace(vcx);
+        assert!(vcx.debug_bounds("cicd-investigate-build-ai").is_some());
+        vcx.update(|window, cx| {
+            window.click("cicd-investigate-build-ai", cx);
+        });
+        render_workspace(vcx);
+        wait_for_copilot_prompt(&copilot, vcx, "Investigate why this Jenkins build failed");
+        copilot.read_with(vcx, |panel, _| {
+            assert_eq!(panel.environment(), Some(Environment::Test));
+        });
+
+        // Kubernetes resource viewer: open a Pod detail and click "Diagnose".
+        emit_explorer_event(
+            &workspace,
+            vcx,
+            ExplorerEvent::OpenConsole {
+                connection_id: kube.id,
+                database: None,
+            },
+        );
+        let kube_connections = workspace.read_with(vcx, |this, _| this.connections.clone());
+        vcx.update(|_, cx| {
+            kube_connections.update(cx, |manager, cx| manager.ensure_connected(kube.id, cx));
+        });
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                this.connections.read(cx).status(kube.id) == ConnectionStatus::Ready
+            })
+        });
+        emit_explorer_event(
+            &workspace,
+            vcx,
+            ExplorerEvent::InspectResource {
+                connection_id: kube.id,
+                reference: ResourceRef {
+                    kind: ResourceKind::Pod,
+                    namespace: Some("payments".to_string()),
+                    name: "api-7d9f8c-x2k9p".to_string(),
+                },
+            },
+        );
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, _| {
+                this.resource_panels
+                    .values()
+                    .any(|tab| matches!(&tab.panel, OpenPanel::Resource(_)))
+            })
+        });
+        render_workspace(vcx);
+        assert!(vcx.debug_bounds("resource-diagnose-ai").is_some());
+        vcx.update(|window, cx| {
+            window.click("resource-diagnose-ai", cx);
+        });
+        render_workspace(vcx);
+        wait_for_copilot_prompt(&copilot, vcx, "Diagnose this Kubernetes resource");
+
+        // SQL console OpenCopilot event (the plan button itself is covered by SqlPanel tests).
+        open_new_console(&workspace, vcx, dev.id, None);
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                this.connections.read(cx).status(dev.id) == ConnectionStatus::Ready
+            })
+        });
+        let sql_panel = workspace
+            .read_with(vcx, |this, _| {
+                this.consoles
+                    .most_recent(dev.id)
+                    .map(|entry| entry.value.panel.clone())
+            })
+            .expect("SQL console opened");
+        vcx.update(|_, cx| {
+            sql_panel.update(cx, |_, cx| {
+                cx.emit(crate::panels::SqlPanelEvent::OpenCopilot {
+                    focus: AgentFocus::Sql {
+                        connection: dev.id,
+                        database: Some("postgres".to_string()),
+                        sql: Some("SELECT * FROM orders".to_string()),
+                        error: None,
+                    },
+                    prompt: Some(
+                        "Analyze this SQL query and its execution plan for bottlenecks and suggest concrete index or query optimizations.".to_string(),
+                    ),
+                });
+            });
+        });
+        render_workspace(vcx);
+        wait_for_copilot_prompt(&copilot, vcx, "Analyze this SQL query");
+        copilot.read_with(vcx, |panel, _| {
+            assert_eq!(panel.environment(), Some(Environment::Dev));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn show_routine_definition_opens_ddl_in_a_new_console_without_executing(
+        cx: &mut TestAppContext,
+    ) {
+        let profile = test_profile("local");
+        let id = profile.id;
+        let counters = Arc::new(SqlCounters::default());
+        let (workspace, vcx) = build_workspace_with(cx, vec![profile], None, counters.clone());
+
+        open_new_console(&workspace, vcx, id, None);
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                this.connections.read(cx).status(id) == ConnectionStatus::Ready
+            })
+        });
+        let existing = workspace
+            .read_with(vcx, |this, _| {
+                this.consoles
+                    .most_recent(id)
+                    .map(|entry| entry.value.panel.clone())
+            })
+            .expect("existing console");
+
+        let routine = RoutineRef {
+            schema: Some("public".to_string()),
+            name: "order_total".to_string(),
+            kind: RoutineKind::Function,
+            arguments: Some("p_order_id bigint".to_string()),
+            return_type: Some("numeric".to_string()),
+        };
+        emit_explorer_event(
+            &workspace,
+            vcx,
+            ExplorerEvent::ShowRoutineDefinition {
+                connection_id: id,
+                database: None,
+                routine,
+            },
+        );
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, _| this.consoles.iter().count() == 2)
+        });
+
+        let console_text = |panel: &Entity<crate::panels::SqlPanel>,
+                            vcx: &mut VisualTestContext| {
+            panel.read_with(vcx, |panel, cx| match panel.saved_tab(cx) {
+                crate::session::SavedTab::Sql { text, .. } => text,
+                other => panic!("expected a SQL tab, got {other:?}"),
+            })
+        };
+        let new_panel = workspace
+            .read_with(vcx, |this, _| {
+                this.consoles
+                    .most_recent(id)
+                    .map(|entry| entry.value.panel.clone())
+            })
+            .expect("new console");
+        assert_ne!(new_panel, existing, "routine DDL opens a brand-new console");
+        assert!(
+            console_text(&new_panel, vcx).contains("CREATE FUNCTION public.order_total"),
+            "the definition is written into the new console"
+        );
+        assert!(
+            console_text(&existing, vcx).is_empty(),
+            "the existing console is never overwritten"
+        );
+        assert_eq!(
+            counters.executes(),
+            0,
+            "loading a routine definition never executes SQL"
+        );
+
+        let missing = RoutineRef {
+            schema: Some("public".to_string()),
+            name: "missing_routine".to_string(),
+            kind: RoutineKind::Function,
+            arguments: Some(String::new()),
+            return_type: None,
+        };
+        emit_explorer_event(
+            &workspace,
+            vcx,
+            ExplorerEvent::ShowRoutineDefinition {
+                connection_id: id,
+                database: None,
+                routine: missing,
+            },
+        );
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, _| this.consoles.iter().count() == 3)
+        });
+        let error_panel = workspace
+            .read_with(vcx, |this, _| {
+                this.consoles
+                    .most_recent(id)
+                    .map(|entry| entry.value.panel.clone())
+            })
+            .expect("error console");
+        let error_text = console_text(&error_panel, vcx);
+        assert!(
+            error_text.starts_with("-- Failed to load routine definition:\n-- "),
+            "{error_text:?}"
+        );
+        assert!(
+            error_text.lines().all(|line| line.starts_with("-- ")),
+            "every error line must be a SQL comment: {error_text:?}"
+        );
+        assert!(
+            error_text.contains("Routine not found: public.missing_routine"),
+            "{error_text:?}"
+        );
+        assert!(
+            error_text.contains("-- Refresh the explorer"),
+            "the second error line is prefixed too: {error_text:?}"
+        );
+        assert_eq!(
+            counters.executes(),
+            0,
+            "a failed routine definition load still never executes SQL"
+        );
+    }
+
+    fn mongo_tab_titles(workspace: &Entity<WorkspaceView>, cx: &VisualTestContext) -> Vec<String> {
+        workspace.read_with(cx, |this, cx| {
+            let mut titles: Vec<String> = this
+                .mongo_panels
+                .values()
+                .filter_map(|tab| match &tab.panel {
+                    OpenPanel::Mongo(panel) => {
+                        panel.read(cx).tab_name(cx).map(|name| name.to_string())
+                    }
+                    _ => None,
+                })
+                .collect();
+            titles.sort();
+            titles
+        })
+    }
+
+    #[gpui_kit::test]
+    fn two_mongo_collection_tabs_open_independently_and_round_trip_the_session(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let session_path = dir.path().join("workspace_state.json");
+        let restore_path = dir.path().join("restored_state.json");
+        let mut profile = test_service_profile("catalog", ServiceKind::MongoDb, Environment::Dev);
+        profile.database = Some("shop".to_string());
+        profile.read_only = false;
+        let id = profile.id;
+
+        let (workspace, vcx) = build_workspace_with(
+            cx,
+            vec![profile.clone()],
+            Some(Arc::new(SessionStore::new(session_path))),
+            Arc::new(SqlCounters::default()),
+        );
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, _| this.session_phase == SessionPhase::Active)
+        });
+
+        let table = |name: &str, kind: &str| TableRef {
+            schema: None,
+            name: name.to_string(),
+            kind: kind.to_string(),
+            row_estimate: None,
+        };
+        emit_explorer_event(
+            &workspace,
+            vcx,
+            ExplorerEvent::OpenTable {
+                connection_id: id,
+                database: Some("shop".to_string()),
+                table: table("orders", "collection"),
+            },
+        );
+        emit_explorer_event(
+            &workspace,
+            vcx,
+            ExplorerEvent::OpenTable {
+                connection_id: id,
+                database: Some("shop".to_string()),
+                table: table("customers", "collection"),
+            },
+        );
+        assert_eq!(
+            workspace.read_with(vcx, |this, _| this.mongo_panels.len()),
+            2,
+            "two collections on the same MongoDB connection open in two tabs"
+        );
+        assert_eq!(
+            mongo_tab_titles(&workspace, vcx),
+            vec!["customers".to_string(), "orders".to_string()]
+        );
+        let orders_panel_id = workspace.read_with(vcx, |this, cx| {
+            this.mongo_panels
+                .values()
+                .find_map(|tab| match &tab.panel {
+                    OpenPanel::Mongo(panel) if panel.read(cx).collection() == Some("orders") => {
+                        Some(tab.panel_id())
+                    }
+                    _ => None,
+                })
+                .expect("orders collection tab")
+        });
+
+        // Reopening a collection focuses its existing tab instead of duplicating it.
+        emit_explorer_event(
+            &workspace,
+            vcx,
+            ExplorerEvent::OpenTable {
+                connection_id: id,
+                database: Some("shop".to_string()),
+                table: table("orders", "collection"),
+            },
+        );
+        assert_eq!(
+            workspace.read_with(vcx, |this, _| this.mongo_panels.len()),
+            2
+        );
+        assert_eq!(
+            workspace.read_with(vcx, |this, cx| this.center_tabs(None, cx).1),
+            Some(orders_panel_id)
+        );
+
+        let snapshot = workspace.read_with(vcx, |this, cx| this.snapshot_session(cx));
+        let collections: Vec<Option<String>> = snapshot
+            .tabs
+            .iter()
+            .map(|tab| match tab {
+                SavedTab::Document { collection, .. } => collection.clone(),
+                other => panic!("expected a MongoDB Document tab, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            collections,
+            vec![Some("orders".to_string()), Some("customers".to_string())]
+        );
+        let encoded = serde_json::to_string(&snapshot).expect("encode session");
+        let decoded: WorkspaceSession = serde_json::from_str(&encoded).expect("decode session");
+        assert_eq!(decoded.tabs, snapshot.tabs);
+
+        SessionStore::new(restore_path.clone())
+            .save(1, &snapshot)
+            .expect("seed restored session");
+        let (restored, vcx) = build_workspace_with(
+            cx,
+            vec![profile.clone()],
+            Some(Arc::new(SessionStore::new(restore_path))),
+            Arc::new(SqlCounters::default()),
+        );
+        settle(vcx, |vcx| {
+            restored.read_with(vcx, |this, _| this.session_phase == SessionPhase::Active)
+        });
+        assert_eq!(
+            restored.read_with(vcx, |this, _| this.mongo_panels.len()),
+            2,
+            "both collection tabs survive a session snapshot/restore round-trip"
+        );
+        assert_eq!(
+            mongo_tab_titles(&restored, vcx),
+            vec!["customers".to_string(), "orders".to_string()]
+        );
+        let restored_modes: Vec<MongoTabMode> = restored.read_with(vcx, |this, cx| {
+            this.mongo_panels
+                .values()
+                .filter_map(|tab| match &tab.panel {
+                    OpenPanel::Mongo(panel) => Some(panel.read(cx).mode()),
+                    _ => None,
+                })
+                .collect()
+        });
+        assert_eq!(restored_modes.len(), 2);
+        assert!(
+            restored_modes
+                .iter()
+                .all(|mode| *mode == MongoTabMode::Find)
+        );
+
+        // Opening the connection again focuses an existing MongoDB tab.
+        vcx.update(|window, cx| {
+            restored.update(cx, |this, cx| this.open_connection(id, window, cx));
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            restored.read_with(vcx, |this, _| this.mongo_panels.len()),
+            2
+        );
+    }
+
+    #[gpui_kit::test]
+    fn mongodb_connection_opens_a_landing_tab_titled_with_the_connection(cx: &mut TestAppContext) {
+        let mut profile = test_service_profile("catalog", ServiceKind::MongoDb, Environment::Dev);
+        profile.database = Some("shop".to_string());
+        let id = profile.id;
+        let (workspace, vcx) = build_workspace(cx, vec![profile]);
+
+        vcx.update(|window, cx| {
+            workspace.update(cx, |this, cx| this.open_connection(id, window, cx));
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            workspace.read_with(vcx, |this, _| this.mongo_panels.len()),
+            1
+        );
+        let (collection, title) = workspace.read_with(vcx, |this, cx| {
+            this.mongo_panels
+                .values()
+                .find_map(|tab| match &tab.panel {
+                    OpenPanel::Mongo(panel) => Some((
+                        panel.read(cx).collection().map(str::to_string),
+                        panel.read(cx).tab_name(cx).map(|name| name.to_string()),
+                    )),
+                    _ => None,
+                })
+                .expect("landing Mongo tab")
+        });
+        assert_eq!(collection, None);
+        assert_eq!(title.as_deref(), Some("catalog"));
+
+        // Opening the connection again focuses the landing tab and does not duplicate it.
+        vcx.update(|window, cx| {
+            workspace.update(cx, |this, cx| this.open_connection(id, window, cx));
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            workspace.read_with(vcx, |this, _| this.mongo_panels.len()),
+            1
+        );
+    }
+
+    #[gpui_kit::test]
+    fn active_mongo_collection_tab_resolves_agent_focus_document(cx: &mut TestAppContext) {
+        let mut profile = test_service_profile("catalog", ServiceKind::MongoDb, Environment::Dev);
+        profile.database = Some("shop".to_string());
+        let id = profile.id;
+        let (workspace, vcx) = build_workspace(cx, vec![profile]);
+        emit_explorer_event(
+            &workspace,
+            vcx,
+            ExplorerEvent::OpenTable {
+                connection_id: id,
+                database: Some("shop".to_string()),
+                table: TableRef {
+                    schema: None,
+                    name: "orders".to_string(),
+                    kind: "collection".to_string(),
+                    row_estimate: None,
+                },
+            },
+        );
+        let panel_id = workspace.read_with(vcx, |this, cx| {
+            this.mongo_panels
+                .values()
+                .find_map(|tab| match &tab.panel {
+                    OpenPanel::Mongo(panel) if panel.read(cx).collection() == Some("orders") => {
+                        Some(tab.panel_id())
+                    }
+                    _ => None,
+                })
+                .expect("orders tab")
+        });
+        vcx.update(|window, cx| {
+            workspace.update(cx, |this, cx| this.select_dock_panel(panel_id, window, cx));
+        });
+        vcx.run_until_parked();
+        let (environment, connection, database, focus) =
+            workspace.read_with(vcx, |this, cx| this.active_copilot_context(cx));
+        assert_eq!(environment, Some(Environment::Dev));
+        assert_eq!(connection, Some(id));
+        assert_eq!(database.as_deref(), Some("shop"));
+        assert_eq!(
+            focus,
+            Some(AgentFocus::Document {
+                connection: id,
+                database: Some("shop".to_string()),
+                collection: Some("orders".to_string()),
+            })
+        );
+    }
+
+    fn open_terminal_event(
+        workspace: &Entity<WorkspaceView>,
+        vcx: &mut VisualTestContext,
+        connection_id: Uuid,
+        namespace: Option<&str>,
+        external: bool,
+    ) {
+        emit_explorer_event(
+            workspace,
+            vcx,
+            ExplorerEvent::OpenTerminal {
+                connection_id,
+                namespace: namespace.map(str::to_string),
+                external,
+            },
+        );
+    }
+
+    fn wait_for_running_terminal(workspace: &Entity<WorkspaceView>, vcx: &mut VisualTestContext) {
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                this.terminal_panels.len() == 1
+                    && this.terminal_panels.values().all(|tab| {
+                        matches!(
+                            &tab.panel,
+                            OpenPanel::Terminal(panel)
+                                if matches!(panel.read(cx).state(), K8sTerminalState::Running)
+                        )
+                    })
+            })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn read_only_kubernetes_terminal_opens_blocked_and_never_spawns(cx: &mut TestAppContext) {
+        let profile = test_kube_profile("ro-cluster", Environment::Prod, true);
+        let id = profile.id;
+        let (workspace, vcx) = build_workspace(cx, vec![profile]);
+        let (backend, spawns, _shutdowns) = TrackingBackend::new(false);
+        install_terminal_services(vcx, backend, Arc::new(NoopLauncher));
+
+        open_terminal_event(&workspace, vcx, id, Some("payments"), false);
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, _| this.terminal_panels.len() == 1)
+        });
+        assert_eq!(
+            spawns.load(Ordering::SeqCst),
+            0,
+            "a read-only Kubernetes connection must never spawn a terminal session"
+        );
+
+        let (state, title) = workspace.read_with(vcx, |this, cx| {
+            let tab = this.terminal_panels.values().next().expect("terminal tab");
+            let OpenPanel::Terminal(panel) = &tab.panel else {
+                panic!("expected terminal panel");
+            };
+            let panel = panel.read(cx);
+            (
+                panel.state().clone(),
+                panel.tab_name(cx).map(|name| name.to_string()),
+            )
+        });
+        match state {
+            K8sTerminalState::Blocked(reason) => {
+                assert!(reason.contains("Read-Only"), "{reason}");
+                assert!(reason.contains("Turn it off"), "{reason}");
+            }
+            other => panic!("expected Blocked state, got {other:?}"),
+        }
+        assert_eq!(title.as_deref(), Some("ro-cluster"));
+
+        render_workspace(vcx);
+        assert!(
+            vcx.update(|window, _| window.find("k8s-terminal-edit-connection").visible()),
+            "the blocked terminal offers Edit Connection"
+        );
+        click_debug_id(vcx, "k8s-terminal-edit-connection");
+        render_workspace(vcx);
+        assert!(
+            vcx.debug_bounds("connection-dialog").is_some(),
+            "Edit Connection is wired to the connection edit dialog"
+        );
+        assert_eq!(spawns.load(Ordering::SeqCst), 0);
+    }
+
+    #[gpui_kit::test]
+    fn terminal_restart_uses_fresh_shell_context_after_profile_edit(cx: &mut TestAppContext) {
+        let profile = test_kube_profile("dev-cluster", Environment::Dev, false);
+        let id = profile.id;
+        let (workspace, vcx) = build_workspace(cx, vec![profile.clone()]);
+        let (backend, spawns, shutdowns) = TrackingBackend::new(false);
+        install_terminal_services(vcx, backend.clone(), Arc::new(NoopLauncher));
+
+        // No explicit namespace override: the namespace resolves from `profile.database`.
+        open_terminal_event(&workspace, vcx, id, None, false);
+        wait_for_running_terminal(&workspace, vcx);
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+        let first = backend.captured();
+        assert_eq!(first.len(), 1);
+        assert!(first[0].title.contains("prod-cluster"), "{:?}", first[0]);
+        assert!(first[0].title.contains("payments"), "{:?}", first[0]);
+        let first_config = first[0].kubeconfig.as_deref().expect("first kubeconfig");
+        assert!(
+            first_config.contains("\"context\":\"prod-cluster\""),
+            "{first_config}"
+        );
+        assert!(
+            first_config.contains("\"namespace\":\"payments\""),
+            "{first_config}"
+        );
+
+        // Edit context, namespace and environment; the panel stops its old shell immediately.
+        let mut edited = profile;
+        edited.auth = AuthMethod::Kubeconfig {
+            path: None,
+            context: "staging-cluster".to_string(),
+        };
+        edited.database = Some("billing".to_string());
+        edited.environment = Environment::Prod;
+        save_profile_from_model(&workspace, vcx, edited);
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                this.profiles.read(cx).profile(id).is_some_and(|profile| {
+                    profile.environment == Environment::Prod
+                        && profile.database.as_deref() == Some("billing")
+                }) && this.terminal_panels.values().all(|tab| match &tab.panel {
+                    OpenPanel::Terminal(panel) => {
+                        let panel = panel.read(cx);
+                        panel.profile().environment == Environment::Prod
+                            && panel.profile().database.as_deref() == Some("billing")
+                    }
+                    _ => false,
+                })
+            })
+        });
+        settle(vcx, |_| shutdowns.load(Ordering::SeqCst) >= 1);
+
+        render_workspace(vcx);
+        click_debug_id(vcx, "k8s-terminal-restart");
+        render_workspace(vcx);
+        assert!(
+            vcx.debug_bounds("prod-query-confirm-dialog").is_some(),
+            "restarting on Production after an environment edit re-runs the safety gate"
+        );
+        click_debug_id(vcx, "prod-query-confirm");
+        render_workspace(vcx);
+        click_debug_id(vcx, "prod-query-execute");
+        settle(vcx, |vcx| {
+            spawns.load(Ordering::SeqCst) == 2
+                && workspace.read_with(vcx, |this, cx| {
+                    this.terminal_panels.len() == 1
+                        && this.terminal_panels.values().all(|tab| match &tab.panel {
+                            OpenPanel::Terminal(panel) => {
+                                matches!(panel.read(cx).state(), K8sTerminalState::Running)
+                            }
+                            _ => false,
+                        })
+                })
+        });
+
+        let captured = backend.captured();
+        assert_eq!(captured.len(), 2);
+        let second = &captured[1];
+        assert!(second.title.contains("staging-cluster"), "{:?}", second);
+        assert!(second.title.contains("billing"), "{:?}", second);
+        assert!(!second.title.contains("prod-cluster"), "{:?}", second);
+        assert!(!second.title.contains("payments"), "{:?}", second);
+        let kubeconfig = second.kubeconfig.as_deref().expect("fresh kubeconfig");
+        assert!(
+            kubeconfig.contains("\"context\":\"staging-cluster\""),
+            "{kubeconfig}"
+        );
+        assert!(
+            kubeconfig.contains("\"namespace\":\"billing\""),
+            "{kubeconfig}"
+        );
+        assert!(
+            kubeconfig.contains("\"environment\":\"Prod\""),
+            "{kubeconfig}"
+        );
+        assert!(
+            second.env.iter().any(|(key, _)| key == "KUBECONFIG"),
+            "the restarted shell must receive the fresh KUBECONFIG path"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn blocked_read_only_terminal_restarts_cleanly_after_read_only_is_disabled(
+        cx: &mut TestAppContext,
+    ) {
+        let profile = test_kube_profile("ro-cluster", Environment::Dev, true);
+        let id = profile.id;
+        let (workspace, vcx) = build_workspace(cx, vec![profile.clone()]);
+        let (backend, spawns, _shutdowns) = TrackingBackend::new(false);
+        install_terminal_services(vcx, backend.clone(), Arc::new(NoopLauncher));
+
+        open_terminal_event(&workspace, vcx, id, None, false);
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, _| this.terminal_panels.len() == 1)
+        });
+        assert_eq!(
+            spawns.load(Ordering::SeqCst),
+            0,
+            "the blocked read-only terminal must not spawn"
+        );
+
+        let mut updated = profile;
+        updated.read_only = false;
+        save_profile_from_model(&workspace, vcx, updated);
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                this.profiles
+                    .read(cx)
+                    .profile(id)
+                    .is_some_and(|profile| !profile.read_only)
+                    && this.terminal_panels.values().all(|tab| match &tab.panel {
+                        OpenPanel::Terminal(panel) => !panel.read(cx).profile().read_only,
+                        _ => false,
+                    })
+            })
+        });
+
+        render_workspace(vcx);
+        click_debug_id(vcx, "k8s-terminal-restart");
+        settle(vcx, |vcx| {
+            spawns.load(Ordering::SeqCst) == 1
+                && workspace.read_with(vcx, |this, cx| {
+                    this.terminal_panels.len() == 1
+                        && this.terminal_panels.values().all(|tab| match &tab.panel {
+                            OpenPanel::Terminal(panel) => {
+                                matches!(panel.read(cx).state(), K8sTerminalState::Running)
+                            }
+                            _ => false,
+                        })
+                })
+        });
+
+        let captured = backend.captured();
+        assert_eq!(captured.len(), 1);
+        let kubeconfig = captured[0].kubeconfig.as_deref().expect("fresh kubeconfig");
+        assert!(
+            !kubeconfig.is_empty(),
+            "restart after disabling read-only must build a real non-empty ShellContext"
+        );
+        assert!(
+            kubeconfig.contains("\"context\":\"prod-cluster\""),
+            "{kubeconfig}"
+        );
+        assert!(
+            kubeconfig.contains("\"namespace\":\"payments\""),
+            "{kubeconfig}"
+        );
+        assert!(
+            captured[0].env.iter().any(|(key, _)| key == "KUBECONFIG"),
+            "the spawned shell must receive KUBECONFIG"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn writable_prod_kubernetes_terminal_requires_confirmation_every_time(cx: &mut TestAppContext) {
+        let profile = test_kube_profile("prod-cluster", Environment::Prod, false);
+        let id = profile.id;
+        let (workspace, vcx) = build_workspace(cx, vec![profile]);
+        let (backend, spawns, _shutdowns) = TrackingBackend::new(false);
+        install_terminal_services(vcx, backend, Arc::new(NoopLauncher));
+
+        open_terminal_event(&workspace, vcx, id, Some("payments"), false);
+        render_workspace(vcx);
+        assert!(
+            vcx.debug_bounds("prod-query-confirm-dialog").is_some(),
+            "writable Prod shell must open the production confirmation"
+        );
+        assert_eq!(
+            spawns.load(Ordering::SeqCst),
+            0,
+            "nothing spawns while the confirmation is open"
+        );
+
+        click_debug_id(vcx, "prod-query-cancel");
+        render_workspace(vcx);
+        assert!(vcx.debug_bounds("prod-query-confirm-dialog").is_none());
+        assert_eq!(spawns.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            workspace.read_with(vcx, |this, _| this.terminal_panels.len()),
+            0
+        );
+
+        // Second request must require confirmation again, not reuse the previous approval.
+        open_terminal_event(&workspace, vcx, id, Some("payments"), false);
+        render_workspace(vcx);
+        assert!(vcx.debug_bounds("prod-query-confirm-dialog").is_some());
+        click_debug_id(vcx, "prod-query-confirm");
+        render_workspace(vcx);
+        click_debug_id(vcx, "prod-query-execute");
+        wait_for_running_terminal(&workspace, vcx);
+        assert_eq!(
+            spawns.load(Ordering::SeqCst),
+            1,
+            "confirming the production shell opens exactly one session"
+        );
+        let title = workspace.read_with(vcx, |this, cx| {
+            this.terminal_panels
+                .values()
+                .next()
+                .and_then(|tab| match &tab.panel {
+                    OpenPanel::Terminal(panel) => {
+                        panel.read(cx).tab_name(cx).map(|name| name.to_string())
+                    }
+                    _ => None,
+                })
+        });
+        assert_eq!(title.as_deref(), Some("prod-cluster"));
+    }
+
+    #[gpui_kit::test]
+    fn mutating_profile_to_read_only_while_confirm_open_cancels_terminal_spawn(
+        cx: &mut TestAppContext,
+    ) {
+        let profile = test_kube_profile("prod-cluster", Environment::Prod, false);
+        let id = profile.id;
+        let (workspace, vcx) = build_workspace(cx, vec![profile.clone()]);
+        let (backend, spawns, _shutdowns) = TrackingBackend::new(false);
+        install_terminal_services(vcx, backend, Arc::new(NoopLauncher));
+
+        open_terminal_event(&workspace, vcx, id, Some("payments"), false);
+        render_workspace(vcx);
+        assert!(vcx.debug_bounds("prod-query-confirm-dialog").is_some());
+
+        let mut read_only = profile.clone();
+        read_only.read_only = true;
+        save_profile_from_model(&workspace, vcx, read_only);
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                this.profiles
+                    .read(cx)
+                    .profile(id)
+                    .is_some_and(|profile| profile.read_only)
+            })
+        });
+
+        click_debug_id(vcx, "prod-query-confirm");
+        render_workspace(vcx);
+        click_debug_id(vcx, "prod-query-execute");
+        render_workspace(vcx);
+        assert_eq!(
+            spawns.load(Ordering::SeqCst),
+            0,
+            "becoming read-only while confirming must cancel the shell spawn"
+        );
+        assert_eq!(
+            workspace.read_with(vcx, |this, _| this.terminal_panels.len()),
+            0
+        );
+    }
+
+    #[gpui_kit::test]
+    fn mutating_profile_host_while_confirm_open_cancels_terminal_spawn(cx: &mut TestAppContext) {
+        let profile = test_kube_profile("prod-cluster", Environment::Prod, false);
+        let id = profile.id;
+        let (workspace, vcx) = build_workspace(cx, vec![profile.clone()]);
+        let (backend, spawns, _shutdowns) = TrackingBackend::new(false);
+        install_terminal_services(vcx, backend, Arc::new(NoopLauncher));
+
+        open_terminal_event(&workspace, vcx, id, Some("payments"), false);
+        render_workspace(vcx);
+        assert!(vcx.debug_bounds("prod-query-confirm-dialog").is_some());
+
+        let mut moved = profile.clone();
+        moved.host = "other-cluster.example".to_string();
+        save_profile_from_model(&workspace, vcx, moved);
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                this.profiles
+                    .read(cx)
+                    .profile(id)
+                    .is_some_and(|profile| profile.host == "other-cluster.example")
+            })
+        });
+
+        click_debug_id(vcx, "prod-query-confirm");
+        render_workspace(vcx);
+        click_debug_id(vcx, "prod-query-execute");
+        render_workspace(vcx);
+        assert_eq!(
+            spawns.load(Ordering::SeqCst),
+            0,
+            "changing the endpoint while confirming must cancel the shell spawn"
+        );
+        assert_eq!(
+            workspace.read_with(vcx, |this, _| this.terminal_panels.len()),
+            0
+        );
+    }
+
+    #[gpui_kit::test]
+    fn closing_terminal_tab_and_deleting_profile_shut_down_the_session(cx: &mut TestAppContext) {
+        let profile = test_kube_profile("dev-cluster", Environment::Dev, false);
+        let id = profile.id;
+        let (workspace, vcx) = build_workspace(cx, vec![profile.clone()]);
+        let (backend, spawns, shutdowns) = TrackingBackend::new(false);
+        install_terminal_services(vcx, backend, Arc::new(NoopLauncher));
+
+        open_terminal_event(&workspace, vcx, id, Some("payments"), false);
+        wait_for_running_terminal(&workspace, vcx);
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+
+        let panel_id = workspace.read_with(vcx, |this, _| {
+            this.terminal_panels
+                .values()
+                .next()
+                .expect("terminal tab")
+                .panel_id()
+        });
+        vcx.update(|window, cx| {
+            workspace.update(cx, |this, cx| this.close_tab(panel_id, window, cx));
+        });
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, _| this.terminal_panels.is_empty())
+        });
+        settle(vcx, |_| shutdowns.load(Ordering::SeqCst) >= 1);
+        assert_eq!(shutdowns.load(Ordering::SeqCst), 1);
+
+        // Opening another terminal and deleting the profile also stops its session.
+        open_terminal_event(&workspace, vcx, id, Some("payments"), false);
+        wait_for_running_terminal(&workspace, vcx);
+        assert_eq!(spawns.load(Ordering::SeqCst), 2);
+
+        vcx.update(|_, cx| {
+            workspace.update(cx, |this, cx| {
+                this.profiles
+                    .update(cx, |model, cx| model.delete(id, cx).detach());
+            });
+        });
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                this.terminal_panels.is_empty() && this.profiles.read(cx).profile(id).is_none()
+            })
+        });
+        settle(vcx, |_| shutdowns.load(Ordering::SeqCst) >= 2);
+        assert_eq!(shutdowns.load(Ordering::SeqCst), 2);
+    }
+
+    #[gpui_kit::test]
+    fn simulated_demo_skips_the_prod_gate_and_disables_external_launch(cx: &mut TestAppContext) {
+        let profile = test_kube_profile("prod-cluster", Environment::Prod, true);
+        let id = profile.id;
+        let (workspace, vcx) = build_workspace(cx, vec![profile]);
+        let (backend, spawns, _shutdowns) = TrackingBackend::new(true);
+        let launches = Arc::new(AtomicUsize::new(0));
+        install_terminal_services(
+            vcx,
+            backend,
+            Arc::new(CountingLauncher {
+                launches: launches.clone(),
+            }),
+        );
+
+        // External launch stays disabled in simulated demo mode.
+        open_terminal_event(&workspace, vcx, id, Some("payments"), true);
+        vcx.run_until_parked();
+        render_workspace(vcx);
+        assert!(
+            vcx.debug_bounds("prod-query-confirm-dialog").is_none(),
+            "simulated demo skips the production confirmation"
+        );
+        assert_eq!(launches.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            workspace.read_with(vcx, |this, _| this.terminal_panels.len()),
+            0
+        );
+
+        // Embedded demo shell skips the read-only/prod gate because nothing real runs.
+        open_terminal_event(&workspace, vcx, id, Some("payments"), false);
+        wait_for_running_terminal(&workspace, vcx);
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+        assert!(vcx.debug_bounds("prod-query-confirm-dialog").is_none());
+    }
+
+    #[gpui_kit::test]
+    fn external_prod_terminal_requires_confirmation_and_cancel_launches_nothing(
+        cx: &mut TestAppContext,
+    ) {
+        let profile = test_kube_profile("prod-cluster", Environment::Prod, false);
+        let id = profile.id;
+        let (workspace, vcx) = build_workspace(cx, vec![profile]);
+        let (backend, _spawns, _shutdowns) = TrackingBackend::new(false);
+        let launches = Arc::new(AtomicUsize::new(0));
+        install_terminal_services(
+            vcx,
+            backend,
+            Arc::new(CountingLauncher {
+                launches: launches.clone(),
+            }),
+        );
+
+        open_terminal_event(&workspace, vcx, id, Some("payments"), true);
+        render_workspace(vcx);
+        assert!(vcx.debug_bounds("prod-query-confirm-dialog").is_some());
+        assert_eq!(launches.load(Ordering::SeqCst), 0);
+        click_debug_id(vcx, "prod-query-cancel");
+        render_workspace(vcx);
+        assert_eq!(launches.load(Ordering::SeqCst), 0);
+
+        open_terminal_event(&workspace, vcx, id, Some("payments"), true);
+        render_workspace(vcx);
+        click_debug_id(vcx, "prod-query-confirm");
+        render_workspace(vcx);
+        click_debug_id(vcx, "prod-query-execute");
+        settle(vcx, |_| launches.load(Ordering::SeqCst) == 1);
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            workspace.read_with(vcx, |this, _| this.terminal_panels.len()),
+            0,
+            "an external terminal does not open an embedded tab"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn multiple_terminal_tabs_get_connection_names_and_ordinals(cx: &mut TestAppContext) {
+        let profile = test_kube_profile("dev-cluster", Environment::Dev, false);
+        let id = profile.id;
+        let (workspace, vcx) = build_workspace(cx, vec![profile]);
+        let (backend, spawns, _shutdowns) = TrackingBackend::new(false);
+        install_terminal_services(vcx, backend, Arc::new(NoopLauncher));
+
+        open_terminal_event(&workspace, vcx, id, Some("payments"), false);
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, _| this.terminal_panels.len() == 1)
+        });
+        open_terminal_event(&workspace, vcx, id, Some("team-b"), false);
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, _| this.terminal_panels.len() == 2)
+        });
+        let mut titles: Vec<String> = workspace.read_with(vcx, |this, cx| {
+            this.terminal_panels
+                .values()
+                .filter_map(|tab| match &tab.panel {
+                    OpenPanel::Terminal(panel) => {
+                        panel.read(cx).tab_name(cx).map(|name| name.to_string())
+                    }
+                    _ => None,
+                })
+                .collect()
+        });
+        titles.sort();
+        assert_eq!(
+            titles,
+            vec!["dev-cluster".to_string(), "dev-cluster (2)".to_string()]
+        );
+        settle(vcx, |_| spawns.load(Ordering::SeqCst) == 2);
+    }
+
+    #[gpui_kit::test]
+    fn terminal_tabs_are_never_saved_in_the_session_snapshot(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(SessionStore::new(dir.path().join("workspace_state.json")));
+        let profile = test_kube_profile("dev-cluster", Environment::Dev, false);
+        let id = profile.id;
+        let (workspace, vcx) = build_workspace_with(
+            cx,
+            vec![profile],
+            Some(store.clone()),
+            Arc::new(SqlCounters::default()),
+        );
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, _| this.session_phase == SessionPhase::Active)
+        });
+        let (backend, _spawns, _shutdowns) = TrackingBackend::new(false);
+        install_terminal_services(vcx, backend, Arc::new(NoopLauncher));
+
+        open_terminal_event(&workspace, vcx, id, Some("payments"), false);
+        wait_for_running_terminal(&workspace, vcx);
+
+        let snapshot = workspace.read_with(vcx, |this, cx| this.snapshot_session(cx));
+        assert!(
+            snapshot.tabs.is_empty(),
+            "terminal tabs must be excluded from the session snapshot: {:?}",
+            snapshot.tabs
+        );
+        workspace.read_with(vcx, |this, cx| this.flush_session(cx));
+        match store.load() {
+            LoadOutcome::Loaded(saved) => assert!(
+                saved.tabs.is_empty(),
+                "the persisted session must not contain terminal tabs"
+            ),
+            other => panic!("expected loaded session, got {other:?}"),
+        }
+    }
+}

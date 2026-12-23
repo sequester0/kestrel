@@ -1,0 +1,21 @@
+[package]
+name = "kestrel-provider-minio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kestrel-core.workspace = true
+# TLS rule: rust-s3 must stay on rustls with the ring backend. Never enable `tokio-native-tls`,
+# `sync-native-tls` or any other native-tls variant: `./scripts/check-tls-deps.sh` guards
+# openssl/native-tls/aws-lc out of the dependency graph.
+rust-s3 = { version = "0.39", default-features = false, features = ["fail-on-err", "tokio-rustls-tls-ring"] }
+# Reuses the shared endpoint resolution (scheme/port/base path, secret lookup) and the single
+# rustls client stack. Provider crates never declare `reqwest` themselves.
+kestrel-provider-http.workspace = true
+async-trait.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
