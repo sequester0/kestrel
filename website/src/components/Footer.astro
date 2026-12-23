@@ -1,0 +1,38 @@
+---
+const githubUrl = 'https://github.com/sequester0/kestrel';
+const links = [
+  { label: 'GitHub', href: githubUrl },
+  { label: 'Releases', href: `${githubUrl}/releases` },
+  { label: 'Security', href: `${githubUrl}/security` },
+  { label: 'Contributing', href: `${githubUrl}/blob/main/CONTRIBUTING.md` },
+  { label: 'MIT OR Apache-2.0', href: `${githubUrl}#license` },
+];
+const year = new Date().getFullYear();
+---
+
+<footer class="border-t border-hairline">
+  <div class="site-container flex flex-col items-center justify-between gap-5 py-8 sm:flex-row">
+    <a href="#top" class="flex items-center gap-2.5" aria-label="Kestrel home">
+      <img src="/icons/kestrel-logo.svg" alt="" width="22" height="22" class="h-[22px] w-[22px]" />
+      <span class="text-sm font-semibold tracking-[-0.02em] text-ink">Kestrel</span>
+      <span class="font-mono text-[10px] text-faint">© <span data-current-year>{year}</span></span>
+    </a>
+
+    <nav class="flex flex-wrap items-center justify-center gap-x-5 gap-y-2" aria-label="Footer">
+      {
+        links.map((link) => (
+          <a
+            href={link.href}
+            target="_blank"
+            rel="noreferrer"
+            class="text-[12.5px] font-medium text-muted transition-colors hover:text-ink"
+          >
+            {link.label}
+          </a>
+        ))
+      }
+    </nav>
+
+    <p class="font-mono text-[10px] text-faint">Rust + GPUI · no telemetry</p>
+  </div>
+</footer>

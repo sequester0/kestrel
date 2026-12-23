@@ -21,3 +21,8 @@ AGENTS.local.md
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Website (Astro)
+website/node_modules/
+website/dist/
+website/.astro/

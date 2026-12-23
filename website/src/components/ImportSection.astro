@@ -1,0 +1,53 @@
+---
+---
+
+<article class="card-surface flex flex-col p-6 sm:p-7">
+  <div class="flex items-start justify-between gap-4">
+    <div>
+      <p class="font-mono text-[10px] font-semibold uppercase tracking-[0.16em] text-accent-text">
+        Migration
+      </p>
+      <h2 class="mt-2.5 text-[22px] font-bold tracking-[-0.025em] text-ink sm:text-[26px]">
+        Migrate in Seconds
+      </h2>
+    </div>
+    <span class="flex h-9 w-9 flex-none items-center justify-center rounded-[10px] border border-hairline bg-elevated text-accent-text">
+      <svg class="h-4 w-4" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+        <path d="M3 6.2h11.5m0 0L11.6 3.3m2.9 2.9-2.9 2.9M15 11.8H3.5m0 0 2.9-2.9m-2.9 2.9 2.9 2.9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+      </svg>
+    </span>
+  </div>
+
+  <p class="mt-3 max-w-lg text-[13.5px] leading-relaxed text-muted">
+    Bring existing connection profiles over without retyping hosts, ports, or credentials. Imports
+    run locally and move secrets straight into your OS keyring.
+  </p>
+
+  <div class="mt-5 flex flex-col gap-2.5">
+    <div class="rounded-xl border border-hairline bg-elevated/60 p-3.5">
+      <div class="flex items-center justify-between gap-3">
+        <h3 class="text-[13px] font-semibold text-ink">DataGrip</h3>
+        <span class="tag">dataSources.xml</span>
+      </div>
+      <p class="mt-1.5 text-[12.5px] leading-relaxed text-muted">
+        Import <span class="inline-code">dataSources.xml</span> directly, or copy a connection in DataGrip
+        and paste it from the clipboard with <span class="inline-code">Ctrl+C</span>.
+      </p>
+    </div>
+
+    <div class="rounded-xl border border-hairline bg-elevated/60 p-3.5">
+      <div class="flex items-center justify-between gap-3">
+        <h3 class="text-[13px] font-semibold text-ink">DBeaver</h3>
+        <span class="tag">.dbp · AES-128-CBC</span>
+      </div>
+      <p class="mt-1.5 text-[12.5px] leading-relaxed text-muted">
+        Import <span class="inline-code">.dbp</span> files or run a one-click local workspace scan.
+        Encrypted credentials are decrypted locally with AES-128-CBC and re-keyed into the OS keyring.
+      </p>
+    </div>
+  </div>
+
+  <p class="mt-auto pt-5 font-mono text-[10px] text-faint">
+    Local-only import · no network round-trip · secrets never written to profiles.json
+  </p>
+</article>

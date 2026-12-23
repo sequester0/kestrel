@@ -1,0 +1,96 @@
+---
+const releasesUrl = 'https://github.com/sequester0/kestrel/releases';
+const buildUrl = 'https://github.com/sequester0/kestrel#building-from-source';
+const demoCommand = 'cargo run -p kestrel -- --demo';
+---
+
+<section id="download" class="pb-20 pt-4 sm:pb-28">
+  <div class="site-container">
+    <div class="card-surface relative overflow-hidden p-6 sm:p-9 lg:p-11">
+      <div
+        class="pointer-events-none absolute -right-24 -top-32 h-72 w-72 rounded-full opacity-70 blur-3xl"
+        style="background: radial-gradient(closest-side, color-mix(in srgb, var(--k-accent) 16%, transparent), transparent 75%);"
+        aria-hidden="true"
+      ></div>
+
+      <div class="relative grid items-center gap-8 lg:grid-cols-[1fr_1.05fr] lg:gap-12">
+        <div>
+          <p class="font-mono text-[10.5px] font-semibold uppercase tracking-[0.16em] text-accent-text">
+            Get started
+          </p>
+          <h2 class="mt-3 text-balance text-3xl font-bold leading-[1.08] tracking-[-0.03em] text-ink sm:text-[2.4rem]">
+            Run Kestrel locally in seconds.
+          </h2>
+          <p class="mt-4 max-w-md text-[14.5px] leading-relaxed text-muted">
+            Grab the Windows 11 build from GitHub Releases, or launch the in-process demo workspace
+            with sample providers — no live databases or clusters required.
+          </p>
+
+          <div class="mt-7 flex flex-col gap-3 sm:flex-row">
+            <a href={releasesUrl} target="_blank" rel="noreferrer" class="btn btn-primary h-11 px-5 text-sm">
+              <svg class="h-4 w-4" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                <path d="M0 2.25 6.5 1.3v6.2H0V2.25Zm7.35-1.1L16 0v7.5H7.35V1.15ZM0 8.5h6.5v6.2L0 13.75V8.5Zm7.35 0H16V16l-8.65-1.2V8.5Z" />
+              </svg>
+              Download for Windows 11
+            </a>
+            <a href={buildUrl} target="_blank" rel="noreferrer" class="btn btn-secondary h-11 px-5 text-sm">
+              Build from source
+              <svg class="h-3 w-3 opacity-60" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                <path d="M3.5 8.5 8.5 3.5M4.5 3.5h4v4" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </a>
+          </div>
+        </div>
+
+        <div>
+          <div class="overflow-hidden rounded-xl border border-hairline bg-canvas shadow-island">
+            <div class="flex items-center justify-between gap-3 border-b border-hairline bg-elevated/70 px-3.5 py-2.5">
+              <div class="flex items-center gap-2">
+                <span class="flex gap-1.5" aria-hidden="true">
+                  <span class="h-2 w-2 rounded-full bg-faint/40"></span>
+                  <span class="h-2 w-2 rounded-full bg-faint/40"></span>
+                  <span class="h-2 w-2 rounded-full bg-faint/40"></span>
+                </span>
+                <span class="ml-1 font-mono text-[10px] text-faint">terminal · demo workspace</span>
+              </div>
+              <button
+                type="button"
+                class="copy-btn inline-flex h-7 items-center gap-1.5 rounded-[7px] border border-hairline bg-island px-2.5 font-mono text-[10px] font-medium text-muted transition-colors hover:border-line hover:text-ink"
+                data-copy-command
+                data-copy-text={demoCommand}
+                data-copy-target="#demo-command"
+                aria-label="Copy demo command"
+              >
+                <svg data-copy-idle class="h-3 w-3" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+                  <rect x="4.5" y="4.5" width="7" height="7" rx="1.5" stroke="currentColor" stroke-width="1.2" />
+                  <path d="M9.5 4.5v-1A1.5 1.5 0 0 0 8 2H3.5A1.5 1.5 0 0 0 2 3.5V8a1.5 1.5 0 0 0 1.5 1.5h1" stroke="currentColor" stroke-width="1.2" />
+                </svg>
+                <svg data-copy-done class="hidden h-3 w-3 text-dev-text" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+                  <path d="m2.75 7.25 2.6 2.6 5.9-5.9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <span data-copy-label>Copy</span>
+              </button>
+            </div>
+            <div class="overflow-x-auto px-4 py-5 font-mono text-[12px] leading-relaxed sm:px-5 sm:text-[13px]">
+              <div class="flex items-center gap-2 whitespace-nowrap">
+                <span class="select-none text-accent-text">$</span>
+                <code id="demo-command" class="text-ink">{demoCommand}</code>
+              </div>
+              <div class="mt-2 flex items-center gap-2 whitespace-nowrap text-[11px] text-faint">
+                <span class="select-none">#</span>
+                <span>opens in-process demo providers with sample data</span>
+              </div>
+            </div>
+          </div>
+          <p class="mt-3 flex items-center justify-center gap-1.5 text-center font-mono text-[10px] text-faint">
+            <svg class="h-3 w-3" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+              <rect x="2.5" y="5.25" width="7" height="4.75" rx="1.25" stroke="currentColor" stroke-width="1" />
+              <path d="M4 5.25V4a2 2 0 0 1 4 0v1.25" stroke="currentColor" stroke-width="1" />
+            </svg>
+            Tagged releases use the optimized <span class="text-muted">dist</span> Cargo profile · ~80 MB Windows .exe
+          </p>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
