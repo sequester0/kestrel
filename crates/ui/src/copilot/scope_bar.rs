@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, StyledExt as _, h_flex, v_flex,
+    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, StyledExt as _, Theme, h_flex,
+    v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -40,6 +41,30 @@ pub fn endpoint_host(endpoint_url: &str) -> String {
     } else {
         host.trim().to_string()
     }
+}
+
+/// Compact emerald pill that keeps Copilot's read-only guarantee visible in the header.
+fn read_only_pill(theme: &Theme) -> AnyElement {
+    h_flex()
+        .id("copilot-read-only")
+        .test_support()
+        .debug_selector(|| "copilot-read-only".to_string())
+        .flex_shrink_0()
+        .items_center()
+        .gap(px(4.))
+        .h(px(20.))
+        .px(px(7.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(theme.success.opacity(0.32))
+        .bg(theme.success.opacity(0.12))
+        .font_family(theme.mono_font_family.clone())
+        .text_size(px(9.))
+        .font_semibold()
+        .text_color(theme.success)
+        .child(Icon::from(Lucide::Lock).xsmall().text_color(theme.success))
+        .child("READ-ONLY")
+        .into_any_element()
 }
 
 fn render_trigger(
@@ -374,6 +399,45 @@ pub(super) fn render(panel: &CopilotPanel, cx: &mut Context<CopilotPanel>) -> An
         .py_2()
         .border_b_1()
         .border_color(theme.border)
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .size(px(20.))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(theme.info.opacity(0.25))
+                                .bg(theme.info.opacity(0.12))
+                                .child(
+                                    Icon::from(Lucide::Sparkles).xsmall().text_color(theme.info),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(theme.foreground)
+                                .child("Kestrel Copilot"),
+                        ),
+                )
+                .child(read_only_pill(&theme)),
+        )
         .child(
             h_flex()
                 .w_full()

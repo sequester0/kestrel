@@ -1,12 +1,13 @@
 //! Compact tool-call trace with expandable evidence bodies.
 
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use super::CopilotPanel;
 use super::model::{ToolStepState, ToolStepView};
+use crate::icons::Lucide;
 
 /// Renders the tool trace of one assistant turn.
 pub(super) fn render(
@@ -35,8 +36,12 @@ pub(super) fn render(
                 .w_full()
                 .min_w_0()
                 .gap_1()
-                .px_1p5()
-                .py_1()
+                .px_2()
+                .py_1p5()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(theme.danger.opacity(0.35))
+                .bg(theme.danger.opacity(0.08))
                 .child(
                     h_flex()
                         .w_full()
@@ -57,6 +62,7 @@ pub(super) fn render(
                                 .min_w_0()
                                 .truncate()
                                 .text_xs()
+                                .font_medium()
                                 .text_color(theme.foreground)
                                 .child(step.label.clone()),
                         ),
@@ -85,14 +91,17 @@ pub(super) fn render(
             .min_w_0()
             .gap_1p5()
             .items_center()
-            .px_1p5()
+            .px_2()
             .py_1()
-            .rounded(theme.radius)
+            .rounded(px(8.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.secondary.opacity(0.35))
             .when(
                 matches!(step.state, ToolStepState::Finished { .. }),
                 |this| {
                     this.cursor_pointer()
-                        .hover(|this| this.bg(theme.list_hover))
+                        .hover(|this| this.bg(theme.list_hover).border_color(theme.border))
                 },
             )
             .on_click(cx.listener(move |panel, _, _, cx| {
@@ -109,13 +118,15 @@ pub(super) fn render(
                             .min_w_0()
                             .truncate()
                             .text_xs()
+                            .font_medium()
                             .text_color(theme.foreground)
                             .child(step.label.clone()),
                     )
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_xs()
+                            .font_family(theme.mono_font_family.clone())
+                            .text_size(px(10.))
                             .text_color(theme.muted_foreground)
                             .child("running…"),
                     );
@@ -125,38 +136,36 @@ pub(super) fn render(
                 elapsed_ms,
             } => {
                 row = row
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(theme.success)
-                            .child("✓"),
-                    )
+                    .child(Icon::from(Lucide::Check).xsmall().text_color(theme.success))
                     .child(
                         div()
                             .min_w_0()
                             .flex_1()
                             .truncate()
                             .text_xs()
+                            .font_medium()
                             .text_color(theme.foreground)
                             .child(step.label.clone()),
                     )
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_xs()
+                            .font_family(theme.mono_font_family.clone())
+                            .text_size(px(10.))
                             .text_color(theme.muted_foreground)
                             .child(format!("{elapsed_ms} ms")),
                     )
                     .child(
                         div()
                             .flex_shrink_0()
-                            .px_1()
-                            .rounded(theme.radius)
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded(px(4.))
                             .border_1()
                             .border_color(theme.border)
+                            .bg(theme.popover.opacity(0.6))
                             .font_family(theme.mono_font_family.clone())
-                            .text_xs()
+                            .text_size(px(10.))
                             .text_color(theme.muted_foreground)
                             .child(format!("[{}]", evidence.id)),
                     );

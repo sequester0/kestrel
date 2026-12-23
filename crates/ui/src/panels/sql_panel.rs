@@ -369,6 +369,18 @@ fn toolbar_divider(border: Hsla) -> Div {
     div().w(px(1.)).h(px(16.)).flex_shrink_0().bg(border)
 }
 
+/// Bottom accent line for the active result pane tab.
+fn active_tab_indicator(theme: &gpui_kit::component::Theme) -> Div {
+    div()
+        .absolute()
+        .left(px(6.))
+        .right(px(6.))
+        .bottom(px(1.))
+        .h(px(2.))
+        .rounded_full()
+        .bg(theme.primary)
+}
+
 fn truncate_reason(reason: &str, max_chars: usize) -> String {
     let first_line = reason.lines().next().unwrap_or(reason);
     let mut text: String = first_line.chars().take(max_chars).collect();
@@ -4365,39 +4377,51 @@ impl SqlPanel {
             "Export JSON"
         };
 
+        let run_control: AnyElement = if running {
+            Button::new("sql-cancel")
+                .danger()
+                .small()
+                .rounded(px(999.))
+                .h(px(26.))
+                .px(px(10.))
+                .debug_selector(|| "sql-cancel".to_string())
+                .icon(
+                    Icon::from(Lucide::Square)
+                        .xsmall()
+                        .text_color(theme.button_danger_foreground),
+                )
+                .label("Stop")
+                .tooltip("Cancel query (Esc)")
+                .accessibility_label("Cancel query")
+                .on_click(cx.listener(|this, _, _, cx| this.cancel_query(cx)))
+                .into_any_element()
+        } else {
+            Button::new("sql-run")
+                .primary()
+                .small()
+                .rounded(px(999.))
+                .h(px(26.))
+                .px(px(10.))
+                .debug_selector(|| "sql-run".to_string())
+                .icon(
+                    Icon::from(Lucide::Play)
+                        .xsmall()
+                        .text_color(theme.button_primary_foreground),
+                )
+                .label("Run")
+                .tooltip("Run query (Ctrl+Enter)")
+                .accessibility_label("Run query")
+                .disabled(!can_run)
+                .on_click(cx.listener(|this, _, window, cx| this.run_query(window, cx)))
+                .into_any_element()
+        };
+
         let left = h_flex()
             .min_w_0()
             .flex_shrink_0()
             .gap_1p5()
             .items_center()
-            .child(
-                Button::new("sql-run")
-                    .ghost()
-                    .small()
-                    .icon(Icon::from(Lucide::Play).small().text_color(if can_run {
-                        theme.success
-                    } else {
-                        theme.muted_foreground
-                    }))
-                    .tooltip("Run query (Ctrl+Enter)")
-                    .accessibility_label("Run query")
-                    .disabled(!can_run)
-                    .on_click(cx.listener(|this, _, window, cx| this.run_query(window, cx))),
-            )
-            .child(
-                Button::new("sql-cancel")
-                    .ghost()
-                    .small()
-                    .icon(Icon::from(Lucide::Square).small().text_color(if running {
-                        theme.danger
-                    } else {
-                        theme.muted_foreground.opacity(0.45)
-                    }))
-                    .tooltip("Cancel query (Esc)")
-                    .accessibility_label("Cancel query")
-                    .disabled(!running)
-                    .on_click(cx.listener(|this, _, _, cx| this.cancel_query(cx))),
-            )
+            .child(run_control)
             .child(self.render_explain_menu(can_run, cx))
             .child(self.render_execution_mode_menu(cx))
             .child(toolbar_divider(theme.border))
@@ -5179,6 +5203,16 @@ impl SqlPanel {
                 )
             })
             .collect();
+        let active_result_rows = if active_results {
+            active_result_id.and_then(|id| {
+                result_tabs
+                    .iter()
+                    .find(|(tab_id, ..)| *tab_id == id)
+                    .map(|(_, _, _, _, rows, _)| *rows)
+            })
+        } else {
+            None
+        };
 
         let mut strip = h_flex()
             .id("sql-result-tabs")
@@ -5194,19 +5228,23 @@ impl SqlPanel {
             .border_b_1()
             .border_color(theme.border);
 
-        let output_tab = h_flex()
+        let mut output_tab = h_flex()
             .id("sql-result-tab-output")
             .test_support()
             .debug_selector(|| "sql-result-tab-output".to_string())
+            .relative()
             .h(px(22.))
             .px_2()
             .items_center()
             .gap_1()
-            .rounded(theme.radius)
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme.transparent)
             .cursor_pointer()
             .text_xs()
             .when(active_output, |this| {
                 this.bg(theme.popover)
+                    .border_color(theme.border)
                     .text_color(theme.foreground)
                     .font_medium()
             })
@@ -5230,28 +5268,42 @@ impl SqlPanel {
             .when(output_count > 0, |this| {
                 this.child(
                     div()
-                        .px(px(4.))
-                        .rounded(theme.radius)
-                        .bg(theme.secondary.opacity(0.8))
+                        .h(px(15.))
+                        .px(px(5.))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.secondary.opacity(0.65))
+                        .font_family(theme.mono_font_family.clone())
+                        .text_size(px(10.))
                         .text_color(theme.muted_foreground)
+                        .flex()
+                        .items_center()
                         .child(output_count.to_string()),
                 )
             });
+        if active_output {
+            output_tab = output_tab.child(active_tab_indicator(&theme));
+        }
         strip = strip.child(output_tab);
 
         if result_tabs.is_empty() {
-            let results_tab = h_flex()
+            let mut results_tab = h_flex()
                 .id("sql-tab-results")
                 .test_support()
                 .debug_selector(|| "sql-tab-results".to_string())
+                .relative()
                 .h(px(22.))
                 .px_2()
                 .items_center()
-                .rounded(theme.radius)
+                .rounded(px(6.))
+                .border_1()
+                .border_color(theme.transparent)
                 .cursor_pointer()
                 .text_xs()
                 .when(active_results, |this| {
                     this.bg(theme.popover)
+                        .border_color(theme.border)
                         .text_color(theme.foreground)
                         .font_medium()
                 })
@@ -5263,6 +5315,9 @@ impl SqlPanel {
                     cx.notify();
                 }))
                 .child("Results");
+            if active_results {
+                results_tab = results_tab.child(active_tab_indicator(&theme));
+            }
             strip = strip.child(results_tab);
         } else {
             for (id, title, pinned, sql, rows, duration_ms) in result_tabs {
@@ -5338,16 +5393,24 @@ impl SqlPanel {
                         }
                         cx.notify();
                     }));
-                let tab_group = h_flex()
+                let mut tab_group = h_flex()
                     .id(format!("sql-tab-result-group-{id}"))
+                    .relative()
                     .h(px(22.))
                     .items_center()
                     .gap_0p5()
-                    .rounded(theme.radius)
-                    .when(active, |this| this.bg(theme.popover))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(theme.transparent)
                     .child(tab_button)
                     .child(pin_button)
                     .child(close_button);
+                if active {
+                    tab_group = tab_group
+                        .bg(theme.popover)
+                        .border_color(theme.border)
+                        .child(active_tab_indicator(&theme));
+                }
                 strip = strip.child(tab_group);
             }
         }
@@ -5391,19 +5454,23 @@ impl SqlPanel {
                         .xsmall()
                         .text_color(theme.muted_foreground),
                 );
-            let plan_tab = h_flex()
+            let mut plan_tab = h_flex()
                 .id("sql-tab-plan")
                 .test_support()
                 .debug_selector(|| "sql-tab-plan".to_string())
+                .relative()
                 .h(px(22.))
                 .px_2()
                 .items_center()
                 .gap_1()
-                .rounded(theme.radius)
+                .rounded(px(6.))
+                .border_1()
+                .border_color(theme.transparent)
                 .cursor_pointer()
                 .text_xs()
                 .when(active_plan, |this| {
                     this.bg(theme.popover)
+                        .border_color(theme.border)
                         .text_color(theme.foreground)
                         .font_medium()
                 })
@@ -5416,6 +5483,9 @@ impl SqlPanel {
                 .child(Icon::from(Lucide::Activity).xsmall())
                 .child("Plan")
                 .child(close_plan);
+            if active_plan {
+                plan_tab = plan_tab.child(active_tab_indicator(&theme));
+            }
             strip = strip.child(plan_tab).child(
                 Button::new("sql-explain-slow-query-ai")
                     .ghost()
@@ -5457,19 +5527,23 @@ impl SqlPanel {
                         .xsmall()
                         .text_color(theme.muted_foreground),
                 );
-            let info_tab = h_flex()
+            let mut info_tab = h_flex()
                 .id("sql-tab-info")
                 .test_support()
                 .debug_selector(|| "sql-tab-info".to_string())
+                .relative()
                 .h(px(22.))
                 .px_2()
                 .items_center()
                 .gap_1()
-                .rounded(theme.radius)
+                .rounded(px(6.))
+                .border_1()
+                .border_color(theme.transparent)
                 .cursor_pointer()
                 .text_xs()
                 .when(active_info, |this| {
                     this.bg(theme.popover)
+                        .border_color(theme.border)
                         .text_color(theme.foreground)
                         .font_medium()
                 })
@@ -5482,7 +5556,37 @@ impl SqlPanel {
                 .child(Icon::from(Lucide::Info).xsmall())
                 .child("Info")
                 .child(close_info);
+            if active_info {
+                info_tab = info_tab.child(active_tab_indicator(&theme));
+            }
             strip = strip.child(info_tab);
+        }
+
+        if let Some(rows) = active_result_rows {
+            let row_label = if rows == 1 {
+                "1 row".to_string()
+            } else {
+                format!("{rows} rows")
+            };
+            strip = strip.child(div().flex_1()).child(
+                div()
+                    .id("sql-result-row-count")
+                    .test_support()
+                    .debug_selector(|| "sql-result-row-count".to_string())
+                    .flex_shrink_0()
+                    .h(px(18.))
+                    .px(px(7.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary.opacity(0.55))
+                    .flex()
+                    .items_center()
+                    .font_family(theme.mono_font_family.clone())
+                    .text_size(px(10.))
+                    .text_color(theme.muted_foreground)
+                    .child(row_label),
+            );
         }
 
         strip.into_any_element()

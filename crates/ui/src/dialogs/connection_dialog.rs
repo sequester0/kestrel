@@ -6,13 +6,14 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::dialog::{DialogClose, DialogFooter, DialogId};
+use gpui_kit::component::dialog::{DialogClose, DialogId};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, WindowExt as _, h_flex,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _, h_flex,
     v_flex,
 };
 use gpui_kit::prelude::*;
@@ -26,7 +27,7 @@ use uuid::Uuid;
 
 use crate::connection_color;
 use crate::env_style;
-use crate::icons::service_brand_icon;
+use crate::icons::{Lucide, service_brand_icon};
 use crate::runtime;
 use crate::state::ProfilesModel;
 
@@ -1019,6 +1020,107 @@ fn section_label(label: &'static str, cx: &App) -> impl IntoElement {
         .child(label)
 }
 
+/// Service category subtitle shown under the connection dialog title.
+fn service_subtitle(kind: ServiceKind) -> &'static str {
+    match kind {
+        ServiceKind::Postgres => "PostgreSQL · Relational Database",
+        ServiceKind::Mssql => "MSSQL · Relational Database",
+        ServiceKind::MongoDb => "MongoDB · Document Store",
+        ServiceKind::Redis => "Redis · Key-Value Store",
+        ServiceKind::RabbitMq => "RabbitMQ · Message Broker",
+        ServiceKind::Minio => "MinIO · Object Storage",
+        ServiceKind::Kubernetes => "Kubernetes · Cluster & Terminal",
+        ServiceKind::Jenkins => "Jenkins · CI/CD Automation",
+    }
+}
+
+/// Islands-style card grouping related connection fields.
+fn section_card(title: &'static str, children: Vec<AnyElement>, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .gap_3()
+        .p_3()
+        .rounded(px(10.))
+        .bg(theme.secondary.opacity(0.45))
+        .border_1()
+        .border_color(theme.border.opacity(0.75))
+        .child(
+            div()
+                .text_xs()
+                .font_semibold()
+                .text_color(theme.muted_foreground)
+                .child(title),
+        )
+        .children(children)
+}
+
+/// Compact status pill shown next to `Test Connection` in the dialog footer.
+fn test_status_pill(state: &TestState, cx: &App) -> Option<AnyElement> {
+    let theme = cx.theme();
+    match state {
+        TestState::Idle => None,
+        TestState::Testing => Some(
+            h_flex()
+                .flex_none()
+                .items_center()
+                .gap_1()
+                .px(px(8.))
+                .py(px(3.))
+                .rounded(px(12.))
+                .bg(theme.muted.opacity(0.3))
+                .border_1()
+                .border_color(theme.border.opacity(0.75))
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(Spinner::new().xsmall())
+                .child("Testing the connection…")
+                .into_any_element(),
+        ),
+        TestState::Passed(message) => Some(
+            h_flex()
+                .min_w_0()
+                .max_w(px(220.))
+                .items_center()
+                .gap_1()
+                .px(px(8.))
+                .py(px(3.))
+                .rounded(px(12.))
+                .bg(theme.success.opacity(0.1))
+                .border_1()
+                .border_color(theme.success.opacity(0.35))
+                .text_xs()
+                .text_color(theme.success)
+                .child(Icon::from(Lucide::Check).xsmall().text_color(theme.success))
+                .child(div().min_w_0().truncate().child(message.clone()))
+                .into_any_element(),
+        ),
+        TestState::Failed(message) => Some(
+            h_flex()
+                .min_w_0()
+                .max_w(px(220.))
+                .items_center()
+                .gap_1()
+                .px(px(8.))
+                .py(px(3.))
+                .rounded(px(12.))
+                .bg(theme.danger.opacity(0.1))
+                .border_1()
+                .border_color(theme.danger.opacity(0.35))
+                .text_xs()
+                .text_color(theme.danger)
+                .child(
+                    Icon::from(Lucide::TriangleAlert)
+                        .xsmall()
+                        .text_color(theme.danger),
+                )
+                .child(div().min_w_0().truncate().child(message.clone()))
+                .into_any_element(),
+        ),
+    }
+}
+
 impl Render for ConnectionDialogView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
@@ -1028,32 +1130,43 @@ impl Render for ConnectionDialogView {
         let is_edit = self.form.is_edit;
         let auth_kind = self.form.auth_kind;
         let needs_confirmation = self.form.needs_write_confirmation();
-        let supports_test = self.providers.supports(kind);
         let prod = environment == Environment::Prod;
         let accent = env_style::accent_color(environment, cx);
         let host_text = self.inputs.host.read(cx).value().to_string();
         let mongo_uri_mode = kind == ServiceKind::MongoDb && mongo_uri::is_mongo_uri(&host_text);
 
-        let mut environment_row = h_flex().flex_wrap().gap_2();
+        let mut environment_row = h_flex().flex_wrap().items_center().gap_2();
         for environment in Environment::ALL {
+            let active = self.form.environment == environment;
+            let accent = env_style::accent_color(environment, cx);
             environment_row = environment_row.child(
                 Button::new(format!("environment-{}", env_style::tag_label(environment)))
                     .label(env_style::display_name(environment))
                     .small()
-                    .when(self.form.environment == environment, |this| this.primary())
-                    .when(self.form.environment != environment, |this| this.outline())
+                    .rounded(px(12.))
+                    .outline()
+                    .when(active, |this| {
+                        this.custom(
+                            ButtonCustomVariant::new(cx)
+                                .color(accent)
+                                .foreground(accent)
+                                .hover(accent.opacity(0.16))
+                                .active(accent.opacity(0.24)),
+                        )
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.select_environment(environment, cx);
                     })),
             );
         }
 
-        let mut auth_row = h_flex().flex_wrap().gap_2();
+        let mut auth_row = h_flex().flex_wrap().items_center().gap_2();
         for auth in kind.supported_auth() {
             auth_row = auth_row.child(
                 Button::new(format!("auth-{}", auth.label()))
                     .label(auth.label())
                     .small()
+                    .rounded(px(12.))
                     .when(auth_kind == *auth, |this| this.primary())
                     .when(auth_kind != *auth, |this| this.outline())
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1062,7 +1175,7 @@ impl Render for ConnectionDialogView {
             );
         }
 
-        let mut tls_row = h_flex().flex_wrap().gap_2();
+        let mut tls_row = h_flex().flex_wrap().items_center().gap_2();
         for tls in TlsMode::ALL {
             tls_row = tls_row.child(
                 Button::new(format!(
@@ -1071,6 +1184,7 @@ impl Render for ConnectionDialogView {
                 ))
                 .label(tls.label())
                 .small()
+                .rounded(px(12.))
                 .when(self.form.tls == tls, |this| this.primary())
                 .when(self.form.tls != tls, |this| this.outline())
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1117,23 +1231,28 @@ impl Render for ConnectionDialogView {
             });
 
         let auth_fields: AnyElement = match auth_kind {
-            AuthKind::Credentials => v_flex()
+            AuthKind::Credentials => h_flex()
                 .gap_3()
-                .child(labeled(
+                .items_start()
+                .w_full()
+                .min_w_0()
+                .child(div().flex_1().min_w_0().child(labeled(
                     "Username",
                     Input::new(&self.inputs.username).w_full(),
                     self.error_for(FormField::Username),
                     cx,
-                ))
-                .child(labeled(
+                )))
+                .child(div().flex_1().min_w_0().child(labeled(
                     "Password",
                     Input::new(&self.inputs.secret).w_full().mask_toggle(),
                     self.error_for(FormField::Secret),
                     cx,
-                ))
+                )))
                 .into_any_element(),
             AuthKind::ApiToken => v_flex()
                 .gap_3()
+                .w_full()
+                .min_w_0()
                 .child(labeled(
                     "Username (optional)",
                     Input::new(&self.inputs.username).w_full(),
@@ -1149,6 +1268,8 @@ impl Render for ConnectionDialogView {
                 .into_any_element(),
             AuthKind::Kubeconfig => v_flex()
                 .gap_3()
+                .w_full()
+                .min_w_0()
                 .child(labeled(
                     "Kubeconfig path (optional)",
                     Input::new(&self.inputs.kubeconfig_path).w_full(),
@@ -1169,21 +1290,9 @@ impl Render for ConnectionDialogView {
                 .into_any_element(),
         };
 
-        let test_message = match &self.test_state {
-            TestState::Idle => None,
-            TestState::Testing => Some(("Testing the connection…".to_string(), false)),
-            TestState::Passed(message) => Some((message.clone(), false)),
-            TestState::Failed(message) => Some((message.clone(), true)),
-        };
-
-        v_flex()
-            .id("connection-dialog")
-            .debug_selector(|| "connection-dialog".to_string())
-            .gap_3()
-            .p_1()
-            .when(prod, |this| this.border_t_4().border_color(accent))
-            .child(self.heading(cx))
-            .child(
+        let general_card = section_card(
+            "GENERAL",
+            vec![
                 h_flex()
                     .gap_3()
                     .items_start()
@@ -1200,31 +1309,42 @@ impl Render for ConnectionDialogView {
                         self.color_picker(cx),
                         None,
                         cx,
-                    ))),
-            )
-            .child(
+                    )))
+                    .into_any_element(),
                 v_flex()
                     .gap_1()
+                    .w_full()
+                    .min_w_0()
                     .child(section_label("Environment", cx))
-                    .child(environment_row),
-            )
-            .child(
-                h_flex()
-                    .gap_3()
-                    .items_start()
-                    .child(div().flex_1().min_w_0().child(labeled(
-                        if kind == ServiceKind::Kubernetes {
-                            "API server URL"
-                        } else {
-                            "Host"
-                        },
-                        Input::new(&self.inputs.host).w_full(),
-                        self.error_for(FormField::Host),
-                        cx,
-                    )))
-                    .when(kind != ServiceKind::Kubernetes, |this| {
-                        this.child(
-                            div().w(px(120.)).child(labeled(
+                    .child(environment_row)
+                    .into_any_element(),
+            ],
+            cx,
+        );
+
+        let mut server_children = vec![
+            h_flex()
+                .gap_3()
+                .items_start()
+                .w_full()
+                .min_w_0()
+                .child(div().flex_1().min_w_0().child(labeled(
+                    if kind == ServiceKind::Kubernetes {
+                        "API server URL"
+                    } else {
+                        "Host"
+                    },
+                    Input::new(&self.inputs.host).w_full(),
+                    self.error_for(FormField::Host),
+                    cx,
+                )))
+                .when(kind != ServiceKind::Kubernetes, |this| {
+                    this.child(
+                        div()
+                            .w(px(120.))
+                            .flex_shrink_0()
+                            .when(mongo_uri_mode, |this| this.opacity(0.55))
+                            .child(labeled(
                                 "Port",
                                 Input::new(&self.inputs.port)
                                     .w_full()
@@ -1232,71 +1352,108 @@ impl Render for ConnectionDialogView {
                                 self.error_for(FormField::Port),
                                 cx,
                             )),
-                        )
-                    }),
-            )
-            .when(kind == ServiceKind::Kubernetes, |this| {
-                this.child(labeled(
+                    )
+                })
+                .into_any_element(),
+        ];
+
+        match kind {
+            ServiceKind::Kubernetes => server_children.push(
+                labeled(
                     "Default Namespace",
                     Input::new(&self.inputs.database).w_full(),
                     None,
                     cx,
-                ))
-            })
-            .when(
-                matches!(
-                    kind,
-                    ServiceKind::Postgres | ServiceKind::Mssql | ServiceKind::MongoDb
-                ),
-                |this| {
-                    this.child(labeled(
+                )
+                .into_any_element(),
+            ),
+            ServiceKind::MongoDb => server_children.push(
+                h_flex()
+                    .gap_3()
+                    .items_start()
+                    .w_full()
+                    .min_w_0()
+                    .child(div().flex_1().min_w_0().child(labeled(
                         "Database (optional)",
                         Input::new(&self.inputs.database).w_full(),
                         None,
                         cx,
-                    ))
-                },
-            )
-            .when(kind == ServiceKind::MongoDb, |this| {
-                this.child(labeled(
-                    "Auth source (optional)",
-                    Input::new(&self.inputs.auth_source).w_full(),
+                    )))
+                    .child(div().flex_1().min_w_0().child(labeled(
+                        "Auth source (optional)",
+                        Input::new(&self.inputs.auth_source).w_full(),
+                        None,
+                        cx,
+                    )))
+                    .into_any_element(),
+            ),
+            ServiceKind::Postgres | ServiceKind::Mssql => server_children.push(
+                labeled(
+                    "Database (optional)",
+                    Input::new(&self.inputs.database).w_full(),
                     None,
                     cx,
-                ))
-            })
-            .when(kind.supports_tls_mode(), |this| {
-                let tls_hint = if kind == ServiceKind::MongoDb {
-                    "Prefer uses verified TLS for mongodb+srv:// URIs and plaintext for plain \
-                     hosts. Require encrypts the connection; Verify Full also checks the \
-                     certificate chain and host name."
-                } else {
-                    "Require encrypts the connection; Verify Full also checks the \
-                     certificate chain and host name."
-                };
-                this.child(
-                    v_flex()
-                        .gap_1()
-                        .child(section_label("TLS Mode", cx))
-                        .child(tls_row)
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(tls_hint),
-                        ),
                 )
-            })
-            .child(
+                .into_any_element(),
+            ),
+            _ => {}
+        }
+
+        if kind.supports_tls_mode() {
+            let tls_hint = if kind == ServiceKind::MongoDb {
+                "Prefer uses verified TLS for mongodb+srv:// URIs and plaintext for plain \
+                 hosts. Require encrypts the connection; Verify Full also checks the \
+                 certificate chain and host name."
+            } else {
+                "Require encrypts the connection; Verify Full also checks the \
+                 certificate chain and host name."
+            };
+            server_children.push(
                 v_flex()
                     .gap_1()
-                    .child(section_label("Authentication", cx))
-                    .child(auth_row)
-                    .child(auth_fields),
-            )
+                    .w_full()
+                    .min_w_0()
+                    .child(section_label("TLS Mode", cx))
+                    .child(tls_row)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(tls_hint),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let server_card = section_card("SERVER & SECURITY", server_children, cx);
+
+        let safety_row = v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_1()
+            .p_3()
+            .rounded(px(8.))
+            .bg(if read_only {
+                theme.success.opacity(0.07)
+            } else {
+                theme.secondary.opacity(0.5)
+            })
+            .border_1()
+            .border_color(if read_only {
+                theme.success.opacity(0.35)
+            } else {
+                theme.border.opacity(0.75)
+            })
             .child(
-                v_flex()
+                h_flex()
                     .gap_2()
+                    .items_center()
+                    .w_full()
+                    .min_w_0()
+                    .child(Icon::from(Lucide::Lock).small().text_color(if read_only {
+                        theme.success
+                    } else {
+                        theme.muted_foreground
+                    }))
                     .child(
                         Checkbox::new("connection-read-only")
                             .checked(read_only)
@@ -1306,145 +1463,127 @@ impl Render for ConnectionDialogView {
                                 this.clear_field_error(FormField::Confirmation, cx);
                                 cx.notify();
                             })),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child("Write operations are blocked on read-only connections."),
-                    )
-                    .when(needs_confirmation, |this| {
-                        this.child(
-                            v_flex()
-                                .gap_1()
-                                .p_3()
-                                .rounded(theme.radius)
-                                .bg(theme.danger.opacity(0.08))
-                                .border_1()
-                                .border_color(theme.danger)
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_semibold()
-                                        .text_color(theme.danger)
-                                        .child("Writes are enabled on a production connection."),
-                                )
-                                .child(
-                                    Checkbox::new("connection-prod-confirm")
-                                        .checked(self.form.write_confirmation)
-                                        .label(
-                                            env_style::write_confirmation_label(environment)
-                                                .unwrap_or("I understand writes affect production"),
-                                        )
-                                        .on_change(cx.listener(|this, checked, _, cx| {
-                                            this.form.write_confirmation = *checked;
-                                            this.clear_field_error(FormField::Confirmation, cx);
-                                            cx.notify();
-                                        })),
-                                )
-                                .when_some(
-                                    self.error_for(FormField::Confirmation),
-                                    |this, error| {
-                                        this.child(
-                                            div().text_xs().text_color(theme.danger).child(error),
-                                        )
-                                    },
-                                ),
-                        )
-                    }),
+                    ),
             )
             .child(
+                div()
+                    .pl(px(24.))
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("Write operations are blocked on read-only connections."),
+            )
+            .into_any_element();
+
+        let mut auth_children =
+            vec![
                 v_flex()
                     .gap_2()
                     .w_full()
                     .min_w_0()
+                    .child(section_label("Authentication", cx))
+                    .child(auth_row)
+                    .child(auth_fields)
+                    .when(is_edit, |this| {
+                        this.child(div().text_xs().text_color(theme.muted_foreground).child(
+                            "Leave the password/token field empty to keep the stored secret.",
+                        ))
+                    })
+                    .into_any_element(),
+                safety_row,
+            ];
+        if needs_confirmation {
+            auth_children.push(
+                v_flex()
+                    .gap_1()
+                    .p_3()
+                    .rounded(px(8.))
+                    .bg(theme.danger.opacity(0.08))
+                    .border_1()
+                    .border_color(theme.danger)
                     .child(
-                        h_flex()
-                            .gap_3()
-                            .items_center()
-                            .w_full()
-                            .min_w_0()
-                            .child(
-                                Button::new("connection-test")
-                                    .small()
-                                    .label("Test Connection")
-                                    .disabled(!supports_test)
-                                    .tooltip(if supports_test {
-                                        "Verify the connection with the selected provider"
-                                    } else {
-                                        "No provider is registered for this service kind yet"
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.test_connection(window, cx);
-                                    })),
-                            )
-                            .when(!supports_test, |this| {
-                                this.child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(format!(
-                                            "{} provider arrives in a later phase.",
-                                            kind.label()
-                                        )),
-                                )
-                            }),
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(theme.danger)
+                            .child("Writes are enabled on a production connection."),
                     )
-                    .when_some(test_message, |this, (message, is_error)| {
-                        let (color, background) = if is_error {
-                            (theme.danger, theme.danger.opacity(0.1))
-                        } else {
-                            (theme.success, theme.success.opacity(0.1))
-                        };
-                        this.child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .p_2()
-                                .rounded(theme.radius)
-                                .bg(background)
-                                .text_xs()
-                                .text_color(color)
-                                .child(message),
-                        )
-                    }),
-            )
+                    .child(
+                        Checkbox::new("connection-prod-confirm")
+                            .checked(self.form.write_confirmation)
+                            .label(
+                                env_style::write_confirmation_label(environment)
+                                    .unwrap_or("I understand writes affect production"),
+                            )
+                            .on_change(cx.listener(|this, checked, _, cx| {
+                                this.form.write_confirmation = *checked;
+                                this.clear_field_error(FormField::Confirmation, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .when_some(self.error_for(FormField::Confirmation), |this, error| {
+                        this.child(div().text_xs().text_color(theme.danger).child(error))
+                    })
+                    .into_any_element(),
+            );
+        }
+        let auth_card = section_card("AUTHENTICATION & SAFETY", auth_children, cx);
+
+        v_flex()
+            .id("connection-dialog")
+            .debug_selector(|| "connection-dialog".to_string())
+            .gap_3()
+            .p_1()
+            .when(prod, |this| this.border_t_4().border_color(accent))
+            .child(self.heading(cx))
             .when_some(self.save_error.clone(), |this, error| {
                 this.child(
                     div()
                         .w_full()
                         .min_w_0()
                         .p_3()
-                        .rounded(theme.radius)
+                        .rounded(px(8.))
                         .bg(theme.danger.opacity(0.1))
+                        .border_1()
+                        .border_color(theme.danger.opacity(0.35))
                         .text_sm()
                         .text_color(theme.danger)
                         .child(error),
                 )
             })
-            .when(is_edit, |this| {
-                this.child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child("Leave the password/token field empty to keep the stored secret."),
-                )
-            })
+            .child(general_card)
+            .child(server_card)
+            .child(auth_card)
     }
 }
 
-/// Dialog header with the service icon and concrete dialog name.
-fn dialog_heading(kind: ServiceKind, is_edit: bool) -> impl IntoElement {
+/// Dialog header with the service icon, concrete dialog name and service category.
+fn dialog_heading(kind: ServiceKind, is_edit: bool, cx: &App) -> impl IntoElement + 'static {
     let action = if is_edit { "Edit" } else { "New" };
     let selector = format!("connection-dialog-title-{}", kind.label().to_lowercase());
+    let theme = cx.theme();
     h_flex()
-        .gap_2()
+        .gap_3()
         .items_center()
         .debug_selector(move || selector.clone())
-        .child(service_brand_icon(kind, px(20.)))
-        .child(format!("{action} {} Connection", kind.label()))
+        .child(service_brand_icon(kind, px(22.)))
+        .child(
+            v_flex()
+                .min_w_0()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_lg()
+                        .font_semibold()
+                        .child(format!("{action} {} Connection", kind.label())),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_medium()
+                        .text_color(theme.muted_foreground)
+                        .child(service_subtitle(kind)),
+                ),
+        )
 }
 
 /// Opens the edit dialog for an existing connection profile.
@@ -1483,16 +1622,58 @@ fn open_connection_dialog_inner(
     let view = cx.new(|cx| ConnectionDialogView::new(profile, initial_kind, profiles, window, cx));
     let dialog_view = view.clone();
 
-    let dialog_id = window.open_dialog(cx, move |dialog, _window, cx| {
-        let save_view = dialog_view.clone();
-        let saving = save_view.read(cx).saving;
-        dialog
-            .title(dialog_heading(kind, is_edit))
-            .w(px(760.))
-            .child(dialog_view.clone())
-            .footer(
-                DialogFooter::new()
-                    .child(DialogClose::new().trigger(|button| button.label("Cancel")))
+    let dialog_id =
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let save_view = dialog_view.clone();
+            let test_view = dialog_view.clone();
+            let (saving, supports_test, kind_label, test_state) = {
+                let state = save_view.read(cx);
+                (
+                    state.saving,
+                    state.providers.supports(state.form.kind),
+                    state.form.kind.label(),
+                    state.test_state.clone(),
+                )
+            };
+            let testing = matches!(test_state, TestState::Testing);
+            let theme = cx.theme().clone();
+
+            let mut left = h_flex().flex_1().min_w_0().items_center().gap_2().child(
+                Button::new("connection-test")
+                    .small()
+                    .label("Test Connection")
+                    .loading(testing)
+                    .disabled(!supports_test)
+                    .tooltip(if supports_test {
+                        "Verify the connection with the selected provider"
+                    } else {
+                        "No provider is registered for this service kind yet"
+                    })
+                    .on_click(move |_, window, cx| {
+                        test_view.update(cx, |this, cx| this.test_connection(window, cx));
+                    }),
+            );
+            if !supports_test {
+                left = left.child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(format!("{kind_label} provider arrives in a later phase.")),
+                );
+            } else if let Some(pill) = test_status_pill(&test_state, cx) {
+                left = left.child(pill);
+            }
+
+            let right =
+                h_flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .child(div().w(px(84.)).h(px(32.)).flex_none().child(
+                        DialogClose::new().trigger(|button| button.label("Cancel").w_full()),
+                    ))
                     .child(
                         Button::new("connection-save")
                             .primary()
@@ -1502,9 +1683,23 @@ fn open_connection_dialog_inner(
                             .on_click(move |_, window, cx| {
                                 save_view.update(cx, |this, cx| this.save(window, cx));
                             }),
-                    ),
-            )
-    });
+                    );
+
+            dialog
+                .title(dialog_heading(kind, is_edit, cx))
+                .w(px(580.))
+                .child(dialog_view.clone())
+                .footer(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .child(left)
+                        .child(right),
+                )
+        });
 
     view.update(cx, |this, _| this.dialog_id = Some(dialog_id));
 }

@@ -35,6 +35,15 @@ use crate::motion::status_dot;
 /// One command a row can run against the explorer.
 type RowAction = Rc<dyn Fn(&mut ObjectExplorer, &mut Window, &mut Context<ObjectExplorer>)>;
 
+/// Fixed height shared by every explorer row so the virtualised list stays uniform.
+const ROW_HEIGHT: Pixels = px(28.);
+
+/// Side of the rounded container that centres a connection's service brand mark.
+const CONNECTION_ICON_BOX: Pixels = px(22.);
+
+/// Size of the full-colour service brand mark on a connection row.
+const CONNECTION_ICON_SIZE: Pixels = px(18.);
+
 /// Formats an estimated row count with compact K/M/B/T suffixes.
 fn format_row_count(count: u64) -> String {
     if count < 1_000 {
@@ -409,6 +418,7 @@ pub(super) fn explorer_row(
             _ => String::new(),
         });
 
+    let is_connection_row = matches!(row.kind, NodeKind::Connection { .. });
     let mut element = h_flex()
         .id(row.id.0.clone())
         .debug_selector({
@@ -423,7 +433,7 @@ pub(super) fn explorer_row(
         .group(group.clone())
         .relative()
         .w_full()
-        .h(px(24.))
+        .h(ROW_HEIGHT)
         .pl(px(6. + 12. * row.depth as f32))
         .pr(px(4.))
         .gap_1p5()
@@ -440,18 +450,27 @@ pub(super) fn explorer_row(
             this.hover(|this| this.bg(theme.list_hover))
         });
 
-    if selected && focused {
+    if selected && (focused || is_connection_row) {
+        let accent = match &row.kind {
+            NodeKind::Connection { profile, .. } => profile
+                .color
+                .map(|color| connection_color::accent(color, theme.is_dark()))
+                .unwrap_or(theme.primary),
+            _ => theme.primary,
+        };
+        let thickness = if is_connection_row { px(2.5) } else { px(2.) };
         element = element.child(
             div()
                 .absolute()
                 .left_0()
-                .top_0()
-                .bottom_0()
-                .w(px(2.))
-                .bg(theme.primary),
+                .top(px(3.))
+                .bottom(px(3.))
+                .w(thickness)
+                .rounded(px(1.25))
+                .bg(accent),
         );
     }
-    if prod {
+    if prod && !(selected && is_connection_row) {
         element = element.child(
             div()
                 .absolute()
@@ -504,16 +523,19 @@ pub(super) fn explorer_row(
                 .child(
                     div()
                         .relative()
-                        .size(px(15.))
+                        .size(CONNECTION_ICON_BOX)
+                        .flex()
                         .flex_shrink_0()
-                        .child(service_brand_icon(profile.kind, px(15.)))
+                        .items_center()
+                        .justify_center()
+                        .child(service_brand_icon(profile.kind, CONNECTION_ICON_SIZE))
                         .when(matches!(status, ConnectionStatus::Ready), |this| {
                             this.child(
                                 div()
                                     .absolute()
-                                    .right(px(-1.))
-                                    .bottom(px(-1.))
-                                    .size(px(6.))
+                                    .right(px(-2.))
+                                    .bottom(px(-2.))
+                                    .size(px(7.))
                                     .rounded_full()
                                     .bg(theme.success)
                                     .border_1()
@@ -527,9 +549,25 @@ pub(super) fn explorer_row(
                 .when_some(profile.color, |this, color| {
                     this.child(connection_color::swatch(color, theme.is_dark()))
                 })
-                .child(label_text(row, LabelStyle::Normal, &theme))
+                .child(label_text(row, LabelStyle::Medium, &theme))
                 .when_some(row.badge.clone(), |this, badge| {
-                    this.child(Tag::secondary().small().child(badge))
+                    this.child(
+                        div()
+                            .flex_shrink_0()
+                            .h(px(16.))
+                            .px(px(5.))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.secondary.opacity(0.65))
+                            .flex()
+                            .items_center()
+                            .font_family(theme.mono_font_family.clone())
+                            .text_size(px(10.))
+                            .font_semibold()
+                            .text_color(theme.muted_foreground)
+                            .child(badge),
+                    )
                 })
                 .when_some(status_color, |this, color| this.child(status_dot(color)));
             if let Some(actions) = hover_actions(row, &group, selected, &theme, entity, read_only) {
@@ -1127,8 +1165,10 @@ fn label_text(row: &ExplorerRow, style: LabelStyle, theme: &Theme) -> AnyElement
         return div().into_any_element();
     };
     let mut container = div().flex_1().min_w_0().truncate();
-    if style == LabelStyle::Strong {
-        container = container.font_semibold();
+    match style {
+        LabelStyle::Strong => container = container.font_semibold(),
+        LabelStyle::Medium => container = container.font_medium(),
+        LabelStyle::Normal | LabelStyle::Muted => {}
     }
     if style == LabelStyle::Muted {
         container = container.text_color(theme.muted_foreground);
@@ -1158,6 +1198,8 @@ fn label_text(row: &ExplorerRow, style: LabelStyle, theme: &Theme) -> AnyElement
 enum LabelStyle {
     /// Regular sidebar foreground.
     Normal,
+    /// Medium weight, used for top-level connection labels.
+    Medium,
     /// Slightly heavier, used for the database the connection opens on.
     Strong,
     /// Dimmed, used for disabled triggers.

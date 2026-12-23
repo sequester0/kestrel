@@ -41,15 +41,16 @@ use crate::copilot::{CopilotEvent, CopilotPanel};
 use crate::dialogs;
 use crate::env_style;
 use crate::explorer::{ExplorerEvent, ObjectExplorer};
-use crate::icons::{Lucide, brand};
+use crate::icons::{Lucide, brand, service_brand_icon};
 use crate::islands;
+use crate::motion::fade_slide_in;
 use crate::panels::sql_panel::{SqlPanel, SqlResultIslandView};
 use crate::panels::{
     BucketPanel, BucketPanelEvent, CiCdPanel, CiCdPanelEvent, ConnectionPanel,
     ConnectionPanelEvent, DiagramPanel, DiagramPanelEvent, K8sTerminalEvent, K8sTerminalPanel,
     KvPanel, KvPanelEvent, LogPanel, LogPanelEvent, LogSource, MongoPanel, MongoPanelEvent,
     QueuePanel, QueuePanelEvent, ResourcePanel, ResourcePanelEvent, SqlPanelEvent,
-    TerminalServices, WelcomePanel,
+    TerminalServices,
 };
 use crate::runtime;
 use crate::service_menu;
@@ -512,7 +513,6 @@ pub struct WorkspaceView {
     connections: Entity<ConnectionManager>,
     explorer: Entity<ObjectExplorer>,
     status_bar: Entity<StatusBarView>,
-    welcome: Entity<WelcomePanel>,
     dock_area: Entity<DockArea>,
     /// Open SQL consoles with per-connection ordinals and MRU ordering.
     consoles: ConsoleRegistry<ConsoleTab>,
@@ -590,13 +590,12 @@ impl WorkspaceView {
         let explorer =
             cx.new(|cx| ObjectExplorer::new(profiles.clone(), connections.clone(), window, cx));
         let status_bar = cx.new(|cx| StatusBarView::new(profiles.clone(), cx));
-        let welcome = cx.new(WelcomePanel::new);
         let sidebar_state = cx.new(|_| ResizableState::default());
         let copilot =
             cx.new(|cx| CopilotPanel::new(profiles.clone(), connections.clone(), window, cx));
         let copilot_state = cx.new(|_| ResizableState::default());
 
-        // The welcome panel lives outside the dock: the center shows it while the dock is empty,
+        // The welcome view lives outside the dock: the center shows it while the dock is empty,
         // and the first real tab replaces it without making "Welcome" a closable tab.
         let workspace = cx.weak_entity();
         let on_close: crate::dock_skin::CloseTab = Rc::new(
@@ -736,7 +735,6 @@ impl WorkspaceView {
             connections,
             explorer,
             status_bar,
-            welcome,
             dock_area,
             consoles: ConsoleRegistry::new(),
             connection_panels: HashMap::new(),
@@ -1338,13 +1336,180 @@ impl WorkspaceView {
         }
     }
 
-    /// Shows `welcome` while the center dock holds no visible panel, otherwise the dock itself.
-    fn render_center(&self, cx: &App) -> AnyElement {
+    /// Shows the welcome view while the center dock holds no visible panel, otherwise the dock.
+    fn render_center(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.dock_area.read(cx).is_empty(DockPlacement::Center, cx) {
-            self.welcome.clone().into_any_element()
+            self.render_welcome(cx)
         } else {
             self.dock_area.clone().into_any_element()
         }
+    }
+
+    /// First-run center view: product hero, starting actions and keyboard shortcuts.
+    fn render_welcome(&self, cx: &mut Context<Self>) -> AnyElement {
+        const SHORTCUTS: [(&str, &str); 7] = [
+            ("New connection", "Ctrl+N"),
+            ("New query console", "Ctrl+Shift+Q"),
+            ("Run query", "Ctrl+Enter"),
+            ("Cancel query", "Esc"),
+            ("Expand snippet", "Tab"),
+            ("Completions", "Ctrl+Space"),
+            ("Toggle theme", "Ctrl+Shift+T"),
+        ];
+        const BRAND_STRIP: [ServiceKind; 8] = [
+            ServiceKind::Postgres,
+            ServiceKind::Mssql,
+            ServiceKind::MongoDb,
+            ServiceKind::Redis,
+            ServiceKind::RabbitMq,
+            ServiceKind::Kubernetes,
+            ServiceKind::Minio,
+            ServiceKind::Jenkins,
+        ];
+
+        let theme = cx.theme().clone();
+
+        let brand_strip = h_flex()
+            .items_center()
+            .justify_center()
+            .gap(px(10.))
+            .children(
+                BRAND_STRIP
+                    .into_iter()
+                    .map(|kind| service_brand_icon(kind, px(16.))),
+            );
+
+        let hero = v_flex()
+            .items_center()
+            .gap_2()
+            .child(img(brand::LOGO_PATH).size(px(40.)).flex_shrink_0())
+            .child(div().text_2xl().font_semibold().child("Kestrel"))
+            .child(
+                div()
+                    .text_sm()
+                    .text_center()
+                    .text_color(theme.muted_foreground)
+                    .child("Native workspace for databases, queues, Kubernetes, and CI/CD."),
+            )
+            .child(brand_strip);
+
+        let get_started = v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap_3()
+            .p_5()
+            .rounded(px(10.))
+            .bg(theme.secondary)
+            .border_1()
+            .border_color(theme.border)
+            .debug_selector(|| "welcome-get-started".to_string())
+            .child(div().text_sm().font_semibold().child("Get started"))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("Open a saved connection from the sidebar, or add a new one."),
+            )
+            .child(
+                Button::new("welcome-new-connection")
+                    .debug_selector(|| "welcome-new-connection".to_string())
+                    .primary()
+                    .icon(IconName::Plus)
+                    .label("New Connection")
+                    .w_full()
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(NewConnection), cx);
+                    }),
+            )
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new("welcome-import-datagrip")
+                            .debug_selector(|| "welcome-import-datagrip".to_string())
+                            .small()
+                            .outline()
+                            .label("Import from DataGrip")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_datagrip_import_dialog(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("welcome-import-dbeaver")
+                            .debug_selector(|| "welcome-import-dbeaver".to_string())
+                            .small()
+                            .outline()
+                            .label("Import from DBeaver")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_dbeaver_import_dialog(window, cx);
+                            })),
+                    ),
+            );
+
+        let mut shortcuts = v_flex().w_full().min_w_0().gap_2();
+        for (label, keys) in SHORTCUTS {
+            shortcuts = shortcuts.child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_4()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(5.))
+                            .bg(theme.background)
+                            .border_1()
+                            .border_color(theme.border)
+                            .text_xs()
+                            .font_family(theme.mono_font_family.clone())
+                            .text_color(theme.foreground)
+                            .child(keys),
+                    ),
+            );
+        }
+
+        let keyboard = v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap_3()
+            .p_5()
+            .rounded(px(10.))
+            .bg(theme.secondary)
+            .border_1()
+            .border_color(theme.border)
+            .debug_selector(|| "welcome-shortcuts".to_string())
+            .child(div().text_sm().font_semibold().child("Keyboard Shortcuts"))
+            .child(shortcuts);
+
+        let content = v_flex().w_full().max_w(px(680.)).gap_6().child(hero).child(
+            h_flex()
+                .w_full()
+                .items_start()
+                .gap_4()
+                .child(get_started)
+                .child(keyboard),
+        );
+
+        v_flex()
+            .id("welcome-panel")
+            .debug_selector(|| "welcome-panel".to_string())
+            .size_full()
+            .overflow_y_scroll()
+            .items_center()
+            .justify_center()
+            .p_8()
+            .child(fade_slide_in("welcome-hero", content))
+            .into_any_element()
     }
 
     /// Renders the center column: a single full-height island, or for an active SQL console an

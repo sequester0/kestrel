@@ -114,9 +114,18 @@ pub(super) fn render_turn(
                     .max_w(relative(0.88))
                     .min_w_0()
                     .overflow_hidden()
-                    .p_2()
-                    .rounded(theme.radius)
-                    .bg(theme.primary.opacity(0.14))
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(
+                        theme
+                            .primary
+                            .opacity(if theme.is_dark() { 0.20 } else { 0.14 }),
+                    )
+                    .bg(theme
+                        .primary
+                        .opacity(if theme.is_dark() { 0.10 } else { 0.07 }))
                     .text_sm()
                     .text_color(theme.foreground)
                     .child(text.clone()),
