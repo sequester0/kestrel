@@ -5098,11 +5098,6 @@ impl WorkspaceView {
 
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let theme_icon = if theme.is_dark() {
-            IconName::Sun
-        } else {
-            IconName::Moon
-        };
         let active_theme_id = theme::active_theme_id(cx);
         let all_themes = theme::list_themes();
         let builtin_themes: Vec<_> = all_themes
@@ -5163,7 +5158,7 @@ impl WorkspaceView {
                         Button::new("titlebar-toggle-theme")
                             .small()
                             .ghost()
-                            .icon(theme_icon)
+                            .icon(Icon::from(Lucide::Contrast))
                             .accessibility_label("Theme")
                             .tooltip("Switch theme (Ctrl+Shift+T)")
                             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {

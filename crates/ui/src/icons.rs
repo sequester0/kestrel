@@ -22,6 +22,7 @@ gpui_kit::assets::icon_assets!(
         Boxes,
         Clock,
         Columns3,
+        Contrast,
         Copy,
         Database,
         Download,
