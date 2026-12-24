@@ -27,83 +27,112 @@ const pillars = [
 ];
 const benchmarks = [
   {
-    scenario: 'Idle (no open connections)',
-    kestrelMb: '63.3 MB',
+    scenario: 'Idle',
+    detail: 'No open connections or query tabs',
+    ratio: '19.6x less',
+    kestrelMb: '63.3',
     kestrelPct: 5.1,
-    datagripMb: '1,240.5 MB',
+    datagripMb: '1,240.5',
     datagripPct: 88.9,
   },
   {
-    scenario: 'Active (connections & tabs open)',
-    kestrelMb: '103.0 MB',
+    scenario: 'Active workspace',
+    detail: 'Multiple connections and tabs open',
+    ratio: '13.5x less',
+    kestrelMb: '103.0',
     kestrelPct: 7.4,
-    datagripMb: '1,395.8 MB',
+    datagripMb: '1,395.8',
     datagripPct: 100,
   },
 ];
 ---
 
 <section id="performance" class="scroll-mt-20 pt-28 sm:pt-40">
-  <div class="site-container grid items-start gap-x-12 gap-y-12 lg:grid-cols-12">
-    <div class="min-w-0 lg:col-span-5">
+  <div class="site-container">
+    <div class="max-w-[44rem]">
       <h2 class="section-title text-ink">Built in Rust. Rendered on the GPU.</h2>
-      <p class="mt-5 max-w-[32rem] text-pretty text-base leading-relaxed text-muted">
+      <p class="mt-5 text-pretty text-base leading-relaxed text-muted">
         Kestrel compiles to a single native binary with GPUI instead of bundling Electron and
         Chromium or shipping a JVM. The interface, providers, and Copilot share one process.
       </p>
+      <p class="mt-4 font-mono text-xs text-faint">
+        rustc + LLVM <span class="mx-1.5 opacity-50">·</span> GPUI
+        <span class="mx-1.5 opacity-50">·</span> rustls + ring
+        <span class="mx-1.5 opacity-50">·</span> Windows 11 Task Manager
+      </p>
+    </div>
 
-      <div class="mt-8 border-t border-hairline pt-5">
-        <div class="flex items-baseline justify-between gap-4">
-          <p class="font-mono text-[11px] font-semibold uppercase tracking-[0.12em] text-faint">
-            Memory footprint
-          </p>
-          <p class="font-mono text-[11px] text-faint">Windows 11 Task Manager</p>
+    <div class="mt-10 overflow-hidden rounded-2xl border border-hairline bg-island">
+      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-hairline px-5 py-3.5 sm:px-6">
+        <span class="font-mono text-xs text-muted">Memory footprint in MB</span>
+        <span class="font-mono text-[11px] uppercase tracking-[0.1em] text-faint">
+          Lower is better
+        </span>
+      </div>
+
+      <div class="hidden grid-cols-12 items-center gap-6 border-b border-hairline px-6 py-3 font-mono text-[11px] uppercase tracking-[0.1em] text-faint sm:grid">
+        <div class="col-span-4">Scenario</div>
+        <div class="col-span-4 flex items-center gap-2 text-ink">
+          <span class="h-1.5 w-1.5 rounded-full bg-[#38BDF8]" aria-hidden="true" />
+          <span>Kestrel</span>
         </div>
+        <div class="col-span-4 flex items-center gap-2 text-muted">
+          <span class="h-1.5 w-1.5 rounded-full bg-[#A78BFA]" aria-hidden="true" />
+          <span>DataGrip</span>
+        </div>
+      </div>
 
-        <div class="mt-4 space-y-5">
-          {
-            benchmarks.map((item) => (
-              <div>
-                <p class="text-xs font-medium text-muted">{item.scenario}</p>
-                <div class="mt-2 space-y-2">
-                  <div>
-                    <div class="flex items-baseline justify-between font-mono text-xs">
-                      <span class="font-semibold text-ink">Kestrel</span>
-                      <span class="font-semibold text-ink">{item.kestrelMb}</span>
-                    </div>
-                    <div class="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-surface-2">
-                      <div
-                        class="h-full rounded-full bg-[#38BDF8]"
-                        style={`width: ${item.kestrelPct}%`}
-                      />
-                    </div>
-                  </div>
-                  <div>
-                    <div class="flex items-baseline justify-between font-mono text-xs text-muted">
-                      <span>DataGrip</span>
-                      <span>{item.datagripMb}</span>
-                    </div>
-                    <div class="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-surface-2">
-                      <div
-                        class="h-full rounded-full bg-faint/45"
-                        style={`width: ${item.datagripPct}%`}
-                      />
-                    </div>
-                  </div>
+      <div class="divide-y divide-hairline">
+        {
+          benchmarks.map((item) => (
+            <div class="grid grid-cols-1 items-center gap-5 px-5 py-5 sm:grid-cols-12 sm:gap-6 sm:px-6">
+              <div class="sm:col-span-4">
+                <p class="text-sm font-semibold text-ink">{item.scenario}</p>
+                <p class="mt-1 font-mono text-xs text-faint">{item.detail}</p>
+              </div>
+
+              <div class="sm:col-span-4">
+                <div class="flex items-baseline justify-between gap-3 font-mono">
+                  <span class="text-sm font-semibold text-ink">
+                    {item.kestrelMb}
+                    <span class="ml-1 text-xs font-normal text-faint">MB</span>
+                  </span>
+                  <span class="text-xs text-[#38BDF8]">{item.ratio}</span>
+                </div>
+                <div class="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-surface-2">
+                  <div
+                    class="h-full rounded-full bg-[#38BDF8]"
+                    style={`width: ${item.kestrelPct}%`}
+                  />
                 </div>
               </div>
-            ))
-          }
-        </div>
 
-        <p class="mt-4 text-xs leading-relaxed text-faint">
-          Measured side by side on the same Windows 11 machine. Roughly 13x to 19x less RAM than a
-          JVM database IDE.
-        </p>
+              <div class="sm:col-span-4">
+                <div class="flex items-baseline justify-between gap-3 font-mono">
+                  <span class="text-sm font-medium text-muted">
+                    {item.datagripMb}
+                    <span class="ml-1 text-xs font-normal text-faint">MB</span>
+                  </span>
+                  <span class="text-xs text-faint sm:hidden">DataGrip</span>
+                </div>
+                <div class="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-surface-2">
+                  <div
+                    class="h-full rounded-full bg-[#A78BFA]"
+                    style={`width: ${item.datagripPct}%`}
+                  />
+                </div>
+              </div>
+            </div>
+          ))
+        }
+      </div>
+
+      <div class="border-t border-hairline px-5 py-3.5 text-xs text-faint sm:px-6">
+        Measured side by side in Windows 11 Task Manager on the same machine.
       </div>
     </div>
 
-    <dl class="grid min-w-0 gap-x-10 sm:auto-rows-fr sm:grid-cols-2 lg:col-span-7">
+    <dl class="mt-14 grid gap-x-8 sm:grid-cols-2 lg:mt-20 lg:grid-cols-4">
       {
         pillars.map((pillar) => (
           <div class="border-t border-hairline py-5">
