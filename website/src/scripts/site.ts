@@ -184,12 +184,45 @@ function initFlock(): void {
   if (canvas && section && demoWindow && wanted) startFlock(canvas, section, demoWindow);
 }
 
+type DownloadOs = 'windows' | 'macos' | 'linux';
+
+function detectDownloadOs(): DownloadOs | null {
+  const nav = navigator as Navigator & {
+    userAgentData?: { platform?: string; mobile?: boolean };
+  };
+  const legacyPlatform = (navigator as unknown as { platform?: string }).platform;
+  const ua = (nav.userAgent ?? '').toLowerCase();
+
+  if (nav.userAgentData?.mobile || /android|iphone|ipad|ipod|mobile/.test(ua)) return null;
+
+  const tokens = [nav.userAgentData?.platform, legacyPlatform, nav.userAgent]
+    .filter((value): value is string => typeof value === 'string' && value.length > 0)
+    .join(' ')
+    .toLowerCase();
+
+  if (/cros|chrome os/.test(tokens)) return null;
+  if (/windows|win32|win64/.test(tokens)) return 'windows';
+  if (/macos|macintosh|mac os|macintel/.test(tokens)) return 'macos';
+  if (/linux/.test(tokens)) return 'linux';
+  return null;
+}
+
+function initDownloadButtons(): void {
+  const os = detectDownloadOs();
+  if (!os) return;
+
+  document.querySelectorAll<HTMLElement>('[data-os-download]').forEach((link) => {
+    link.dataset.os = os;
+  });
+}
+
 function initSite(): void {
   initSiteTheme();
   initNavbarScroll();
   initMobileMenu();
   initCopyButtons();
   initFooterYear();
+  initDownloadButtons();
   initFlock();
 }
 

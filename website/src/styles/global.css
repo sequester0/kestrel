@@ -768,6 +768,70 @@ button {
   white-space: nowrap;
 }
 
+/* OS-detecting download buttons ------------------------------------------- */
+
+.os-download [data-os-icon],
+.os-download [data-os-label] {
+  display: none;
+}
+
+.os-download [data-os-icon="default"] {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.os-download [data-os-label="default"] {
+  display: inline;
+}
+
+.os-download[data-os="windows"] [data-os-icon="default"],
+.os-download[data-os="macos"] [data-os-icon="default"],
+.os-download[data-os="linux"] [data-os-icon="default"],
+.os-download[data-os="windows"] [data-os-label="default"],
+.os-download[data-os="macos"] [data-os-label="default"],
+.os-download[data-os="linux"] [data-os-label="default"] {
+  display: none;
+}
+
+.os-download[data-os="windows"] [data-os-icon="windows"],
+.os-download[data-os="macos"] [data-os-icon="macos"],
+.os-download[data-os="linux"] [data-os-icon="linux"] {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.os-download[data-os="windows"] [data-os-label="windows"],
+.os-download[data-os="macos"] [data-os-label="macos"],
+.os-download[data-os="linux"] [data-os-label="linux"] {
+  display: inline;
+}
+
+.os-download [data-os-icon] svg {
+  display: block;
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+
+.os-platforms {
+  display: inline-flex;
+  align-items: center;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--k-muted);
+  text-decoration: underline;
+  text-decoration-color: var(--k-hairline);
+  text-underline-offset: 4px;
+  transition: color 0.16s ease, text-decoration-color 0.16s ease;
+}
+
+.os-platforms:hover {
+  color: var(--k-ink);
+  text-decoration-color: var(--k-line);
+}
+
 /* -------------------------------------------------------------------------- */
 /*  Interactive Workbench: Kestrel Islands layout                             */
 /* -------------------------------------------------------------------------- */

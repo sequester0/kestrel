@@ -1,0 +1,66 @@
+---
+const pillars = [
+  {
+    eyebrow: 'Runtime',
+    title: 'No JVM or Electron',
+    description:
+      'Compiled with rustc and LLVM to a single native binary. No Chromium renderer processes, no JVM heap warm-up, and no garbage-collector pauses.',
+  },
+  {
+    eyebrow: 'Rendering',
+    title: 'GPU-accelerated GPUI',
+    description:
+      'Windows, panels, and text render directly on the GPU through Direct3D, Metal, or Vulkan for smooth scrolling and instant tab switching.',
+  },
+  {
+    eyebrow: 'Scaling',
+    title: 'Virtualized tables and trees',
+    description:
+      'Large database trees and multi-thousand-row SQL or CSV result sets lay out and draw only the rows visible in the viewport.',
+  },
+  {
+    eyebrow: 'Providers',
+    title: 'Zero external drivers',
+    description:
+      'All eight providers (PostgreSQL, SQL Server, MongoDB, Redis, RabbitMQ, Kubernetes, MinIO, Jenkins) run asynchronously inside one process over rustls + ring, with no JDBC downloads or separate runtimes.',
+  },
+];
+---
+
+<section id="performance" class="scroll-mt-20 pt-28 sm:pt-40">
+  <div class="site-container grid items-start gap-x-12 gap-y-12 lg:grid-cols-12">
+    <div class="min-w-0 lg:col-span-5">
+      <h2 class="section-title text-ink">Built in Rust. Rendered on the GPU.</h2>
+      <p class="mt-5 max-w-[32rem] text-pretty text-base leading-relaxed text-muted">
+        Kestrel compiles to a single native binary with GPUI instead of bundling Electron and
+        Chromium or shipping a JVM. The interface, providers, and Copilot share one process.
+      </p>
+
+      <div class="mt-8 border-t border-hairline pt-5">
+        <p class="font-mono text-[11px] font-semibold uppercase tracking-[0.12em] text-faint">
+          One binary
+        </p>
+        <p class="mt-2 font-mono text-[13px] leading-6 text-muted">
+          rustc + LLVM <span class="text-faint">·</span> GPUI <span class="text-faint">·</span>
+          rustls + ring
+        </p>
+      </div>
+    </div>
+
+    <dl class="grid min-w-0 gap-x-10 sm:grid-cols-2 lg:col-span-7">
+      {
+        pillars.map((pillar) => (
+          <div class="border-t border-hairline py-6">
+            <span class="font-mono text-[11px] font-semibold uppercase tracking-[0.12em] text-faint">
+              {pillar.eyebrow}
+            </span>
+            <dt class="mt-2 text-base font-bold tracking-[-0.02em] text-ink">{pillar.title}</dt>
+            <dd class="mt-1.5 text-pretty text-[15px] leading-relaxed text-muted">
+              {pillar.description}
+            </dd>
+          </div>
+        ))
+      }
+    </dl>
+  </div>
+</section>
