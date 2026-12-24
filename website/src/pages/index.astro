@@ -14,15 +14,18 @@ import Footer from '../components/Footer.astro';
 <Layout>
   <Navbar />
   <main id="main">
-    <Hero />
-    <InteractiveWorkbench />
+    <div class="relative isolate">
+      <canvas class="flock" data-flock aria-hidden="true"></canvas>
+      <Hero />
+      <InteractiveWorkbench />
+    </div>
     <ServicesBento />
     <SafetySection />
 
-    <section class="py-20 sm:py-24" aria-label="Migration and Copilot">
-      <div class="site-container grid gap-4 lg:grid-cols-2">
-        <ImportSection />
+    <section class="pt-28 sm:pt-40" aria-label="Copilot and migration">
+      <div class="site-container grid gap-x-12 gap-y-20 lg:grid-cols-12">
         <CopilotSection />
+        <ImportSection />
       </div>
     </section>
 

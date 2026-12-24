@@ -1,104 +1,44 @@
 ---
 const services = [
-  {
-    name: 'PostgreSQL',
-    slug: 'postgres',
-    blurb: 'SQL console, multi-result tabs, ER diagrams, and schema tools.',
-    tags: ['SQL Console', 'Multi-result Tabs', 'ER Diagrams', 'Roles & Grants'],
-  },
-  {
-    name: 'SQL Server / MSSQL',
-    slug: 'mssql',
-    blurb: 'T-SQL console with Windows and SQL authentication, ER diagrams, and linked servers.',
-    tags: ['Windows & SQL Auth', 'SQL Console', 'ER Diagrams', 'Linked Servers'],
-  },
-  {
-    name: 'MongoDB',
-    slug: 'mongodb',
-    blurb: 'Document browser with aggregation pipelines and Extended JSON.',
-    tags: ['Find & Aggregate', 'Extended JSON', 'Document CRUD', 'Atlas SRV'],
-  },
-  {
-    name: 'Redis',
-    slug: 'redis',
-    blurb: 'Browse keys, inspect values, scan the keyspace, and run commands.',
-    tags: ['Key Browser', 'Scanner', 'Inspector', 'Command Runner'],
-  },
-  {
-    name: 'RabbitMQ',
-    slug: 'rabbitmq',
-    blurb: 'Inspect queues, exchanges, bindings, and messages.',
-    tags: ['Queues & Exchanges', 'Bindings', 'Message Peek', 'Publish'],
-  },
-  {
-    name: 'Kubernetes',
-    slug: 'kubernetes',
-    blurb: 'Resources, live pod logs, and an embedded PTY terminal.',
-    tags: ['Resources', 'Live Pod Logs', 'Embedded PTY', 'Isolated KUBECONFIG'],
-  },
-  {
-    name: 'MinIO / S3',
-    slug: 'minio',
-    blurb: 'Browse buckets and objects, filter keys, preview metadata, and upload or download files.',
-    tags: ['Bucket Browser', 'Object Filter', 'Preview / Zoom', 'Upload & Download'],
-  },
-  {
-    name: 'Jenkins',
-    slug: 'jenkins',
-    blurb: 'Jobs, build history, and live console logs.',
-    tags: ['Jobs', 'Build History', 'Live Console Logs'],
-  },
+  { name: 'PostgreSQL', slug: 'postgres', blurb: 'SQL console, ER diagrams, roles' },
+  { name: 'SQL Server', slug: 'mssql', blurb: 'T-SQL, Windows auth, linked servers' },
+  { name: 'MongoDB', slug: 'mongodb', blurb: 'Queries, pipelines, document editing' },
+  { name: 'Redis', slug: 'redis', blurb: 'Browse keys, run commands' },
+  { name: 'RabbitMQ', slug: 'rabbitmq', blurb: 'Queues, exchanges, message peek' },
+  { name: 'Kubernetes', slug: 'kubernetes', blurb: 'Resources, live logs, terminal' },
+  { name: 'MinIO / S3', slug: 'minio', blurb: 'Browse, preview, upload, download' },
+  { name: 'Jenkins', slug: 'jenkins', blurb: 'Jobs, build history, live logs' },
 ];
 ---
 
-<section id="services" class="scroll-mt-20 py-20 sm:py-28">
-  <div class="site-container">
-    <div class="flex flex-col justify-between gap-6 lg:flex-row lg:items-end">
-      <div class="max-w-2xl">
-        <p class="font-mono text-[10.5px] font-semibold uppercase tracking-[0.16em] text-accent-text">
-          Supported services
-        </p>
-        <h2 class="mt-3 text-balance text-3xl font-bold leading-[1.08] tracking-[-0.03em] text-ink sm:text-[2.6rem]">
-          Eight services in one native client
-        </h2>
-      </div>
-      <p class="max-w-md text-[14.5px] leading-relaxed text-muted lg:pb-1">
-        Each provider implements the same core traits, so the explorer, tabs, safety checks, and
-        keyboard shortcuts stay consistent across all eight services.
+<section id="services" class="scroll-mt-20 pt-28 sm:pt-40">
+  <div class="site-container grid gap-x-12 gap-y-10 lg:grid-cols-12">
+    <div class="min-w-0 lg:col-span-5">
+      <h2 class="section-title text-ink">Eight services in one native client</h2>
+      <p class="mt-5 max-w-[30rem] text-pretty text-base leading-relaxed text-muted">
+        The explorer, tabs, safety checks, and keyboard shortcuts stay consistent across all eight.
       </p>
     </div>
 
-    <div class="mt-10 grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
+    <ul class="grid min-w-0 gap-x-10 sm:grid-cols-2 lg:col-span-7">
       {
-        services.map((service, index) => (
-          <article class="card-surface bento-card group flex flex-col p-5 hover:-translate-y-0.5 hover:border-line">
-            <div class="flex items-start justify-between gap-3">
-              <div class="flex h-11 w-11 items-center justify-center rounded-xl border border-hairline bg-elevated transition-transform duration-200 group-hover:-translate-y-0.5">
-                <img
-                  src={`/icons/services/${service.slug}.svg`}
-                  alt=""
-                  width="30"
-                  height="30"
-                  loading="lazy"
-                  class="h-[30px] w-[30px] object-contain"
-                />
-              </div>
-              <span class="font-mono text-[10px] tabular-nums text-faint">
-                {String(index + 1).padStart(2, '0')}
-              </span>
+        services.map((service) => (
+          <li class="flex min-w-0 items-center gap-4 border-t border-hairline py-4">
+            <img
+              src={`/icons/services/${service.slug}.svg`}
+              alt=""
+              width="28"
+              height="28"
+              loading="lazy"
+              class="h-7 w-7 flex-none object-contain"
+            />
+            <div class="min-w-0">
+              <h3 class="text-base font-bold leading-6 tracking-[-0.02em] text-ink">{service.name}</h3>
+              <p class="text-sm leading-6 text-muted">{service.blurb}</p>
             </div>
-
-            <h3 class="mt-4 text-[15px] font-semibold tracking-[-0.02em] text-ink">{service.name}</h3>
-            <p class="mt-1.5 text-[12.5px] leading-relaxed text-muted">{service.blurb}</p>
-
-            <div class="mt-4 flex flex-wrap gap-1.5 pt-1">
-              {service.tags.map((tag) => (
-                <span class="tag">{tag}</span>
-              ))}
-            </div>
-          </article>
+          </li>
         ))
       }
-    </div>
+    </ul>
   </div>
 </section>

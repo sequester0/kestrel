@@ -1,60 +1,4 @@
-const THEME_KEY = 'kestrel-theme';
-
-type Theme = 'dark' | 'light';
-
-function currentTheme(): Theme {
-  return document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
-}
-
-function updateThemeControls(theme: Theme): void {
-  const label = theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme';
-  document.querySelectorAll<HTMLButtonElement>('[data-theme-toggle]').forEach((button) => {
-    button.setAttribute('aria-label', label);
-    button.setAttribute('title', label);
-    button.setAttribute('aria-pressed', theme === 'light' ? 'true' : 'false');
-  });
-
-  const meta = document.getElementById('theme-color-meta');
-  if (meta) {
-    meta.setAttribute('content', theme === 'dark' ? '#0A0D14' : '#F3F5F8');
-  }
-}
-
-function applyTheme(theme: Theme, persist: boolean): void {
-  document.documentElement.dataset.theme = theme;
-  document.documentElement.style.colorScheme = theme;
-  if (persist) {
-    try {
-      localStorage.setItem(THEME_KEY, theme);
-    } catch {
-      /* storage may be unavailable in private mode */
-    }
-  }
-  updateThemeControls(theme);
-}
-
-function initThemeToggle(): void {
-  updateThemeControls(currentTheme());
-
-  document.querySelectorAll<HTMLButtonElement>('[data-theme-toggle]').forEach((button) => {
-    button.addEventListener('click', () => {
-      applyTheme(currentTheme() === 'dark' ? 'light' : 'dark', true);
-    });
-  });
-
-  const media = window.matchMedia('(prefers-color-scheme: light)');
-  media.addEventListener('change', (event) => {
-    let stored: string | null = null;
-    try {
-      stored = localStorage.getItem(THEME_KEY);
-    } catch {
-      /* ignore */
-    }
-    if (stored !== 'light' && stored !== 'dark') {
-      applyTheme(event.matches ? 'light' : 'dark', false);
-    }
-  });
-}
+import { startFlock } from './flock';
 
 function initMobileMenu(): void {
   const toggle = document.querySelector<HTMLButtonElement>('[data-menu-toggle]');
@@ -183,97 +127,23 @@ function initNavbarScroll(): void {
   window.addEventListener('scroll', sync, { passive: true });
 }
 
-function initHeroSpotlight(): void {
-  const hero = document.querySelector<HTMLElement>('.hero');
-  if (!hero) return;
-
-  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
-  const coarsePointer = window.matchMedia('(pointer: coarse)');
-  if (reducedMotion.matches || coarsePointer.matches) return;
-
-  let frame = 0;
-  let nextX = 0;
-  let nextY = 0;
-
-  const apply = (): void => {
-    frame = 0;
-    hero.style.setProperty('--hero-x', `${nextX}px`);
-    hero.style.setProperty('--hero-y', `${nextY}px`);
-  };
-
-  const onMove = (event: PointerEvent): void => {
-    const rect = hero.getBoundingClientRect();
-    nextX = Math.round(event.clientX - rect.left);
-    nextY = Math.round(event.clientY - rect.top);
-    hero.classList.add('is-spotlight');
-    if (!frame) frame = window.requestAnimationFrame(apply);
-  };
-
-  const onLeave = (): void => {
-    hero.classList.remove('is-spotlight');
-    if (frame) {
-      window.cancelAnimationFrame(frame);
-      frame = 0;
-    }
-  };
-
-  hero.addEventListener('pointermove', onMove, { passive: true });
-  hero.addEventListener('pointerleave', onLeave, { passive: true });
-  hero.addEventListener('pointercancel', onLeave, { passive: true });
-}
-
-function initCardSpotlights(): void {
-  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
-  const finePointer = window.matchMedia('(hover: hover) and (pointer: fine)');
-  if (reducedMotion.matches || !finePointer.matches) return;
-
-  const cards = document.querySelectorAll<HTMLElement>(
-    '.bento-card, .split-card, .safety-point',
-  );
-
-  cards.forEach((card) => {
-    let frame = 0;
-    let nextX = 0;
-    let nextY = 0;
-
-    const apply = (): void => {
-      frame = 0;
-      card.style.setProperty('--mx', `${nextX}px`);
-      card.style.setProperty('--my', `${nextY}px`);
-    };
-
-    card.addEventListener(
-      'pointermove',
-      (event: PointerEvent) => {
-        const rect = card.getBoundingClientRect();
-        nextX = Math.round(event.clientX - rect.left);
-        nextY = Math.round(event.clientY - rect.top);
-        if (!frame) frame = window.requestAnimationFrame(apply);
-      },
-      { passive: true },
-    );
-
-    card.addEventListener(
-      'pointerleave',
-      () => {
-        if (frame) {
-          window.cancelAnimationFrame(frame);
-          frame = 0;
-        }
-      },
-      { passive: true },
-    );
-  });
+// The hero flock reacts to the mouse, so it stays off on touch devices.
+function initFlock(): void {
+  const canvas = document.querySelector<HTMLCanvasElement>('[data-flock]');
+  const wanted = window.matchMedia(
+    '(hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference)',
+  ).matches;
+  const section = document.querySelector<HTMLElement>('#workbench');
+  const demoWindow = document.querySelector<HTMLElement>('#wb-window');
+  if (canvas && section && demoWindow && wanted) startFlock(canvas, section, demoWindow);
 }
 
 function initSite(): void {
-  initThemeToggle();
   initNavbarScroll();
-  initHeroSpotlight();
-  initCardSpotlights();
   initMobileMenu();
   initCopyButtons();
   initFooterYear();
+  initFlock();
 }
 
 if (document.readyState === 'loading') {

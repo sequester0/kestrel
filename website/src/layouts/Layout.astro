@@ -36,12 +36,12 @@ const structuredData = {
 ---
 
 <!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="generator" content={Astro.generator} />
-    <meta name="color-scheme" content="dark light" />
+    <meta name="color-scheme" content="dark" />
 
     <title>{title}</title>
     <meta name="description" content={description} />
@@ -52,7 +52,7 @@ const structuredData = {
 
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="apple-touch-icon" href="/favicon.svg" />
-    <meta name="theme-color" content="#0A0D14" id="theme-color-meta" />
+    <meta name="theme-color" content="#0A0A0A" />
 
     <!-- Open Graph -->
     <meta property="og:type" content="website" />
@@ -84,30 +84,13 @@ const structuredData = {
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
-      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+      href="https://fonts.googleapis.com/css2?family=Geist:wght@400..800&family=Geist+Mono:wght@400..700&display=swap"
       rel="stylesheet"
     />
 
-    <!-- Set the persisted theme before first paint to avoid a flash. -->
-    <script is:inline>
-      (() => {
-        try {
-          const stored = localStorage.getItem('kestrel-theme');
-          const prefersLight =
-            window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches;
-          const theme =
-            stored === 'light' || stored === 'dark' ? stored : prefersLight ? 'light' : 'dark';
-          document.documentElement.dataset.theme = theme;
-          document.documentElement.style.colorScheme = theme;
-        } catch (_) {
-          document.documentElement.dataset.theme = 'dark';
-        }
-      })();
-    </script>
-
     <script type="application/ld+json" set:html={JSON.stringify(structuredData)} />
   </head>
-  <body class="min-h-screen overflow-x-hidden bg-canvas font-sans text-ink antialiased">
+  <body class="min-h-screen bg-canvas font-sans text-ink antialiased">
     <a
       href="#main"
       class="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-[100] focus:rounded-lg focus:bg-island focus:px-4 focus:py-2 focus:text-sm focus:font-semibold focus:text-ink focus:shadow-lg"
