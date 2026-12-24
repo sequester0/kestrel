@@ -1,0 +1,106 @@
+---
+const pillars = [
+  {
+    title: 'OS keyring secrets',
+    description:
+      'Credentials live only in the OS keyring. profiles.json stores connection metadata, and secrets are redacted from logs, Debug output, and Copilot.',
+  },
+  {
+    title: 'Hard read-only mode',
+    description:
+      'Enforced in the UI and in every provider. The SQL guard rejects writes before they reach the server.',
+  },
+  {
+    title: 'Isolated KUBECONFIG',
+    description:
+      'Each session gets a private 0700 directory with 0600 kubeconfigs and lease-based cleanup.',
+  },
+  {
+    title: 'Pure rustls + ring',
+    description: 'TLS uses rustls with the ring backend, with no aws-lc-rs or OpenSSL dependency.',
+  },
+];
+---
+
+<section id="safety" class="scroll-mt-20 pt-28 sm:pt-40">
+  <div class="site-container">
+    <div class="grid items-center gap-x-12 gap-y-10 lg:grid-cols-12">
+      <div class="min-w-0 lg:col-span-6">
+        <h2 class="section-title text-ink">Built for safe production access</h2>
+        <p class="mt-5 max-w-[32rem] text-pretty text-base leading-relaxed text-muted">
+          Writes and privileged probes against Production connections require explicit confirmation
+          and approval. Kestrel sends no telemetry.
+        </p>
+      </div>
+
+      <div
+        class="group min-w-0 rounded-2xl border border-hairline bg-island p-5 sm:p-6 lg:col-span-6"
+        aria-label="Example of the Confirm Production Query dialog with PROD badge, SQL preview, acknowledgment checkbox, and Execute on Production button"
+      >
+        <div class="flex items-center gap-2 text-prod-text">
+          <svg
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+            class="shrink-0"
+          >
+            <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3" />
+            <path d="M12 9v4" />
+            <path d="M12 17h.01" />
+          </svg>
+          <p class="text-[15px] font-semibold tracking-[-0.01em]">Confirm Production Query</p>
+        </div>
+
+        <div class="mt-3.5 flex items-center gap-2.5 rounded-lg border border-prod-border bg-prod-soft/60 px-3.5 py-2.5 text-sm">
+          <span class="rounded bg-prod-fill px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wider text-white">
+            PROD
+          </span>
+          <span class="font-semibold text-ink">shop-prod</span>
+          <span class="text-faint">/</span>
+          <span class="text-muted">public</span>
+        </div>
+
+        <pre class="mt-3 overflow-x-auto rounded-lg border border-hairline bg-surface-2/60 px-3.5 py-3 font-mono text-[13px] leading-6 text-ink"><code><span class="tok-kw">UPDATE</span> public.<span class="tok-key">orders</span> <span class="tok-kw">SET</span> status = <span class="tok-str">'cancelled'</span> <span class="tok-kw">WHERE</span> id = <span class="tok-num">48213</span></code></pre>
+
+        <div class="mt-3 rounded-lg border border-prod-border bg-prod-soft/50 px-3.5 py-3">
+          <p class="text-xs font-semibold text-prod-text">
+            Writes are enabled on a production connection.
+          </p>
+          <label class="mt-2 flex cursor-pointer select-none items-center gap-2 text-sm text-ink">
+            <input
+              type="checkbox"
+              class="h-4 w-4 rounded border-line accent-[#EF4444]"
+            />
+            <span>I understand writes affect production</span>
+          </label>
+        </div>
+
+        <div class="mt-4 flex flex-wrap justify-end gap-2">
+          <span class="inline-flex h-9 items-center rounded-lg border border-line px-3.5 text-sm font-medium text-ink">
+            Cancel
+          </span>
+          <span class="inline-flex h-9 items-center rounded-lg bg-prod-fill/35 px-3.5 text-sm font-semibold text-white/60 transition-colors group-has-[input:checked]:bg-prod-fill group-has-[input:checked]:text-white">
+            Execute on Production
+          </span>
+        </div>
+      </div>
+    </div>
+
+    <dl class="mt-14 grid gap-x-8 sm:grid-cols-2 lg:mt-20 lg:grid-cols-4">
+      {
+        pillars.map((pillar) => (
+          <div class="border-t border-hairline py-5">
+            <dt class="text-base font-bold tracking-[-0.02em] text-ink">{pillar.title}</dt>
+            <dd class="mt-1 text-pretty text-[15px] leading-relaxed text-muted">{pillar.description}</dd>
+          </div>
+        ))
+      }
+    </dl>
+  </div>
+</section>

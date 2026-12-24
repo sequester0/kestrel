@@ -1,0 +1,26 @@
+<article class="min-w-0 lg:col-span-5 lg:border-l lg:border-hairline lg:pl-12">
+  <h2 class="text-3xl font-extrabold leading-[1.05] tracking-[-0.04em] text-ink sm:text-4xl">
+    Import existing connections
+  </h2>
+  <p class="mt-4 max-w-[32rem] text-pretty text-base leading-relaxed text-muted">
+    Skip retyping hosts, ports, and credentials. Imports run locally and store secrets in your OS
+    keyring.
+  </p>
+
+  <div class="mt-8">
+    <div class="border-t border-hairline py-5">
+      <h3 class="text-base font-bold tracking-[-0.02em] text-ink">DataGrip</h3>
+      <p class="mt-1 text-pretty text-[15px] leading-relaxed text-muted">
+        Import <span class="inline-code">dataSources.xml</span> directly, or copy a connection in DataGrip
+        with <span class="inline-code">Ctrl+C</span> and paste it into Kestrel.
+      </p>
+    </div>
+    <div class="border-t border-hairline py-5">
+      <h3 class="text-base font-bold tracking-[-0.02em] text-ink">DBeaver</h3>
+      <p class="mt-1 text-pretty text-[15px] leading-relaxed text-muted">
+        Import <span class="inline-code">.dbp</span> files or run a local workspace scan. Encrypted
+        credentials are decrypted locally and saved to the OS keyring.
+      </p>
+    </div>
+  </div>
+</article>

@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="utf-16"?>
+<ShowPlanXML xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan">
+  <BatchSequence>
+    <Batch>
+      <Statements>
+        <StmtSimple StatementText="SELECT TOP (10) o.OrderID, c.Name FROM dbo.Orders o JOIN dbo.Customers c ON c.CustomerID = o.CustomerID ORDER BY o.OrderDate DESC" StatementSubTreeCost="42.75">
+          <QueryPlan DegreeOfParallelism="4">
+            <MemoryGrantInfo SerialRequiredMemory="1024" SerialDesiredMemory="2048" GrantedMemory="4096" MaxUsedMemory="8192" MemoryGrantWarning="GrantedMemoryExceeded" />
+            <MissingIndexes>
+              <MissingIndexGroup Impact="93.5">
+                <MissingIndex Database="[SalesDb]" Schema="[dbo]" Table="[Orders]]Archive]">
+                  <ColumnGroup Usage="EQUALITY">
+                    <Column Name="[CustomerID]" ColumnId="2" />
+                  </ColumnGroup>
+                  <ColumnGroup Usage="INEQUALITY">
+                    <Column Name="[OrderDate]" ColumnId="3" />
+                  </ColumnGroup>
+                  <ColumnGroup Usage="INCLUDE">
+                    <Column Name="[Status]" ColumnId="4" />
+                    <Column Name="[Total]" ColumnId="5" />
+                  </ColumnGroup>
+                </MissingIndex>
+              </MissingIndexGroup>
+            </MissingIndexes>
+            <Warnings>
+              <NoJoinPredicate />
+              <ColumnsWithNoStatistics>
+                <ColumnReference Database="[SalesDb]" Schema="[dbo]" Table="[Orders]]Archive]" Column="[CustomerID]" />
+              </ColumnsWithNoStatistics>
+              <PlanAffectingConvert ConvertIssue="Seek Plan" Expression="CONVERT(int, [OrderDate])" />
+              <PlanAffectingConvert ConvertIssue="Cardinality Estimate" Expression="CONVERT(int, [Status])" />
+              <SpillToTempDb SpillLevel="2">
+                <SortSpillDetails GrantedMemoryKb="1024" UsedMemoryKb="2048" WritesToTempDb="50" ReadsFromTempDb="20" />
+              </SpillToTempDb>
+              <HashSpillDetails WritesToTempDb="12" />
+              <ExchangeSpillDetails WritesToTempDb="4" />
+            </Warnings>
+            <RelOp NodeId="0" PhysicalOp="Hash Match" LogicalOp="Inner Join" EstimateRows="10" EstimateRebinds="0" EstimateRewinds="0" EstimatedTotalSubtreeCost="42.75" Parallel="1">
+              <OutputList>
+                <ColumnReference Column="[OrderID]" />
+                <ColumnReference Column="[Name]" />
+              </OutputList>
+              <RunTimeInformation>
+                <RunTimeCountersPerThread Thread="0" ActualRows="8" ActualExecutions="1" ActualElapsedms="19" ActualLogicalReads="120" ActualPhysicalReads="20" ActualExecutionMode="Row" />
+                <RunTimeCountersPerThread Thread="1" ActualRows="2" ActualExecutions="1" ActualElapsedms="15" ActualLogicalReads="80" ActualPhysicalReads="10" ActualExecutionMode="Row" />
+              </RunTimeInformation>
+              <Hash>
+                <RelOp NodeId="1" PhysicalOp="Clustered Index Scan" LogicalOp="Clustered Index Scan" EstimateRows="1000" EstimateRebinds="0" EstimateRewinds="0" EstimatedTotalSubtreeCost="20" Parallel="1">
+                  <RunTimeInformation>
+                    <RunTimeCountersPerThread Thread="0" ActualRows="1000" ActualExecutions="1" ActualElapsedms="8" ActualExecutionMode="Batch" />
+                  </RunTimeInformation>
+                  <IndexScan Lookup="1">
+                    <Object Database="[SalesDb]" Schema="[dbo]" Table="[Orders]]Archive]" Index="[PK_Orders]" Alias="[o]" />
+                    <Predicate>
+                      <ScalarOperator ScalarString="[o].[Status]='open'" />
+                    </Predicate>
+                  </IndexScan>
+                </RelOp>
+                <RelOp NodeId="2" PhysicalOp="RID Lookup" LogicalOp="RID Lookup" EstimateRows="10" EstimateRebinds="0" EstimateRewinds="0" EstimatedTotalSubtreeCost="12" Parallel="0">
+                  <RunTimeInformation>
+                    <RunTimeCountersPerThread Thread="0" ActualRows="10" ActualExecutions="500" ActualElapsedms="11" ActualLogicalReads="1000" ActualPhysicalReads="100" ActualExecutionMode="Row" />
+                  </RunTimeInformation>
+                  <TableScan Lookup="1">
+                    <Object Database="[SalesDb]" Schema="[dbo]" Table="[Customers]" Alias="[c]" />
+                  </TableScan>
+                </RelOp>
+              </Hash>
+            </RelOp>
+          </QueryPlan>
+        </StmtSimple>
+      </Statements>
+    </Batch>
+  </BatchSequence>
+</ShowPlanXML>

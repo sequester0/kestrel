@@ -1,0 +1,119 @@
+---
+import '../styles/global.css';
+
+interface Props {
+  title?: string;
+  description?: string;
+}
+
+const {
+  title = 'Kestrel: native desktop client for databases, queues, and infrastructure',
+  description =
+    'Kestrel is a native Rust + GPUI desktop client for PostgreSQL, SQL Server, MongoDB, Redis, RabbitMQ, Kubernetes, MinIO, and Jenkins. It includes a read-only AI Copilot, OS keyring secret storage, and confirmation prompts for writes to Production connections.',
+} = Astro.props;
+
+const canonical = new URL(Astro.url.pathname, Astro.site ?? 'https://usekestrel.dev').href;
+const ogImage = 'https://usekestrel.dev/og-image.png';
+
+const structuredData = {
+  '@context': 'https://schema.org',
+  '@type': 'SoftwareApplication',
+  name: 'Kestrel',
+  applicationCategory: 'DeveloperApplication',
+  operatingSystem: 'Windows, Linux, macOS',
+  description,
+  url: 'https://usekestrel.dev/',
+  downloadUrl: 'https://github.com/sequester0/kestrel/releases',
+  softwareVersion: '0.1.0',
+  license: ['https://opensource.org/licenses/MIT', 'https://www.apache.org/licenses/LICENSE-2.0'],
+  offers: {
+    '@type': 'Offer',
+    price: '0',
+    priceCurrency: 'USD',
+  },
+  sameAs: ['https://github.com/sequester0/kestrel'],
+};
+---
+
+<!doctype html>
+<html lang="en" data-site-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="generator" content={Astro.generator} />
+    <meta name="color-scheme" content="dark light" />
+
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <meta name="author" content="Kestrel" />
+    <meta name="application-name" content="Kestrel" />
+    <link rel="canonical" href={canonical} />
+    <meta name="robots" content="index, follow" />
+
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="apple-touch-icon" href="/favicon.svg" />
+    <meta name="theme-color" content="#0A0A0A" />
+
+    <script is:inline>
+      (() => {
+        try {
+          const stored = localStorage.getItem('kestrel-site-theme');
+          const theme = stored === 'light' ? 'light' : 'dark';
+          document.documentElement.dataset.siteTheme = theme;
+          const meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', theme === 'light' ? '#FAFAFA' : '#0A0A0A');
+        } catch {
+          document.documentElement.dataset.siteTheme = 'dark';
+        }
+      })();
+    </script>
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Kestrel" />
+    <meta property="og:locale" content="en_US" />
+    <meta property="og:url" content={canonical} />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:image" content={ogImage} />
+    <meta property="og:image:type" content="image/png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta
+      property="og:image:alt"
+      content="Kestrel: desktop client for databases, queues, caches, object storage, Kubernetes, and CI/CD"
+    />
+
+    <!-- Twitter -->
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content={title} />
+    <meta name="twitter:description" content={description} />
+    <meta name="twitter:image" content={ogImage} />
+    <meta
+      name="twitter:image:alt"
+      content="Kestrel: desktop client for databases, queues, caches, object storage, Kubernetes, and CI/CD"
+    />
+
+    <!-- Fonts -->
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Geist:wght@400..800&family=Geist+Mono:wght@400..700&display=swap"
+      rel="stylesheet"
+    />
+
+    <script type="application/ld+json" set:html={JSON.stringify(structuredData)} />
+  </head>
+  <body class="min-h-screen bg-canvas font-sans text-ink antialiased">
+    <a
+      href="#main"
+      class="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-[100] focus:rounded-lg focus:bg-island focus:px-4 focus:py-2 focus:text-sm focus:font-semibold focus:text-ink focus:shadow-lg"
+    >
+      Skip to content
+    </a>
+    <slot />
+    <script>
+      import '../scripts/site';
+    </script>
+  </body>
+</html>

@@ -1,0 +1,39 @@
+---
+const features = [
+  {
+    title: 'Bring your own endpoint',
+    detail: 'Use any OpenAI-compatible API, cloud or self-hosted.',
+  },
+  {
+    title: 'Tool-calling across 8 services',
+    detail: 'Query multiple connected services from one prompt.',
+  },
+  {
+    title: 'Automatic secret redaction',
+    detail: 'Credentials and row values are redacted before context leaves Kestrel.',
+  },
+  {
+    title: 'Production approval gates',
+    detail: 'Production data reads and privileged probes require your approval.',
+  },
+];
+---
+
+<article id="copilot" class="min-w-0 scroll-mt-28 lg:col-span-7">
+  <h2 class="section-title text-ink">Read-only AI Copilot</h2>
+  <p class="mt-5 max-w-[38rem] text-pretty text-base leading-relaxed text-muted">
+    Ask about your data across connected services. Copilot is off until you configure it,
+    read-only by default, and scoped to the selected environment.
+  </p>
+
+  <ul class="mt-8 grid gap-x-8 sm:grid-cols-2">
+    {
+      features.map((feature) => (
+        <li class="border-t border-hairline py-5">
+          <h3 class="text-base font-bold tracking-[-0.02em] text-ink">{feature.title}</h3>
+          <p class="mt-1 text-pretty text-[15px] leading-relaxed text-muted">{feature.detail}</p>
+        </li>
+      ))
+    }
+  </ul>
+</article>

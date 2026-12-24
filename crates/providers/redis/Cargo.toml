@@ -1,0 +1,22 @@
+[package]
+name = "kestrel-provider-redis"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kestrel-core.workspace = true
+tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+
+# TLS rule: Kestrel has zero `redis` TLS features on purpose. Profiles for Redis are plaintext
+# only (see ServiceKind::supports_tls_mode), so neither `tls-native-tls` nor any rustls variant
+# may be enabled here; `./scripts/check-tls-deps.sh` guards the graph.
+redis = { version = "1.8", default-features = false, features = ["tokio-comp", "connection-manager"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

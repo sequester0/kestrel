@@ -1,0 +1,151 @@
+---
+const pillars = [
+  {
+    eyebrow: 'Runtime',
+    title: 'No JVM or Electron',
+    description:
+      'Compiled with rustc and LLVM to a single native binary. No Chromium renderer processes, no JVM heap warm-up, and no garbage-collector pauses.',
+  },
+  {
+    eyebrow: 'Rendering',
+    title: 'GPU-accelerated GPUI',
+    description:
+      'Windows, panels, and text render directly on the GPU through Direct3D, Metal, or Vulkan for smooth scrolling and instant tab switching.',
+  },
+  {
+    eyebrow: 'Scaling',
+    title: 'Virtualized tables and trees',
+    description:
+      'Large database trees and multi-thousand-row SQL or CSV result sets lay out and draw only the rows visible in the viewport.',
+  },
+  {
+    eyebrow: 'Providers',
+    title: 'Zero external drivers',
+    description:
+      'All eight providers run asynchronously in one process over rustls + ring, with no JDBC downloads or separate runtimes.',
+  },
+];
+const benchmarks = [
+  {
+    scenario: 'Idle',
+    detail: 'No open connections or query tabs',
+    ratio: '19.6x less',
+    kestrelMb: '63.3',
+    kestrelPct: 5.1,
+    datagripMb: '1,240.5',
+    datagripPct: 88.9,
+  },
+  {
+    scenario: 'Active workspace',
+    detail: 'Multiple connections and tabs open',
+    ratio: '13.5x less',
+    kestrelMb: '103.0',
+    kestrelPct: 7.4,
+    datagripMb: '1,395.8',
+    datagripPct: 100,
+  },
+];
+---
+
+<section id="performance" class="scroll-mt-20 pt-28 sm:pt-40">
+  <div class="site-container">
+    <div class="max-w-[44rem]">
+      <h2 class="section-title text-ink">Built in Rust. Rendered on the GPU.</h2>
+      <p class="mt-5 text-pretty text-base leading-relaxed text-muted">
+        Kestrel compiles to a single native binary with GPUI instead of bundling Electron and
+        Chromium or shipping a JVM. The interface, providers, and Copilot share one process.
+      </p>
+      <p class="mt-4 font-mono text-xs text-faint">
+        rustc + LLVM <span class="mx-1.5 opacity-50">·</span> GPUI
+        <span class="mx-1.5 opacity-50">·</span> rustls + ring
+        <span class="mx-1.5 opacity-50">·</span> Windows 11 Task Manager
+      </p>
+    </div>
+
+    <div class="mt-10 overflow-hidden rounded-2xl border border-hairline bg-island">
+      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-hairline px-5 py-3.5 sm:px-6">
+        <span class="font-mono text-xs text-muted">Memory footprint in MB</span>
+        <span class="font-mono text-[11px] uppercase tracking-[0.1em] text-faint">
+          Lower is better
+        </span>
+      </div>
+
+      <div class="hidden grid-cols-12 items-center gap-6 border-b border-hairline px-6 py-3 font-mono text-[11px] uppercase tracking-[0.1em] text-faint sm:grid">
+        <div class="col-span-4">Scenario</div>
+        <div class="col-span-4 flex items-center gap-2 text-ink">
+          <span class="h-1.5 w-1.5 rounded-full bg-[#38BDF8]" aria-hidden="true" />
+          <span>Kestrel</span>
+        </div>
+        <div class="col-span-4 flex items-center gap-2 text-muted">
+          <span class="h-1.5 w-1.5 rounded-full bg-[#A78BFA]" aria-hidden="true" />
+          <span>DataGrip</span>
+        </div>
+      </div>
+
+      <div class="divide-y divide-hairline">
+        {
+          benchmarks.map((item) => (
+            <div class="grid grid-cols-1 items-center gap-5 px-5 py-5 sm:grid-cols-12 sm:gap-6 sm:px-6">
+              <div class="sm:col-span-4">
+                <p class="text-sm font-semibold text-ink">{item.scenario}</p>
+                <p class="mt-1 font-mono text-xs text-faint">{item.detail}</p>
+              </div>
+
+              <div class="sm:col-span-4">
+                <div class="flex items-baseline justify-between gap-3 font-mono">
+                  <span class="text-sm font-semibold text-ink">
+                    {item.kestrelMb}
+                    <span class="ml-1 text-xs font-normal text-faint">MB</span>
+                  </span>
+                  <span class="text-xs text-[#38BDF8]">{item.ratio}</span>
+                </div>
+                <div class="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-surface-2">
+                  <div
+                    class="h-full rounded-full bg-[#38BDF8]"
+                    style={`width: ${item.kestrelPct}%`}
+                  />
+                </div>
+              </div>
+
+              <div class="sm:col-span-4">
+                <div class="flex items-baseline justify-between gap-3 font-mono">
+                  <span class="text-sm font-medium text-muted">
+                    {item.datagripMb}
+                    <span class="ml-1 text-xs font-normal text-faint">MB</span>
+                  </span>
+                  <span class="text-xs text-faint sm:hidden">DataGrip</span>
+                </div>
+                <div class="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-surface-2">
+                  <div
+                    class="h-full rounded-full bg-[#A78BFA]"
+                    style={`width: ${item.datagripPct}%`}
+                  />
+                </div>
+              </div>
+            </div>
+          ))
+        }
+      </div>
+
+      <div class="border-t border-hairline px-5 py-3.5 text-xs text-faint sm:px-6">
+        Measured side by side in Windows 11 Task Manager on the same machine.
+      </div>
+    </div>
+
+    <dl class="mt-14 grid gap-x-8 sm:grid-cols-2 lg:mt-20 lg:grid-cols-4">
+      {
+        pillars.map((pillar) => (
+          <div class="border-t border-hairline py-5">
+            <span class="font-mono text-[11px] font-semibold uppercase tracking-[0.12em] text-faint">
+              {pillar.eyebrow}
+            </span>
+            <dt class="mt-2 text-base font-bold tracking-[-0.02em] text-ink">{pillar.title}</dt>
+            <dd class="mt-1 text-pretty text-[15px] leading-relaxed text-muted">
+              {pillar.description}
+            </dd>
+          </div>
+        ))
+      }
+    </dl>
+  </div>
+</section>

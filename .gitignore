@@ -1,0 +1,29 @@
+# Rust / Cargo build output
+/target
+**/*.rs.bk
+*.pdb
+
+# Cargo.lock is committed for the application workspace (do not ignore it here).
+
+# IDE / editor files
+.vscode/
+.idea/
+*.iml
+*.swp
+
+# Personal local orchestration rules (not part of the public repository)
+AGENTS.local.md
+scripts/generate_kestrel_assets.py
+
+# Logs
+*.log
+
+# OS junk
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Website (Astro)
+website/node_modules/
+website/dist/
+website/.astro/

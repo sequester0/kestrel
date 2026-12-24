@@ -1,0 +1,81 @@
+name: Bug Report
+description: Report a reproducible bug in Kestrel
+title: "bug: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Do not include passwords, tokens, connection strings, or private hostnames in this issue. For security vulnerabilities, use GitHub Security Advisories as described in SECURITY.md instead of opening a public issue.
+  - type: input
+    id: version
+    attributes:
+      label: Kestrel version
+      description: Release tag or commit hash.
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      placeholder: "Windows 11 x64, Ubuntu 24.04, macOS 15"
+    validations:
+      required: true
+  - type: dropdown
+    id: service
+    attributes:
+      label: Affected service
+      options:
+        - PostgreSQL
+        - SQL Server / MSSQL
+        - MongoDB
+        - Redis
+        - RabbitMQ
+        - Kubernetes
+        - MinIO / S3
+        - Jenkins
+        - Kestrel Copilot
+        - UI / other
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open ...
+        2. Click ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Include error messages or logs, with secrets and private hostnames removed.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or screenshots
+      description: Redact credentials, tokens, and private hostnames.
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched existing issues before opening this report.
+          required: true
+        - label: I removed secrets, credentials, and private hostnames from this report.
+          required: true

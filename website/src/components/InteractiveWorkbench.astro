@@ -1,0 +1,1882 @@
+---
+---
+
+<section id="workbench" class="relative scroll-mt-20" aria-label="Interactive Kestrel demo">
+    <div class="wb-stage site-container">
+    <!-- SVG icon sprite for the workbench -->
+    <svg aria-hidden="true" focusable="false" class="absolute h-0 w-0 overflow-hidden">
+      <symbol id="i-search" viewBox="0 0 14 14">
+        <circle cx="6.2" cy="6.2" r="4.1" fill="none" stroke="currentColor" stroke-width="1.4" />
+        <path d="m9.3 9.3 3 3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+      </symbol>
+      <symbol id="i-chevron" viewBox="0 0 12 12">
+        <path d="m3 4.5 3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+      </symbol>
+      <symbol id="i-key" viewBox="0 0 12 12">
+        <circle cx="4" cy="6" r="2.1" fill="none" stroke="currentColor" stroke-width="1.35" />
+        <path d="M6.1 6h4.4M8.9 6v1.6M10.5 6v1.2" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+      </symbol>
+      <symbol id="i-link" viewBox="0 0 12 12">
+        <path d="M5 7a2.2 2.2 0 0 0 3.1 0l1.4-1.4a2.2 2.2 0 0 0-3.1-3.1L5.6 3.3M7 5a2.2 2.2 0 0 0-3.1 0L2.5 6.4a2.2 2.2 0 0 0 3.1 3.1l.8-.8" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" />
+      </symbol>
+      <symbol id="i-lock" viewBox="0 0 12 12">
+        <rect x="2.3" y="5.3" width="7.4" height="4.9" rx="1.3" fill="none" stroke="currentColor" stroke-width="1.2" />
+        <path d="M4 5.3V4a2 2 0 0 1 4 0v1.3" fill="none" stroke="currentColor" stroke-width="1.2" />
+      </symbol>
+      <symbol id="i-play" viewBox="0 0 12 12">
+        <path d="M3.2 2.2a.5.5 0 0 1 .76-.43l6.1 3.8a.5.5 0 0 1 0 .86l-6.1 3.8a.5.5 0 0 1-.76-.43V2.2Z" fill="currentColor" />
+      </symbol>
+      <symbol id="i-split" viewBox="0 0 14 14">
+        <rect x="1.8" y="2.2" width="10.4" height="9.6" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.25" />
+        <path d="M1.8 7.5h10.4M7.6 2.2v10.4" fill="none" stroke="currentColor" stroke-width="1.25" />
+      </symbol>
+      <symbol id="i-copilot" viewBox="0 0 14 14">
+        <path d="M7 1.4 8.3 5 11.9 6.3 8.3 7.6 7 11.2 5.7 7.6 2.1 6.3 5.7 5 7 1.4Z" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round" />
+        <path d="M11.2 9.8v2.4M10 11h2.4" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" />
+      </symbol>
+      <symbol id="i-theme" viewBox="0 0 14 14">
+        <circle cx="7" cy="7" r="4.6" fill="none" stroke="currentColor" stroke-width="1.25" />
+        <path d="M7 2.4a4.6 4.6 0 0 1 0 9.2V2.4Z" fill="currentColor" />
+      </symbol>
+      <symbol id="i-alert" viewBox="0 0 14 14">
+        <path d="M7 2 12.2 11H1.8L7 2Z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" />
+        <path d="M7 5.5v2.6" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
+        <circle cx="7" cy="9.6" r="0.65" fill="currentColor" />
+      </symbol>
+      <symbol id="i-panel-left" viewBox="0 0 14 14">
+        <rect x="1.6" y="2" width="10.8" height="10" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.25" />
+        <path d="M5.2 2v10" fill="none" stroke="currentColor" stroke-width="1.25" />
+      </symbol>
+      <symbol id="i-panel-right" viewBox="0 0 14 14">
+        <rect x="1.6" y="2" width="10.8" height="10" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.25" />
+        <path d="M8.8 2v10" fill="none" stroke="currentColor" stroke-width="1.25" />
+      </symbol>
+      <symbol id="i-panel-bottom" viewBox="0 0 14 14">
+        <rect x="1.6" y="2" width="10.8" height="10" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.25" />
+        <path d="M1.6 8.8h10.8" fill="none" stroke="currentColor" stroke-width="1.25" />
+      </symbol>
+      <symbol id="i-layers" viewBox="0 0 14 14">
+        <path d="M7 2 12 4.7 7 7.4 2 4.7 7 2Z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" />
+        <path d="m2.8 7.1 4.2 2.3 4.2-2.3M2.8 9.4 7 11.7l4.2-2.3" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" />
+      </symbol>
+      <symbol id="i-plus" viewBox="0 0 12 12">
+        <path d="M6 2.2v7.6M2.2 6h7.6" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+      </symbol>
+      <symbol id="i-folder" viewBox="0 0 12 12">
+        <path d="M1.6 3.4a1 1 0 0 1 1-1h2.1l1.2 1.3h4.5a1 1 0 0 1 1 1v5.9a1 1 0 0 1-1 1H2.6a1 1 0 0 1-1-1V3.4Z" fill="none" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round" />
+      </symbol>
+      <symbol id="i-database" viewBox="0 0 12 12">
+        <ellipse cx="6" cy="3" rx="3.4" ry="1.3" fill="none" stroke="currentColor" stroke-width="1.1" />
+        <path d="M2.6 3v6c0 .72 1.52 1.3 3.4 1.3s3.4-.58 3.4-1.3V3M2.6 6c0 .72 1.52 1.3 3.4 1.3s3.4-.58 3.4-1.3" fill="none" stroke="currentColor" stroke-width="1.1" />
+      </symbol>
+      <symbol id="i-table" viewBox="0 0 12 12">
+        <rect x="1.8" y="2.1" width="8.4" height="7.8" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.1" />
+        <path d="M1.8 5h8.4M5 5v4.9" fill="none" stroke="currentColor" stroke-width="1.1" />
+      </symbol>
+      <symbol id="i-function" viewBox="0 0 12 12">
+        <path d="M3.1 10.2V4.2a1.7 1.7 0 0 1 1.7-1.7h1.1M2.4 6.1h4.1M7.7 8.2c.5-1.1 1.2-1.1 1.7 0s1.2 1.1 1.7 0M9.4 5.2v2.5" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round" />
+      </symbol>
+      <symbol id="i-list-ordered" viewBox="0 0 12 12">
+        <path d="M2 3.2h.8v2M2 5.2h.9M2 7.1h.9v1.6H2M2 8.7h.9M5.2 3.4h5.2M5.2 6.2h5.2M5.2 9h5.2" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round" />
+      </symbol>
+      <symbol id="i-activity" viewBox="0 0 12 12">
+        <path d="M1.5 6.5h2L5 2.8l2 6.4 1.5-2.7h2" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" />
+      </symbol>
+      <symbol id="i-download" viewBox="0 0 12 12">
+        <path d="M6 1.8v5.4m0 0L3.8 5M6 7.2 8.2 5M2 9.6h8" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" />
+      </symbol>
+      <symbol id="i-check" viewBox="0 0 12 12">
+        <path d="M2.3 6.3 4.9 8.9 9.7 3.6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+      </symbol>
+      <symbol id="i-clock" viewBox="0 0 12 12">
+        <circle cx="6" cy="6" r="4.2" fill="none" stroke="currentColor" stroke-width="1.2" />
+        <path d="M6 3.5V6l1.7 1" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" />
+      </symbol>
+      <symbol id="i-settings" viewBox="0 0 24 24">
+        <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+        <circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="2" />
+      </symbol>
+      <symbol id="i-close" viewBox="0 0 12 12">
+        <path d="m3 3 6 6M9 3 3 9" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" />
+      </symbol>
+      <symbol id="i-pin" viewBox="0 0 24 24">
+        <path d="M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+      </symbol>
+      <symbol id="i-send" viewBox="0 0 14 14">
+        <path d="M12.2 1.8 6.2 7.8M12.2 1.8 8.2 12.2 6.2 7.8 1.8 5.8 12.2 1.8Z" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
+      </symbol>
+      <symbol id="i-arrow-left" viewBox="0 0 12 12">
+        <path d="M6.8 2.5 3.3 6l3.5 3.5M3.3 6h5.4" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
+      </symbol>
+      <symbol id="i-arrow-right" viewBox="0 0 12 12">
+        <path d="M5.2 2.5 8.7 6 5.2 9.5M8.7 6H3.3" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
+      </symbol>
+      <symbol id="i-copy" viewBox="0 0 12 12">
+        <rect x="4.2" y="4.2" width="5.4" height="5.4" rx="1.1" fill="none" stroke="currentColor" stroke-width="1.15" />
+        <path d="M8 4.2V3.5a1 1 0 0 0-1-1H3.5a1 1 0 0 0-1 1V8a1 1 0 0 0 1 1h.7" fill="none" stroke="currentColor" stroke-width="1.15" stroke-linecap="round" />
+      </symbol>
+      <symbol id="i-arrow-up" viewBox="0 0 12 12">
+        <path d="M6 9.8V2.4M6 2.4 2.9 5.5M6 2.4l3.1 3.1" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
+      </symbol>
+      <symbol id="i-refresh" viewBox="0 0 12 12">
+        <path d="M9.8 5.2A4 4 0 1 0 9.7 7.7M9.8 2.5v2.8H7" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" />
+      </symbol>
+      <symbol id="i-upload" viewBox="0 0 12 12">
+        <path d="M6 8V2.2m0 0L3.8 4.4M6 2.2l2.2 2.2M2 9.8h8" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" />
+      </symbol>
+      <symbol id="i-trash" viewBox="0 0 12 12">
+        <path d="M2.2 3.4h7.6M4.7 3.4V2.2h2.6v1.2M3.4 3.4l.5 6.4h4.2l.5-6.4M5 5.2v3M7 5.2v3" fill="none" stroke="currentColor" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round" />
+      </symbol>
+      <symbol id="i-file" viewBox="0 0 12 12">
+        <path d="M3 1.7h4l2.2 2.2v6.4H3V1.7Z" fill="none" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round" />
+        <path d="M7 1.7v2.2h2.2" fill="none" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round" />
+      </symbol>
+      <symbol id="i-chevron-left" viewBox="0 0 12 12">
+        <path d="M7.5 2.8 4.3 6l3.2 3.2" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
+      </symbol>
+      <symbol id="i-chevron-right" viewBox="0 0 12 12">
+        <path d="M4.5 2.8 7.7 6 4.5 9.2" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
+      </symbol>
+      <symbol id="i-eye" viewBox="0 0 12 12">
+        <path d="M1.4 6s1.7-3 4.6-3 4.6 3 4.6 3-1.7 3-4.6 3S1.4 6 1.4 6Z" fill="none" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round" />
+        <circle cx="6" cy="6" r="1.35" fill="none" stroke="currentColor" stroke-width="1.15" />
+      </symbol>
+    </svg>
+
+    <div class="wb-window workbench" id="wb-window" data-wb-theme="kestrel-midnight" data-split="bottom">
+      <!-- Kestrel flat titlebar on the canvas -->
+      <div class="wb-topbar">
+        <div class="wb-topbar-left">
+          <button
+            type="button"
+            class="wb-titlebar-btn"
+            data-sidebar-toggle
+            aria-pressed="true"
+            aria-label="Toggle sidebar"
+            title="Toggle sidebar (Ctrl+B)"
+          >
+            <svg viewBox="0 0 14 14" aria-hidden="true"><use href="#i-panel-left" /></svg>
+          </button>
+          <img src="/icons/kestrel-logo.svg" alt="" width="18" height="18" />
+          <span class="wb-brand-name">Kestrel</span>
+        </div>
+
+        <div class="wb-topbar-right">
+          <button
+            type="button"
+            class="wb-titlebar-btn is-on"
+            data-copilot-toggle
+            aria-pressed="true"
+            aria-label="Toggle AI Copilot"
+            title="Toggle AI Copilot (Ctrl+Shift+I)"
+          >
+            <svg viewBox="0 0 14 14" aria-hidden="true"><use href="#i-copilot" /></svg>
+          </button>
+          <div class="wb-theme-anchor">
+            <button
+              type="button"
+              class="wb-titlebar-btn wb-theme-trigger"
+              data-wb-theme-toggle
+              aria-haspopup="menu"
+              aria-expanded="false"
+              aria-controls="wb-theme-menu"
+              aria-label="Workbench theme: Kestrel Midnight"
+              title="Workbench theme"
+            >
+              <svg viewBox="0 0 14 14" aria-hidden="true"><use href="#i-theme" /></svg>
+            </button>
+            <div class="wb-theme-menu" id="wb-theme-menu" data-wb-theme-menu role="menu" aria-label="Workbench theme" hidden>
+              <div class="wb-theme-menu-head">
+                <span>Workbench theme</span>
+                <span class="wb-theme-menu-current" data-wb-theme-current>Kestrel Midnight</span>
+              </div>
+              <button
+                type="button"
+                class="wb-theme-option is-active"
+                role="menuitemradio"
+                aria-checked="true"
+                data-wb-theme-option="kestrel-midnight"
+              >
+                <span class="wb-theme-swatches" aria-hidden="true">
+                  <span class="wb-theme-swatch" style="--wb-swatch: #09090b"></span>
+                  <span class="wb-theme-swatch" style="--wb-swatch: #111114"></span>
+                  <span class="wb-theme-swatch" style="--wb-swatch: #38bdf8"></span>
+                </span>
+                <span class="wb-theme-name">Kestrel Midnight</span>
+                <span class="wb-theme-check" aria-hidden="true">✓</span>
+              </button>
+              <button
+                type="button"
+                class="wb-theme-option"
+                role="menuitemradio"
+                aria-checked="false"
+                data-wb-theme-option="kestrel-dark"
+              >
+                <span class="wb-theme-swatches" aria-hidden="true">
+                  <span class="wb-theme-swatch" style="--wb-swatch: #13151b"></span>
+                  <span class="wb-theme-swatch" style="--wb-swatch: #1b1e26"></span>
+                  <span class="wb-theme-swatch" style="--wb-swatch: #5e9bff"></span>
+                </span>
+                <span class="wb-theme-name">Kestrel Dark</span>
+                <span class="wb-theme-check" aria-hidden="true">✓</span>
+              </button>
+              <button
+                type="button"
+                class="wb-theme-option"
+                role="menuitemradio"
+                aria-checked="false"
+                data-wb-theme-option="kestrel-light"
+              >
+                <span class="wb-theme-swatches" aria-hidden="true">
+                  <span class="wb-theme-swatch" style="--wb-swatch: #e9ebf0"></span>
+                  <span class="wb-theme-swatch" style="--wb-swatch: #ffffff"></span>
+                  <span class="wb-theme-swatch" style="--wb-swatch: #0284c7"></span>
+                </span>
+                <span class="wb-theme-name">Kestrel Light</span>
+                <span class="wb-theme-check" aria-hidden="true">✓</span>
+              </button>
+              <button
+                type="button"
+                class="wb-theme-option"
+                role="menuitemradio"
+                aria-checked="false"
+                data-wb-theme-option="tokyo-night"
+              >
+                <span class="wb-theme-swatches" aria-hidden="true">
+                  <span class="wb-theme-swatch" style="--wb-swatch: #16161e"></span>
+                  <span class="wb-theme-swatch" style="--wb-swatch: #1a1b26"></span>
+                  <span class="wb-theme-swatch" style="--wb-swatch: #7aa2f7"></span>
+                </span>
+                <span class="wb-theme-name">Tokyo Night</span>
+                <span class="wb-theme-check" aria-hidden="true">✓</span>
+              </button>
+              <button
+                type="button"
+                class="wb-theme-option"
+                role="menuitemradio"
+                aria-checked="false"
+                data-wb-theme-option="catppuccin-mocha"
+              >
+                <span class="wb-theme-swatches" aria-hidden="true">
+                  <span class="wb-theme-swatch" style="--wb-swatch: #11111b"></span>
+                  <span class="wb-theme-swatch" style="--wb-swatch: #1e1e2e"></span>
+                  <span class="wb-theme-swatch" style="--wb-swatch: #89b4fa"></span>
+                </span>
+                <span class="wb-theme-name">Catppuccin Mocha</span>
+                <span class="wb-theme-check" aria-hidden="true">✓</span>
+              </button>
+            </div>
+          </div>
+          <span class="wb-win-controls" aria-hidden="true">
+            <span class="wb-win-btn">─</span>
+            <span class="wb-win-btn">□</span>
+            <span class="wb-win-btn wb-win-close">×</span>
+          </span>
+        </div>
+      </div>
+
+      <!-- Window body: explorer | center | copilot -->
+      <div class="wb-body" data-copilot="open">
+        <!-- Explorer island -->
+        <aside class="wb-island wb-explorer" aria-label="Connection explorer">
+          <div class="wb-explorer-head">
+            <div class="wb-explorer-title-row">
+              <div class="wb-explorer-title">
+                <span>Explorer</span>
+                <span class="wb-count-pill">8</span>
+              </div>
+              <div class="wb-explorer-actions">
+                <button type="button" class="wb-icon-btn" title="Grouping: Environment" aria-label="Grouping: Environment">
+                  <svg viewBox="0 0 14 14" aria-hidden="true"><use href="#i-layers" /></svg>
+                </button>
+                <button type="button" class="wb-icon-btn" title="New…" aria-label="New connection">
+                  <svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-plus" /></svg>
+                </button>
+              </div>
+            </div>
+            <div class="wb-explorer-search">
+              <div class="wb-search-wrap">
+                <svg viewBox="0 0 14 14" aria-hidden="true"><use href="#i-search" /></svg>
+                <input
+                  id="wb-explorer-search"
+                  type="search"
+                  placeholder="Filter…"
+                  autocomplete="off"
+                  spellcheck="false"
+                  aria-label="Filter connections"
+                />
+              </div>
+            </div>
+          </div>
+
+          <div class="wb-explorer-list" id="wb-explorer-list">
+            <div class="wb-group" data-group>
+              <button type="button" class="wb-group-head" data-group-toggle aria-expanded="true">
+                <svg class="chev" viewBox="0 0 12 12" aria-hidden="true"><use href="#i-chevron" /></svg>
+                <span class="wb-env-dot prod"></span>
+                <span class="wb-group-name">PROD</span>
+                <span class="wb-group-count">4</span>
+              </button>
+              <div class="wb-group-items">
+                <div class="wb-conn-wrap" data-conn-wrap>
+                  <button
+                    type="button"
+                    class="wb-conn is-active is-expanded"
+                    data-view="postgres"
+                    data-crumb="shop-prod / public.orders"
+                    data-search="postgresql postgres shop-prod shop orders customers order_items products databases tables routines sequences ro"
+                  >
+                    <svg class="wb-chev" viewBox="0 0 12 12" aria-hidden="true"><use href="#i-chevron" /></svg>
+                    <span class="wb-conn-icon">
+                      <img src="/icons/services/postgres.svg" alt="" width="18" height="18" />
+                      <span class="wb-online-dot"></span>
+                    </span>
+                    <span class="wb-conn-name">shop-prod</span>
+                    <span class="wb-ro-pill">RO</span>
+                  </button>
+
+                  <div class="wb-tree" data-tree>
+                    <div class="wb-tree-node" data-tree-node>
+                      <button type="button" class="wb-tree-row wb-row-d2" data-tree-toggle aria-expanded="true">
+                        <svg class="wb-chev" viewBox="0 0 12 12" aria-hidden="true"><use href="#i-chevron" /></svg>
+                        <svg class="wb-row-icon" viewBox="0 0 12 12" aria-hidden="true"><use href="#i-folder" /></svg>
+                        <span class="wb-tree-label">Databases</span>
+                        <span class="wb-tree-count-pill">15</span>
+                      </button>
+                      <div class="wb-tree-children">
+                        <div class="wb-tree-node" data-tree-node>
+                          <button type="button" class="wb-tree-row wb-row-d3" data-tree-toggle aria-expanded="true">
+                            <svg class="wb-chev" viewBox="0 0 12 12" aria-hidden="true"><use href="#i-chevron" /></svg>
+                            <svg class="wb-row-icon" viewBox="0 0 12 12" aria-hidden="true"><use href="#i-database" /></svg>
+                            <span class="wb-tree-label wb-tree-label-strong">shop</span>
+                          </button>
+                          <div class="wb-tree-children">
+                            <div class="wb-tree-node" data-tree-node>
+                              <button type="button" class="wb-tree-row wb-row-d4" data-tree-toggle aria-expanded="true">
+                                <svg class="wb-chev" viewBox="0 0 12 12" aria-hidden="true"><use href="#i-chevron" /></svg>
+                                <svg class="wb-row-icon" viewBox="0 0 12 12" aria-hidden="true"><use href="#i-folder" /></svg>
+                                <span class="wb-tree-label">public</span>
+                              </button>
+                              <div class="wb-tree-children">
+                                <div class="wb-tree-node" data-tree-node>
+                                  <button type="button" class="wb-tree-row wb-row-d5" data-tree-toggle aria-expanded="true">
+                                    <svg class="wb-chev" viewBox="0 0 12 12" aria-hidden="true"><use href="#i-chevron" /></svg>
+                                    <svg class="wb-row-icon" viewBox="0 0 12 12" aria-hidden="true"><use href="#i-folder" /></svg>
+                                    <span class="wb-tree-label">Tables</span>
+                                    <span class="wb-tree-count">30</span>
+                                  </button>
+                                  <div class="wb-tree-children">
+                                    <button type="button" class="wb-tree-row wb-table-row wb-row-d6" data-table-row data-view="postgres" data-crumb="shop-prod / public.customers">
+                                      <svg class="wb-chev" viewBox="0 0 12 12" aria-hidden="true"><use href="#i-chevron" /></svg>
+                                      <svg class="wb-row-icon" viewBox="0 0 12 12" aria-hidden="true"><use href="#i-table" /></svg>
+                                      <span class="wb-tree-label">customers</span>
+                                      <span class="wb-row-count">64K</span>
+                                    </button>
+                                    <button type="button" class="wb-tree-row wb-table-row wb-row-d6" data-table-row data-view="postgres" data-crumb="shop-prod / public.orders">
+                                      <svg class="wb-chev" viewBox="0 0 12 12" aria-hidden="true"><use href="#i-chevron" /></svg>
+                                      <svg class="wb-row-icon" viewBox="0 0 12 12" aria-hidden="true"><use href="#i-table" /></svg>
+                                      <span class="wb-tree-label">orders</span>
+                                      <span class="wb-row-count">1.8M</span>
+                                    </button>
+                                    <button type="button" class="wb-tree-row wb-table-row wb-row-d6" data-table-row data-view="postgres" data-crumb="shop-prod / public.order_items">
+                                      <svg class="wb-chev" viewBox="0 0 12 12" aria-hidden="true"><use href="#i-chevron" /></svg>
+                                      <svg class="wb-row-icon" viewBox="0 0 12 12" aria-hidden="true"><use href="#i-table" /></svg>
+                                      <span class="wb-tree-label">order_items</span>
+                                      <span class="wb-row-count">5.1M</span>
+                                    </button>
+                                    <button type="button" class="wb-tree-row wb-table-row wb-row-d6" data-table-row data-view="postgres" data-crumb="shop-prod / public.products">
+                                      <svg class="wb-chev" viewBox="0 0 12 12" aria-hidden="true"><use href="#i-chevron" /></svg>
+                                      <svg class="wb-row-icon" viewBox="0 0 12 12" aria-hidden="true"><use href="#i-table" /></svg>
+                                      <span class="wb-tree-label">products</span>
+                                      <span class="wb-row-count">2.4K</span>
+                                    </button>
+                                  </div>
+                                </div>
+                                <div class="wb-tree-node is-collapsed" data-tree-node>
+                                  <button type="button" class="wb-tree-row wb-row-d5" data-tree-toggle aria-expanded="false">
+                                    <svg class="wb-chev" viewBox="0 0 12 12" aria-hidden="true"><use href="#i-chevron" /></svg>
+                                    <svg class="wb-row-icon" viewBox="0 0 12 12" aria-hidden="true"><use href="#i-function" /></svg>
+                                    <span class="wb-tree-label">Routines</span>
+                                    <span class="wb-tree-count">12</span>
+                                  </button>
+                                  <div class="wb-tree-children">
+                                    <div class="wb-tree-row wb-tree-static wb-row-d6">
+                                      <span class="wb-chev-slot"></span>
+                                      <svg class="wb-row-icon" viewBox="0 0 12 12" aria-hidden="true"><use href="#i-function" /></svg>
+                                      <span class="wb-compact-tag">fn</span>
+                                      <span class="wb-tree-label">refresh_order_totals</span>
+                                    </div>
+                                    <div class="wb-tree-row wb-tree-static wb-row-d6">
+                                      <span class="wb-chev-slot"></span>
+                                      <svg class="wb-row-icon" viewBox="0 0 12 12" aria-hidden="true"><use href="#i-function" /></svg>
+                                      <span class="wb-compact-tag">proc</span>
+                                      <span class="wb-tree-label">cancel_stale_orders</span>
+                                    </div>
+                                  </div>
+                                </div>
+                                <div class="wb-tree-node is-collapsed" data-tree-node>
+                                  <button type="button" class="wb-tree-row wb-row-d5" data-tree-toggle aria-expanded="false">
+                                    <svg class="wb-chev" viewBox="0 0 12 12" aria-hidden="true"><use href="#i-chevron" /></svg>
+                                    <svg class="wb-row-icon" viewBox="0 0 12 12" aria-hidden="true"><use href="#i-list-ordered" /></svg>
+                                    <span class="wb-tree-label">Sequences</span>
+                                    <span class="wb-tree-count">4</span>
+                                  </button>
+                                  <div class="wb-tree-children">
+                                    <div class="wb-tree-row wb-tree-static wb-row-d6">
+                                      <span class="wb-chev-slot"></span>
+                                      <svg class="wb-row-icon" viewBox="0 0 12 12" aria-hidden="true"><use href="#i-list-ordered" /></svg>
+                                      <span class="wb-tree-label">orders_id_seq</span>
+                                      <span class="wb-tree-trail">bigint</span>
+                                    </div>
+                                    <div class="wb-tree-row wb-tree-static wb-row-d6">
+                                      <span class="wb-chev-slot"></span>
+                                      <svg class="wb-row-icon" viewBox="0 0 12 12" aria-hidden="true"><use href="#i-list-ordered" /></svg>
+                                      <span class="wb-tree-label">customers_id_seq</span>
+                                      <span class="wb-tree-trail">bigint</span>
+                                    </div>
+                                  </div>
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="wb-conn-wrap" data-conn-wrap>
+                  <button
+                    type="button"
+                    class="wb-conn"
+                    data-view="mongodb"
+                    data-crumb="shop-prod / shop.orders"
+                    data-search="mongodb mongo mongo-prod shop orders documents collections 64k ro"
+                  >
+                    <svg class="wb-chev" viewBox="0 0 12 12" aria-hidden="true"><use href="#i-chevron" /></svg>
+                    <span class="wb-conn-icon">
+                      <img src="/icons/services/mongodb.svg" alt="" width="18" height="18" />
+                      <span class="wb-online-dot"></span>
+                    </span>
+                    <span class="wb-conn-name">mongo-prod</span>
+                    <span class="wb-ro-pill">RO</span>
+                  </button>
+                </div>
+
+                <div class="wb-conn-wrap" data-conn-wrap>
+                  <button
+                    type="button"
+                    class="wb-conn"
+                    data-view="terminal"
+                    data-crumb="prod-cluster · payments"
+                    data-search="kubernetes k8s terminal prod-cluster cluster payments pods ro"
+                  >
+                    <svg class="wb-chev" viewBox="0 0 12 12" aria-hidden="true"><use href="#i-chevron" /></svg>
+                    <span class="wb-conn-icon">
+                      <img src="/icons/services/kubernetes.svg" alt="" width="18" height="18" />
+                      <span class="wb-online-dot"></span>
+                    </span>
+                    <span class="wb-conn-name">prod-cluster</span>
+                    <span class="wb-ro-pill">RO</span>
+                  </button>
+                </div>
+
+                <div class="wb-conn-wrap" data-conn-wrap>
+                  <button
+                    type="button"
+                    class="wb-conn"
+                    data-view="minio"
+                    data-crumb="prod-exports / exports/2026/"
+                    data-search="minio s3 object storage prod-exports exports bucket 142k ro"
+                  >
+                    <svg class="wb-chev" viewBox="0 0 12 12" aria-hidden="true"><use href="#i-chevron" /></svg>
+                    <span class="wb-conn-icon">
+                      <img src="/icons/services/minio.svg" alt="" width="18" height="18" />
+                      <span class="wb-online-dot"></span>
+                    </span>
+                    <span class="wb-conn-name">prod-exports</span>
+                    <span class="wb-ro-pill">RO</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div class="wb-group" data-group>
+              <button type="button" class="wb-group-head" data-group-toggle aria-expanded="true">
+                <svg class="chev" viewBox="0 0 12 12" aria-hidden="true"><use href="#i-chevron" /></svg>
+                <span class="wb-env-dot dev"></span>
+                <span class="wb-group-name">DEV</span>
+                <span class="wb-group-count">4</span>
+              </button>
+              <div class="wb-group-items">
+                <div class="wb-conn-wrap" data-conn-wrap>
+                  <button
+                    type="button"
+                    class="wb-conn"
+                    data-view="mssql"
+                    data-crumb="billing-dev / dbo.invoices"
+                    data-search="sql server mssql billing-dev billing invoices development dev ro"
+                  >
+                    <svg class="wb-chev" viewBox="0 0 12 12" aria-hidden="true"><use href="#i-chevron" /></svg>
+                    <span class="wb-conn-icon">
+                      <img src="/icons/services/mssql.svg" alt="" width="18" height="18" />
+                      <span class="wb-online-dot"></span>
+                    </span>
+                    <span class="wb-conn-name">billing-dev</span>
+                    <span class="wb-ro-pill">RO</span>
+                  </button>
+                </div>
+                <div class="wb-conn-wrap" data-conn-wrap>
+                  <button
+                    type="button"
+                    class="wb-conn"
+                    data-view="redis"
+                    data-crumb="cache-dev / db0"
+                    data-search="redis cache-dev cache keys dev ro"
+                  >
+                    <svg class="wb-chev" viewBox="0 0 12 12" aria-hidden="true"><use href="#i-chevron" /></svg>
+                    <span class="wb-conn-icon">
+                      <img src="/icons/services/redis.svg" alt="" width="18" height="18" />
+                      <span class="wb-online-dot"></span>
+                    </span>
+                    <span class="wb-conn-name">cache-dev</span>
+                    <span class="wb-ro-pill">RO</span>
+                  </button>
+                </div>
+                <div class="wb-conn-wrap" data-conn-wrap>
+                  <button
+                    type="button"
+                    class="wb-conn"
+                    data-view="rabbitmq"
+                    data-crumb="orders-retry / queues"
+                    data-search="rabbitmq rabbit orders-retry queue queues dev ro"
+                  >
+                    <svg class="wb-chev" viewBox="0 0 12 12" aria-hidden="true"><use href="#i-chevron" /></svg>
+                    <span class="wb-conn-icon">
+                      <img src="/icons/services/rabbitmq.svg" alt="" width="18" height="18" />
+                      <span class="wb-online-dot"></span>
+                    </span>
+                    <span class="wb-conn-name">orders-retry</span>
+                    <span class="wb-ro-pill">RO</span>
+                  </button>
+                </div>
+                <div class="wb-conn-wrap" data-conn-wrap>
+                  <button
+                    type="button"
+                    class="wb-conn"
+                    data-view="jenkins"
+                    data-crumb="deploy-pipeline / #418"
+                    data-search="jenkins deploy-pipeline ci cd builds dev ro"
+                  >
+                    <svg class="wb-chev" viewBox="0 0 12 12" aria-hidden="true"><use href="#i-chevron" /></svg>
+                    <span class="wb-conn-icon">
+                      <img src="/icons/services/jenkins.svg" alt="" width="18" height="18" />
+                      <span class="wb-online-dot"></span>
+                    </span>
+                    <span class="wb-conn-name">deploy-pipeline</span>
+                    <span class="wb-ro-pill">RO</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <p class="wb-empty" data-explorer-empty hidden>No connections match this filter.</p>
+          </div>
+        </aside>
+
+        <!-- Center views -->
+        <main class="wb-center">
+          <!-- 1. PostgreSQL -->
+          <div class="wb-view is-active" data-view-panel="postgres" role="tabpanel" aria-label="PostgreSQL console">
+            <div class="wb-sql-split">
+              <section class="wb-island wb-editor" data-dock-host aria-label="SQL editor">
+                <div class="wb-dock-tabs" data-dock-tabs role="tablist" aria-label="Open tabs">
+                  <div class="wb-dock-tab-scroll">
+                    <button type="button" class="wb-dock-tab is-active" data-view="postgres" data-crumb="shop-prod / public.orders" role="tab" aria-selected="true" title="orders">
+                      <img src="/icons/services/postgres.svg" alt="" width="14" height="14" />
+                      <span class="wb-dock-tab-title">orders</span>
+                      <span class="wb-dock-tab-close" aria-hidden="true"><svg viewBox="0 0 12 12"><use href="#i-close" /></svg></span>
+                    </button>
+                    <button type="button" class="wb-dock-tab" data-view="mongodb" data-crumb="shop-prod / shop.orders" role="tab" aria-selected="false" title="shop.orders">
+                      <img src="/icons/services/mongodb.svg" alt="" width="14" height="14" />
+                      <span class="wb-dock-tab-title">shop.orders</span>
+                      <span class="wb-dock-tab-close" aria-hidden="true"><svg viewBox="0 0 12 12"><use href="#i-close" /></svg></span>
+                    </button>
+                    <button type="button" class="wb-dock-tab" data-view="terminal" data-crumb="prod-cluster · payments" role="tab" aria-selected="false" title="prod-cluster">
+                      <img src="/icons/services/kubernetes.svg" alt="" width="14" height="14" />
+                      <span class="wb-dock-tab-title">prod-cluster</span>
+                      <span class="wb-dock-tab-close" aria-hidden="true"><svg viewBox="0 0 12 12"><use href="#i-close" /></svg></span>
+                    </button>
+                    <button type="button" class="wb-dock-tab" data-view="er" data-crumb="shop-prod / public · schema" role="tab" aria-selected="false" title="ER Diagram">
+                      <svg viewBox="0 0 14 14" fill="none" aria-hidden="true">
+                        <rect x="1.8" y="2.4" width="4.4" height="3.4" rx="1" stroke="currentColor" stroke-width="1.1" />
+                        <rect x="7.8" y="8.2" width="4.4" height="3.4" rx="1" stroke="currentColor" stroke-width="1.1" />
+                        <path d="M6.2 4.1h2.2a2 2 0 0 1 2 2v2.1M7.8 9.9H5.6a2 2 0 0 1-2-2V5.8" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" />
+                      </svg>
+                      <span class="wb-dock-tab-title">ER Diagram</span>
+                      <span class="wb-dock-tab-close" aria-hidden="true"><svg viewBox="0 0 12 12"><use href="#i-close" /></svg></span>
+                    </button>
+                    <button type="button" class="wb-dock-tab" data-view="minio" data-crumb="prod-exports / exports/2026/" role="tab" aria-selected="false" title="prod-exports">
+                      <img src="/icons/services/minio.svg" alt="" width="14" height="14" />
+                      <span class="wb-dock-tab-title">prod-exports</span>
+                      <span class="wb-dock-tab-close" aria-hidden="true"><svg viewBox="0 0 12 12"><use href="#i-close" /></svg></span>
+                    </button>
+                    <button type="button" class="wb-dock-tab" data-view="rabbitmq" data-crumb="orders-retry / queues" role="tab" aria-selected="false" title="orders-retry">
+                      <img src="/icons/services/rabbitmq.svg" alt="" width="14" height="14" />
+                      <span class="wb-dock-tab-title">orders-retry</span>
+                      <span class="wb-dock-tab-close" aria-hidden="true"><svg viewBox="0 0 12 12"><use href="#i-close" /></svg></span>
+                    </button>
+                    <button type="button" class="wb-dock-tab wb-dock-tab-extra" data-view="" role="tab" aria-selected="false" hidden>
+                      <img src="/icons/services/postgres.svg" alt="" width="14" height="14" />
+                      <span class="wb-dock-tab-title"></span>
+                      <span class="wb-dock-tab-close" aria-hidden="true"><svg viewBox="0 0 12 12"><use href="#i-close" /></svg></span>
+                    </button>
+                  </div>
+                  <div class="wb-dock-actions">
+                    <button type="button" class="wb-dock-action" data-split-toggle aria-pressed="false" aria-label="Dock results on right" title="Dock results on right">
+                      <svg class="wb-split-icon-dock-right" viewBox="0 0 14 14" aria-hidden="true"><use href="#i-panel-right" /></svg>
+                      <svg class="wb-split-icon-dock-bottom" viewBox="0 0 14 14" aria-hidden="true"><use href="#i-panel-bottom" /></svg>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="wb-sql-toolbar" role="toolbar" aria-label="SQL toolbar">
+                  <div class="wb-sql-toolbar-left">
+                    <button type="button" class="wb-run-btn" data-run-query title="Run query (Ctrl+Enter)" aria-label="Run query">
+                      <svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-play" /></svg>
+                      <span data-run-label>Run</span>
+                    </button>
+                    <button type="button" class="wb-sql-tool" title="Explain query plan" aria-label="Explain query plan">
+                      <svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-activity" /></svg>
+                      <span>Explain</span>
+                      <svg class="wb-tool-chev" viewBox="0 0 12 12" aria-hidden="true"><use href="#i-chevron" /></svg>
+                    </button>
+                    <button type="button" class="wb-sql-tool" title="Ctrl+Enter execution mode" aria-label="Ctrl+Enter execution mode: At caret">
+                      <svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-layers" /></svg>
+                      <span>At caret</span>
+                      <svg class="wb-tool-chev" viewBox="0 0 12 12" aria-hidden="true"><use href="#i-chevron" /></svg>
+                    </button>
+                    <span class="wb-tool-divider" aria-hidden="true"></span>
+                    <button type="button" class="wb-sql-tool" title="Open AI Copilot" aria-label="Open AI Copilot">
+                      <svg viewBox="0 0 14 14" aria-hidden="true"><use href="#i-copilot" /></svg>
+                      <span>AI</span>
+                    </button>
+                    <span class="wb-tool-divider" aria-hidden="true"></span>
+                    <button type="button" class="wb-sql-tool" title="Page size (rows per query)" aria-label="Page size: 500">
+                      <span class="wb-tool-muted">Limit:</span>
+                      <span class="wb-tool-strong">500</span>
+                      <svg class="wb-tool-chev" viewBox="0 0 12 12" aria-hidden="true"><use href="#i-chevron" /></svg>
+                    </button>
+                    <span class="wb-tool-divider" aria-hidden="true"></span>
+                    <button type="button" class="wb-sql-tool" title="Export CSV" aria-label="Export CSV">
+                      <svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-download" /></svg>
+                      <span>CSV</span>
+                    </button>
+                    <button type="button" class="wb-sql-tool" title="Export JSON" aria-label="Export JSON">
+                      <svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-download" /></svg>
+                      <span>JSON</span>
+                    </button>
+                  </div>
+                  <button type="button" class="wb-db-switcher" title="Switch database" aria-label="Database: shop-prod / shop">
+                    <span class="wb-env-dot prod"></span>
+                    <svg class="wb-db-icon" viewBox="0 0 12 12" aria-hidden="true"><use href="#i-database" /></svg>
+                    <span class="wb-db-profile">shop-prod</span>
+                    <span class="wb-db-sep">·</span>
+                    <span class="wb-db-name">shop</span>
+                    <svg class="wb-tool-chev" viewBox="0 0 12 12" aria-hidden="true"><use href="#i-chevron" /></svg>
+                  </button>
+                </div>
+
+                <div class="wb-code" aria-label="SQL query">
+                  <div class="wb-code-line"><span class="wb-ln">1</span><span class="wb-code-text"><span class="tok-kw">SELECT</span> <span class="tok-punc">*</span></span></div>
+                  <div class="wb-code-line"><span class="wb-ln">2</span><span class="wb-code-text"><span class="tok-kw">FROM</span> <span class="tok-key">"public"</span><span class="tok-punc">.</span><span class="tok-key">"orders"</span></span></div>
+                  <div class="wb-code-line"><span class="wb-ln">3</span><span class="wb-code-text"><span class="tok-kw">WHERE</span> status <span class="tok-op">=</span> <span class="tok-str">'paid'</span></span></div>
+                  <div class="wb-code-line"><span class="wb-ln">4</span><span class="wb-code-text"><span class="tok-kw">ORDER BY</span> created_at <span class="tok-kw">DESC</span></span></div>
+                  <div class="wb-code-line"><span class="wb-ln">5</span><span class="wb-code-text"><span class="tok-kw">LIMIT</span> <span class="tok-num">500</span><span class="tok-punc">;</span></span></div>
+                </div>
+              </section>
+
+              <section class="wb-island wb-result" data-result-island aria-label="Query results">
+                <div class="wb-result-tabs" role="tablist" aria-label="Result panes">
+                  <button type="button" class="wb-result-tab" data-result-tab="output" role="tab" aria-selected="false">
+                    <span>Output</span>
+                    <span class="wb-tab-count">1</span>
+                  </button>
+                  <button type="button" class="wb-result-tab is-active" data-result-tab="orders" role="tab" aria-selected="true">
+                    <span>public.orders</span>
+                    <span class="wb-pin" title="Pinned result">
+                      <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-pin" /></svg>
+                    </span>
+                    <span class="wb-result-tab-close" aria-hidden="true">×</span>
+                  </button>
+                  <span class="wb-result-tab-spacer"></span>
+                  <span class="wb-result-rows-pill" data-result-rows-pill>100 rows</span>
+                </div>
+
+                <div class="wb-result-toolbar" data-result-pane="orders">
+                  <div class="wb-result-toolbar-left">
+                    <button type="button" class="wb-result-mini wb-result-aux is-disabled" tabindex="-1" aria-label="Back (Alt+Left)" title="Back (Alt+Left)">
+                      <svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-arrow-left" /></svg>
+                    </button>
+                    <button type="button" class="wb-result-mini wb-result-aux is-disabled" tabindex="-1" aria-label="Forward (Alt+Right)" title="Forward (Alt+Right)">
+                      <svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-arrow-right" /></svg>
+                    </button>
+                    <span class="wb-result-divider wb-result-aux" aria-hidden="true"></span>
+                    <button type="button" class="wb-result-mini wb-result-aux" aria-label="Copy selected cell" title="Copy selected cell (Ctrl+C)">
+                      <svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-copy" /></svg>
+                    </button>
+                    <span class="wb-result-divider wb-result-aux" aria-hidden="true"></span>
+                    <div class="wb-where-bar">
+                      <span class="wb-where-label">WHERE</span>
+                      <div class="wb-where-input-wrap">
+                        <input
+                          type="text"
+                          data-where-input
+                          placeholder="WHERE condition (e.g. ID = 4)"
+                          autocomplete="off"
+                          spellcheck="false"
+                          aria-label="Filter result rows with WHERE"
+                        />
+                      </div>
+                      <button type="button" class="wb-result-mini wb-where-apply" data-where-apply aria-label="Apply filter" title="Apply filter">
+                        <svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-play" /></svg>
+                      </button>
+                      <button type="button" class="wb-result-mini" data-where-clear aria-label="Clear filter" title="Clear filter">
+                        <svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-close" /></svg>
+                      </button>
+                    </div>
+                  </div>
+                  <button type="button" class="wb-result-mini wb-readonly-badge" title="Read-only connection: editing is disabled" aria-label="Read-only connection">
+                    <svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-lock" /></svg>
+                    <span>Read-only</span>
+                  </button>
+                </div>
+
+                <div class="wb-result-body" data-result-pane="orders">
+                  <table class="wb-table">
+                    <thead>
+                      <tr>
+                        <th><span class="wb-col-key pk"><svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-key" /></svg>id</span></th>
+                        <th><span class="wb-col-key fk"><svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-link" /></svg>customer_id</span></th>
+                        <th class="wb-num">total_cents</th>
+                        <th>status</th>
+                        <th>created_at</th>
+                      </tr>
+                    </thead>
+                    <tbody data-orders-body>
+                      <tr class="wb-order-row" data-status="paid" data-id="ord_48213" data-customer-id="cust_1042" data-total-cents="14990">
+                        <td class="wb-mono">ord_48213</td>
+                        <td class="wb-mono text-faint">cust_1042</td>
+                        <td class="wb-num wb-mono">$149.90</td>
+                        <td><span class="wb-status-chip wb-status-paid">paid</span></td>
+                        <td class="wb-mono text-faint">2026-12-23 09:41</td>
+                      </tr>
+                      <tr class="wb-order-row" data-status="paid" data-id="ord_48212" data-customer-id="cust_2087" data-total-cents="8250">
+                        <td class="wb-mono">ord_48212</td>
+                        <td class="wb-mono text-faint">cust_2087</td>
+                        <td class="wb-num wb-mono">$82.50</td>
+                        <td><span class="wb-status-chip wb-status-paid">paid</span></td>
+                        <td class="wb-mono text-faint">2026-12-23 09:38</td>
+                      </tr>
+                      <tr class="wb-order-row" data-status="pending" data-id="ord_48211" data-customer-id="cust_3310" data-total-cents="24000">
+                        <td class="wb-mono">ord_48211</td>
+                        <td class="wb-mono text-faint">cust_3310</td>
+                        <td class="wb-num wb-mono">$240.00</td>
+                        <td><span class="wb-status-chip wb-status-pending">pending</span></td>
+                        <td class="wb-mono text-faint">2026-12-23 09:31</td>
+                      </tr>
+                      <tr class="wb-order-row" data-status="paid" data-id="ord_48210" data-customer-id="cust_1042" data-total-cents="6420">
+                        <td class="wb-mono">ord_48210</td>
+                        <td class="wb-mono text-faint">cust_1042</td>
+                        <td class="wb-num wb-mono">$64.20</td>
+                        <td><span class="wb-status-chip wb-status-paid">paid</span></td>
+                        <td class="wb-mono text-faint">2026-12-23 09:27</td>
+                      </tr>
+                      <tr class="wb-order-row" data-status="paid" data-id="ord_48209" data-customer-id="cust_4518" data-total-cents="31875">
+                        <td class="wb-mono">ord_48209</td>
+                        <td class="wb-mono text-faint">cust_4518</td>
+                        <td class="wb-num wb-mono">$318.75</td>
+                        <td><span class="wb-status-chip wb-status-paid">paid</span></td>
+                        <td class="wb-mono text-faint">2026-12-23 09:19</td>
+                      </tr>
+                      <tr class="wb-order-row" data-status="pending" data-id="ord_48208" data-customer-id="cust_2087" data-total-cents="1999">
+                        <td class="wb-mono">ord_48208</td>
+                        <td class="wb-mono text-faint">cust_2087</td>
+                        <td class="wb-num wb-mono">$19.99</td>
+                        <td><span class="wb-status-chip wb-status-pending">pending</span></td>
+                        <td class="wb-mono text-faint">2026-12-23 09:12</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                  <p class="wb-empty" data-orders-empty hidden>No rows match this WHERE filter.</p>
+                </div>
+
+                <div class="wb-result-body wb-output-pane" data-result-pane="output" hidden>
+                  <div class="wb-output-line"><span class="ok">✓</span><span>Query OK, 100 rows returned in 14 ms</span></div>
+                  <div class="wb-output-line"><span class="text-faint">plan</span><span>Limit (cost=48210.22..48210.72 rows=50 width=64)</span></div>
+                  <div class="wb-output-line"><span></span><span>↳ Hash Join (cost=1240.00..38210.00 rows=50000 width=64)</span></div>
+                  <div class="wb-output-line"><span></span><span>  Hash Cond: (o.customer_id = c.id)</span></div>
+                  <div class="wb-output-line"><span></span><span>  ↳ Index Scan using orders_created_at_idx on public.orders o</span></div>
+                  <div class="wb-output-line"><span></span><span>  ↳ Hash (cost=980.00..980.00 rows=140000 width=40)</span></div>
+                  <div class="wb-output-line"><span></span><span>      ↳ Seq Scan on public.customers c</span></div>
+                  <div class="wb-output-line"><span class="warn">note</span><span>Read-only session: statement was not modified or committed.</span></div>
+                </div>
+
+                <div class="wb-result-status">
+                  <span class="wb-result-status-left">
+                    <span class="wb-status-dot"></span>
+                    <span data-result-status>100 rows · 14 ms</span>
+                  </span>
+                  <span class="wb-result-hints">
+                    <span class="wb-result-hint"><kbd class="wb-kbd">Tab</kbd><span>snippet</span></span>
+                    <span class="wb-result-hint wb-hint-complete"><kbd class="wb-kbd">Ctrl+Space</kbd><span>complete</span></span>
+                    <span class="wb-result-hint"><kbd class="wb-kbd">Ctrl+Enter</kbd><span>run</span></span>
+                  </span>
+                </div>
+              </section>
+            </div>
+          </div>
+
+          <!-- 2. MongoDB -->
+          <div class="wb-view" data-view-panel="mongodb" role="tabpanel" aria-label="MongoDB documents">
+            <section class="wb-island" data-dock-host>
+              <div class="wb-island-head">
+                <div class="wb-file-tab">
+                  <img src="/icons/services/mongodb.svg" alt="" width="15" height="15" />
+                  <span class="wb-mono">mongo-prod / shop.orders</span>
+                </div>
+                <div class="wb-seg" role="tablist" aria-label="MongoDB query mode">
+                  <button type="button" class="wb-seg-btn is-active" data-mongo-mode="find" role="tab" aria-selected="true">Find</button>
+                  <button type="button" class="wb-seg-btn" data-mongo-mode="aggregate" role="tab" aria-selected="false">Aggregate</button>
+                </div>
+              </div>
+              <div class="wb-mongo-bars">
+                <label class="wb-mongo-field">
+                  <span>Filter</span>
+                  <input
+                    type="text"
+                    data-mongo-filter
+                    placeholder="&#123; &quot;status&quot;: &quot;paid&quot; &#125;"
+                    autocomplete="off"
+                    spellcheck="false"
+                    aria-label="MongoDB filter"
+                  />
+                </label>
+                <div class="wb-mongo-field">
+                  <span>Sort</span>
+                  <div class="wb-mono text-[9.5px] leading-[1.55] text-ink whitespace-nowrap overflow-hidden text-ellipsis">&#123; created_at: -1 &#125;</div>
+                </div>
+                <div class="wb-mongo-field">
+                  <span>Projection</span>
+                  <div class="wb-mono text-[9.5px] leading-[1.55] text-ink whitespace-nowrap overflow-hidden text-ellipsis">&#123; _id: 1, email: 1, status: 1 &#125;</div>
+                </div>
+              </div>
+            </section>
+
+            <section class="wb-island wb-mongo-results" data-mongo-results aria-label="MongoDB results">
+              <div class="wb-island-head">
+                <span class="wb-mono text-[9.5px] text-muted" data-mongo-summary>5 documents · 64K collection</span>
+                <div class="wb-seg" role="tablist" aria-label="MongoDB result display">
+                  <button type="button" class="wb-seg-btn is-active" data-mongo-display="table" role="tab" aria-selected="true">Table</button>
+                  <button type="button" class="wb-seg-btn" data-mongo-display="json" role="tab" aria-selected="false">Extended JSON</button>
+                </div>
+              </div>
+
+              <div class="wb-result-body">
+                <!-- Find / Table -->
+                <div data-mongo-dataset="find" data-mongo-view="table">
+                  <table class="wb-table">
+                    <thead>
+                      <tr>
+                        <th>_id</th>
+                        <th>customer</th>
+                        <th>status</th>
+                        <th class="wb-num">total_cents</th>
+                        <th>created_at</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr
+                        data-mongo-doc
+                        data-doc-id="1"
+                        data-search='objectid 6784a1f2c9e77b0012a3d4e1 customer maya chen email maya@northwind.dev status paid total_cents 14990 decimal128 149.90 created_at date 2026-12-23t09:41:12z'
+                      >
+                        <td class="wb-mono text-faint">…a3d4e1</td>
+                        <td>Maya Chen</td>
+                        <td><span class="wb-status-chip wb-status-paid">paid</span></td>
+                        <td class="wb-num wb-mono">14990</td>
+                        <td class="wb-mono text-faint">2026-12-23 09:41</td>
+                      </tr>
+                      <tr
+                        data-mongo-doc
+                        data-doc-id="2"
+                        data-search='objectid 6784a1f2c9e77b0012a3d4e2 customer liam ortiz email liam@acme.io status paid total_cents 8250 decimal128 82.50 created_at date 2026-12-23t09:38:04z'
+                      >
+                        <td class="wb-mono text-faint">…a3d4e2</td>
+                        <td>Liam Ortiz</td>
+                        <td><span class="wb-status-chip wb-status-paid">paid</span></td>
+                        <td class="wb-num wb-mono">8250</td>
+                        <td class="wb-mono text-faint">2026-12-23 09:38</td>
+                      </tr>
+                      <tr
+                        data-mongo-doc
+                        data-doc-id="3"
+                        data-search='objectid 6784a1f2c9e77b0012a3d4e3 customer sofia nakamura email sofia@lumen.co status pending total_cents 24000 decimal128 240.00 created_at date 2026-12-23t09:31:47z'
+                      >
+                        <td class="wb-mono text-faint">…a3d4e3</td>
+                        <td>Sofia Nakamura</td>
+                        <td><span class="wb-status-chip wb-status-pending">pending</span></td>
+                        <td class="wb-num wb-mono">24000</td>
+                        <td class="wb-mono text-faint">2026-12-23 09:31</td>
+                      </tr>
+                      <tr
+                        data-mongo-doc
+                        data-doc-id="4"
+                        data-search='objectid 6784a1f2c9e77b0012a3d4e4 customer noah petrov email noah@vertex.app status paid total_cents 6420 decimal128 64.20 created_at date 2026-12-23t09:27:19z'
+                      >
+                        <td class="wb-mono text-faint">…a3d4e4</td>
+                        <td>Noah Petrov</td>
+                        <td><span class="wb-status-chip wb-status-paid">paid</span></td>
+                        <td class="wb-num wb-mono">6420</td>
+                        <td class="wb-mono text-faint">2026-12-23 09:27</td>
+                      </tr>
+                      <tr
+                        data-mongo-doc
+                        data-doc-id="5"
+                        data-search='objectid 6784a1f2c9e77b0012a3d4e5 customer ava sinclair email ava@kestrel.dev status pending total_cents 31875 decimal128 318.75 created_at date 2026-12-23t09:19:52z'
+                      >
+                        <td class="wb-mono text-faint">…a3d4e5</td>
+                        <td>Ava Sinclair</td>
+                        <td><span class="wb-status-chip wb-status-pending">pending</span></td>
+                        <td class="wb-num wb-mono">31875</td>
+                        <td class="wb-mono text-faint">2026-12-23 09:19</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+
+                <!-- Find / Extended JSON -->
+                <div data-mongo-dataset="find" data-mongo-view="json" hidden>
+                  <div class="wb-json-list">
+                    <pre class="wb-json-doc" data-mongo-doc data-doc-id="1" data-search='objectid 6784a1f2c9e77b0012a3d4e1 customer maya chen email maya@northwind.dev status paid total_cents 14990 decimal128 149.90 created_at date 2026-12-23t09:41:12z'>&#123;
+  <span class="tok-key">"_id"</span><span class="tok-punc">:</span> <span class="tok-fn">ObjectId</span>(<span class="tok-str">"6784a1f2c9e77b0012a3d4e1"</span>),
+  <span class="tok-key">"customer"</span><span class="tok-punc">:</span> <span class="tok-str">"Maya Chen"</span>,
+  <span class="tok-key">"email"</span><span class="tok-punc">:</span> <span class="tok-str">"maya@northwind.dev"</span>,
+  <span class="tok-key">"status"</span><span class="tok-punc">:</span> <span class="tok-str">"paid"</span>,
+  <span class="tok-key">"total_cents"</span><span class="tok-punc">:</span> <span class="tok-num">14990</span>,
+  <span class="tok-key">"total"</span><span class="tok-punc">:</span> <span class="tok-fn">Decimal128</span>(<span class="tok-str">"149.90"</span>),
+  <span class="tok-key">"created_at"</span><span class="tok-punc">:</span> <span class="tok-fn">Date</span>(<span class="tok-str">"2026-12-23T09:41:12Z"</span>)
+&#125;</pre>
+                    <pre class="wb-json-doc" data-mongo-doc data-doc-id="2" data-search='objectid 6784a1f2c9e77b0012a3d4e2 customer liam ortiz email liam@acme.io status paid total_cents 8250 decimal128 82.50 created_at date 2026-12-23t09:38:04z'>&#123;
+  <span class="tok-key">"_id"</span><span class="tok-punc">:</span> <span class="tok-fn">ObjectId</span>(<span class="tok-str">"6784a1f2c9e77b0012a3d4e2"</span>),
+  <span class="tok-key">"customer"</span><span class="tok-punc">:</span> <span class="tok-str">"Liam Ortiz"</span>,
+  <span class="tok-key">"email"</span><span class="tok-punc">:</span> <span class="tok-str">"liam@acme.io"</span>,
+  <span class="tok-key">"status"</span><span class="tok-punc">:</span> <span class="tok-str">"paid"</span>,
+  <span class="tok-key">"total_cents"</span><span class="tok-punc">:</span> <span class="tok-num">8250</span>,
+  <span class="tok-key">"total"</span><span class="tok-punc">:</span> <span class="tok-fn">Decimal128</span>(<span class="tok-str">"82.50"</span>),
+  <span class="tok-key">"created_at"</span><span class="tok-punc">:</span> <span class="tok-fn">Date</span>(<span class="tok-str">"2026-12-23T09:38:04Z"</span>)
+&#125;</pre>
+                    <pre class="wb-json-doc" data-mongo-doc data-doc-id="3" data-search='objectid 6784a1f2c9e77b0012a3d4e3 customer sofia nakamura email sofia@lumen.co status pending total_cents 24000 decimal128 240.00 created_at date 2026-12-23t09:31:47z'>&#123;
+  <span class="tok-key">"_id"</span><span class="tok-punc">:</span> <span class="tok-fn">ObjectId</span>(<span class="tok-str">"6784a1f2c9e77b0012a3d4e3"</span>),
+  <span class="tok-key">"customer"</span><span class="tok-punc">:</span> <span class="tok-str">"Sofia Nakamura"</span>,
+  <span class="tok-key">"email"</span><span class="tok-punc">:</span> <span class="tok-str">"sofia@lumen.co"</span>,
+  <span class="tok-key">"status"</span><span class="tok-punc">:</span> <span class="tok-str">"pending"</span>,
+  <span class="tok-key">"total_cents"</span><span class="tok-punc">:</span> <span class="tok-num">24000</span>,
+  <span class="tok-key">"total"</span><span class="tok-punc">:</span> <span class="tok-fn">Decimal128</span>(<span class="tok-str">"240.00"</span>),
+  <span class="tok-key">"created_at"</span><span class="tok-punc">:</span> <span class="tok-fn">Date</span>(<span class="tok-str">"2026-12-23T09:31:47Z"</span>)
+&#125;</pre>
+                    <pre class="wb-json-doc" data-mongo-doc data-doc-id="4" data-search='objectid 6784a1f2c9e77b0012a3d4e4 customer noah petrov email noah@vertex.app status paid total_cents 6420 decimal128 64.20 created_at date 2026-12-23t09:27:19z'>&#123;
+  <span class="tok-key">"_id"</span><span class="tok-punc">:</span> <span class="tok-fn">ObjectId</span>(<span class="tok-str">"6784a1f2c9e77b0012a3d4e4"</span>),
+  <span class="tok-key">"customer"</span><span class="tok-punc">:</span> <span class="tok-str">"Noah Petrov"</span>,
+  <span class="tok-key">"email"</span><span class="tok-punc">:</span> <span class="tok-str">"noah@vertex.app"</span>,
+  <span class="tok-key">"status"</span><span class="tok-punc">:</span> <span class="tok-str">"paid"</span>,
+  <span class="tok-key">"total_cents"</span><span class="tok-punc">:</span> <span class="tok-num">6420</span>,
+  <span class="tok-key">"total"</span><span class="tok-punc">:</span> <span class="tok-fn">Decimal128</span>(<span class="tok-str">"64.20"</span>),
+  <span class="tok-key">"created_at"</span><span class="tok-punc">:</span> <span class="tok-fn">Date</span>(<span class="tok-str">"2026-12-23T09:27:19Z"</span>)
+&#125;</pre>
+                    <pre class="wb-json-doc" data-mongo-doc data-doc-id="5" data-search='objectid 6784a1f2c9e77b0012a3d4e5 customer ava sinclair email ava@kestrel.dev status pending total_cents 31875 decimal128 318.75 created_at date 2026-12-23t09:19:52z'>&#123;
+  <span class="tok-key">"_id"</span><span class="tok-punc">:</span> <span class="tok-fn">ObjectId</span>(<span class="tok-str">"6784a1f2c9e77b0012a3d4e5"</span>),
+  <span class="tok-key">"customer"</span><span class="tok-punc">:</span> <span class="tok-str">"Ava Sinclair"</span>,
+  <span class="tok-key">"email"</span><span class="tok-punc">:</span> <span class="tok-str">"ava@kestrel.dev"</span>,
+  <span class="tok-key">"status"</span><span class="tok-punc">:</span> <span class="tok-str">"pending"</span>,
+  <span class="tok-key">"total_cents"</span><span class="tok-punc">:</span> <span class="tok-num">31875</span>,
+  <span class="tok-key">"total"</span><span class="tok-punc">:</span> <span class="tok-fn">Decimal128</span>(<span class="tok-str">"318.75"</span>),
+  <span class="tok-key">"created_at"</span><span class="tok-punc">:</span> <span class="tok-fn">Date</span>(<span class="tok-str">"2026-12-23T09:19:52Z"</span>)
+&#125;</pre>
+                  </div>
+                </div>
+
+                <!-- Aggregate / Table -->
+                <div data-mongo-dataset="aggregate" data-mongo-view="table" hidden>
+                  <table class="wb-table">
+                    <thead>
+                      <tr>
+                        <th>_id (status)</th>
+                        <th class="wb-num">orders</th>
+                        <th class="wb-num">revenue</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr>
+                        <td><span class="wb-status-chip wb-status-pending">pending</span></td>
+                        <td class="wb-num wb-mono">2</td>
+                        <td class="wb-num wb-mono">$558.75</td>
+                      </tr>
+                      <tr>
+                        <td><span class="wb-status-chip wb-status-paid">paid</span></td>
+                        <td class="wb-num wb-mono">3</td>
+                        <td class="wb-num wb-mono">$296.60</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                  <div class="wb-output-line"><span class="text-faint">stage</span><span>$group by status → $sort by revenue desc</span></div>
+                </div>
+
+                <!-- Aggregate / Extended JSON -->
+                <div data-mongo-dataset="aggregate" data-mongo-view="json" hidden>
+                  <div class="wb-json-list">
+                    <pre class="wb-json-doc">&#91;
+  &#123;
+    <span class="tok-key">"_id"</span><span class="tok-punc">:</span> <span class="tok-str">"pending"</span>,
+    <span class="tok-key">"orders"</span><span class="tok-punc">:</span> <span class="tok-num">2</span>,
+    <span class="tok-key">"revenue"</span><span class="tok-punc">:</span> <span class="tok-fn">Decimal128</span>(<span class="tok-str">"558.75"</span>)
+  &#125;,
+  &#123;
+    <span class="tok-key">"_id"</span><span class="tok-punc">:</span> <span class="tok-str">"paid"</span>,
+    <span class="tok-key">"orders"</span><span class="tok-punc">:</span> <span class="tok-num">3</span>,
+    <span class="tok-key">"revenue"</span><span class="tok-punc">:</span> <span class="tok-fn">Decimal128</span>(<span class="tok-str">"296.60"</span>)
+  &#125;
+&#93;</pre>
+                  </div>
+                </div>
+              </div>
+
+              <div class="wb-island-foot">
+                <span>MongoDB 7 · mongo-prod</span>
+                <span class="wb-readonly">
+                  <svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-lock" /></svg>
+                  READ ONLY
+                </span>
+              </div>
+            </section>
+          </div>
+
+          <!-- 3. Kubernetes Terminal -->
+          <div class="wb-view" data-view-panel="terminal" role="tabpanel" aria-label="Kubernetes terminal">
+            <section class="wb-island wb-term" data-dock-host>
+              <div class="wb-term-head">
+                <div class="wb-file-tab">
+                  <img src="/icons/services/kubernetes.svg" alt="" width="15" height="15" />
+                  <span class="wb-mono">prod-cluster · namespace payments</span>
+                </div>
+                <span class="wb-term-iso">
+                  <svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-lock" /></svg>
+                  KUBECONFIG isolated · 0600
+                </span>
+              </div>
+
+              <div class="wb-term-alert">
+                <svg viewBox="0 0 14 14" aria-hidden="true"><use href="#i-alert" /></svg>
+                <span>PRODUCTION: commands run directly against this cluster</span>
+              </div>
+
+              <div class="wb-term-body" data-term-body>
+                <div class="wb-term-output" data-term-output>
+                  <div class="wb-term-line"><span class="t-cyan t-bold">Kestrel Terminal</span> <span class="t-muted">· isolated PTY session</span></div>
+                  <div class="wb-term-line"><span class="t-muted">context:</span> <span class="t-blue">prod-eu</span>  <span class="t-muted">namespace:</span> <span class="t-blue">payments</span></div>
+                  <div class="wb-term-line"><span class="t-muted">kubeconfig:</span> /tmp/kestrel-sessions/ks-8f2a/kubeconfig <span class="t-green">(isolated · 0600)</span></div>
+                  <div class="wb-term-line"><span class="t-muted">Type a command or click a quick-command chip. Try</span> <span class="t-amber">help</span></div>
+                  <div class="wb-term-line"><span class="t-cyan">ops@prod-cluster</span> <span class="t-blue">~</span> <span class="t-muted">$</span> kubectl get pods</div>
+                  <pre class="wb-term-pre"><span class="t-muted">NAME                              READY   STATUS             RESTARTS   AGE</span>
+payments-api-7f9c8d-x2k9          0/1     <span class="t-red">CrashLoopBackOff</span>   7          14m
+payments-worker-6c9b7d-q4w1       1/1     <span class="t-green">Running</span>            0          3h12m
+orders-retry-consumer-5d8f6b-m2n8 1/1     <span class="t-green">Running</span>            0          42m
+postgres-0                        1/1     <span class="t-green">Running</span>            0          2d4h</pre>
+                </div>
+                <div class="wb-term-inputrow">
+                  <span class="wb-term-prompt">ops@prod-cluster <span class="dir">~</span> $</span>
+                  <input
+                    class="wb-term-input"
+                    data-term-input
+                    type="text"
+                    autocomplete="off"
+                    autocapitalize="off"
+                    spellcheck="false"
+                    aria-label="Kubernetes terminal command"
+                    placeholder="type a command or pick a chip…"
+                  />
+                </div>
+              </div>
+
+              <div class="wb-term-chips" aria-label="Quick commands">
+                <span class="wb-chip-label">Quick commands</span>
+                <button type="button" class="wb-chip" data-term-cmd="kubectl get pods">kubectl get pods</button>
+                <button type="button" class="wb-chip" data-term-cmd="kubectl get ns">kubectl get ns</button>
+                <button type="button" class="wb-chip" data-term-cmd="kubectl get svc">kubectl get svc</button>
+                <button type="button" class="wb-chip" data-term-cmd="help">help</button>
+                <button type="button" class="wb-chip" data-term-cmd="clear">clear</button>
+              </div>
+            </section>
+          </div>
+
+          <!-- 4. ER Diagram -->
+          <div class="wb-view" data-view-panel="er" role="tabpanel" aria-label="ER diagram">
+            <section class="wb-island" data-dock-host>
+              <div class="wb-island-head">
+                <div class="wb-file-tab">
+                  <img src="/icons/services/postgres.svg" alt="" width="15" height="15" />
+                  <span class="wb-mono">shop-prod / public · ER Diagram</span>
+                </div>
+                <div class="wb-er-tools">
+                  <span class="wb-legend pk">
+                    <svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-key" /></svg>
+                    PK
+                  </span>
+                  <span class="wb-legend fk">
+                    <svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-link" /></svg>
+                    FK
+                  </span>
+                  <div class="wb-zoom" role="group" aria-label="Diagram zoom">
+                    <button type="button" data-er-zoom="out" aria-label="Zoom out">−</button>
+                    <button type="button" data-er-zoom="reset" data-er-label aria-label="Reset zoom to 100%">100%</button>
+                    <button type="button" data-er-zoom="in" aria-label="Zoom in">+</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="wb-er-viewport" data-er-viewport>
+                <div class="wb-er-stage" data-er-stage>
+                  <svg class="wb-er-edges" viewBox="0 0 640 400" aria-hidden="true">
+                    <defs>
+                      <marker id="er-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                        <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="var(--k-accent)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                      </marker>
+                    </defs>
+                    <path class="er-edge" d="M 174 88 C 200 88, 212 92, 237 92" marker-end="url(#er-arrow)" />
+                    <circle class="er-dot" cx="174" cy="88" r="2.6" />
+                    <text class="er-edge-label" x="188" y="79">1 : N</text>
+
+                    <path class="er-edge" d="M 319 177 C 321 192, 320 206, 319 223" marker-end="url(#er-arrow)" />
+                    <circle class="er-dot" cx="319" cy="177" r="2.6" />
+                    <text class="er-edge-label" x="327" y="205">1 : N</text>
+
+                    <path class="er-edge" d="M 466 268 C 438 268, 428 316, 401 316" marker-end="url(#er-arrow)" />
+                    <circle class="er-dot" cx="466" cy="268" r="2.6" />
+                    <text class="er-edge-label" x="420" y="287">1 : N</text>
+                  </svg>
+
+                  <!-- customers -->
+                  <div class="wb-er-card" style="left: 12px; top: 44px;">
+                    <div class="wb-er-card-head">
+                      <span>customers</span>
+                      <span class="wb-er-count">142K</span>
+                    </div>
+                    <ul>
+                      <li class="pk">
+                        <span class="er-icon"><svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-key" /></svg></span>
+                        <span class="wb-er-col">id</span>
+                        <span class="wb-er-type">uuid</span>
+                      </li>
+                      <li>
+                        <span class="er-icon"></span>
+                        <span class="wb-er-col">email</span>
+                        <span class="wb-er-type">text</span>
+                      </li>
+                      <li>
+                        <span class="er-icon"></span>
+                        <span class="wb-er-col">name</span>
+                        <span class="wb-er-type">text</span>
+                      </li>
+                      <li>
+                        <span class="er-icon"></span>
+                        <span class="wb-er-col">created_at</span>
+                        <span class="wb-er-type">timestamptz</span>
+                      </li>
+                    </ul>
+                  </div>
+
+                  <!-- orders -->
+                  <div class="wb-er-card" style="left: 238px; top: 24px;">
+                    <div class="wb-er-card-head">
+                      <span>orders</span>
+                      <span class="wb-er-count">1.8M</span>
+                    </div>
+                    <ul>
+                      <li class="pk">
+                        <span class="er-icon"><svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-key" /></svg></span>
+                        <span class="wb-er-col">id</span>
+                        <span class="wb-er-type">uuid</span>
+                      </li>
+                      <li class="fk">
+                        <span class="er-icon"><svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-link" /></svg></span>
+                        <span class="wb-er-col">customer_id</span>
+                        <span class="wb-er-type">uuid</span>
+                      </li>
+                      <li>
+                        <span class="er-icon"></span>
+                        <span class="wb-er-col">status</span>
+                        <span class="wb-er-type">text</span>
+                      </li>
+                      <li>
+                        <span class="er-icon"></span>
+                        <span class="wb-er-col">total_cents</span>
+                        <span class="wb-er-type">int4</span>
+                      </li>
+                      <li>
+                        <span class="er-icon"></span>
+                        <span class="wb-er-col">created_at</span>
+                        <span class="wb-er-type">timestamptz</span>
+                      </li>
+                    </ul>
+                  </div>
+
+                  <!-- order_items -->
+                  <div class="wb-er-card" style="left: 238px; top: 224px;">
+                    <div class="wb-er-card-head">
+                      <span>order_items</span>
+                      <span class="wb-er-count">4.2M</span>
+                    </div>
+                    <ul>
+                      <li class="pk">
+                        <span class="er-icon"><svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-key" /></svg></span>
+                        <span class="wb-er-col">id</span>
+                        <span class="wb-er-type">uuid</span>
+                      </li>
+                      <li class="fk">
+                        <span class="er-icon"><svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-link" /></svg></span>
+                        <span class="wb-er-col">order_id</span>
+                        <span class="wb-er-type">uuid</span>
+                      </li>
+                      <li class="fk">
+                        <span class="er-icon"><svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-link" /></svg></span>
+                        <span class="wb-er-col">product_id</span>
+                        <span class="wb-er-type">uuid</span>
+                      </li>
+                      <li>
+                        <span class="er-icon"></span>
+                        <span class="wb-er-col">qty</span>
+                        <span class="wb-er-type">int4</span>
+                      </li>
+                      <li>
+                        <span class="er-icon"></span>
+                        <span class="wb-er-col">unit_cents</span>
+                        <span class="wb-er-type">int4</span>
+                      </li>
+                    </ul>
+                  </div>
+
+                  <!-- products -->
+                  <div class="wb-er-card" style="left: 466px; top: 224px;">
+                    <div class="wb-er-card-head">
+                      <span>products</span>
+                      <span class="wb-er-count">12K</span>
+                    </div>
+                    <ul>
+                      <li class="pk">
+                        <span class="er-icon"><svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-key" /></svg></span>
+                        <span class="wb-er-col">id</span>
+                        <span class="wb-er-type">uuid</span>
+                      </li>
+                      <li>
+                        <span class="er-icon"></span>
+                        <span class="wb-er-col">sku</span>
+                        <span class="wb-er-type">text</span>
+                      </li>
+                      <li>
+                        <span class="er-icon"></span>
+                        <span class="wb-er-col">name</span>
+                        <span class="wb-er-type">text</span>
+                      </li>
+                      <li>
+                        <span class="er-icon"></span>
+                        <span class="wb-er-col">price_cents</span>
+                        <span class="wb-er-type">int4</span>
+                      </li>
+                    </ul>
+                  </div>
+                </div>
+              </div>
+
+              <div class="wb-island-foot">
+                <span>4 tables · 3 relations</span>
+                <span class="wb-readonly">
+                  <svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-lock" /></svg>
+                  READ ONLY
+                </span>
+              </div>
+            </section>
+          </div>
+
+          <!-- 5. MinIO / S3 -->
+          <div class="wb-view" data-view-panel="minio" role="tabpanel" aria-label="MinIO object browser">
+            <section class="wb-island wb-bucket" data-dock-host data-s3-root>
+              <div class="wb-bucket-toolbar" role="toolbar" aria-label="Bucket toolbar">
+                <div class="wb-bucket-toolbar-left">
+                  <button
+                    type="button"
+                    class="wb-tool-btn is-icon-only"
+                    data-s3-up
+                    aria-label="Parent folder"
+                    title="Parent folder (Backspace)"
+                  >
+                    <svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-arrow-up" /></svg>
+                  </button>
+                  <span class="wb-bucket-toolbar-divider" aria-hidden="true"></span>
+                  <nav class="wb-breadcrumbs" data-s3-breadcrumbs aria-label="Bucket path"></nav>
+                </div>
+                <div class="wb-bucket-toolbar-right">
+                  <button
+                    type="button"
+                    class="wb-tool-btn is-icon-only"
+                    data-s3-refresh
+                    aria-label="Refresh"
+                    title="Reload the current prefix"
+                  >
+                    <svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-refresh" /></svg>
+                  </button>
+                  <button
+                    type="button"
+                    class="wb-tool-btn"
+                    data-s3-upload
+                    aria-label="Upload"
+                    title="Upload is disabled in read-only mode"
+                    disabled
+                  >
+                    <svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-upload" /></svg>
+                    <span>Upload</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="wb-tool-btn"
+                    data-s3-download
+                    aria-label="Download"
+                    title="Save the selected object to disk"
+                  >
+                    <svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-download" /></svg>
+                    <span>Download</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="wb-tool-btn"
+                    data-s3-delete
+                    aria-label="Delete"
+                    title="Delete is disabled in read-only mode"
+                    disabled
+                  >
+                    <svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-trash" /></svg>
+                    <span>Delete</span>
+                  </button>
+                  <span class="wb-ro-tag">READ-ONLY</span>
+                </div>
+              </div>
+
+              <div class="wb-bucket-filter">
+                <div class="wb-search-wrap">
+                  <svg viewBox="0 0 14 14" aria-hidden="true"><use href="#i-search" /></svg>
+                  <input
+                    type="search"
+                    data-s3-filter
+                    placeholder="Filter folders & files..."
+                    autocomplete="off"
+                    spellcheck="false"
+                    aria-label="Filter folders and files"
+                  />
+                </div>
+                <span class="wb-bucket-filter-count" data-s3-filter-count hidden></span>
+              </div>
+
+              <div class="wb-bucket-split">
+                <div class="wb-bucket-list" data-s3-list role="listbox" aria-label="Folders and objects"></div>
+                <aside class="wb-bucket-preview" data-s3-preview aria-label="Object preview"></aside>
+              </div>
+
+              <div class="wb-island-foot">
+                <span data-s3-count>0 objects</span>
+                <span class="wb-bucket-prefix" data-s3-prefix>/exports/2026/</span>
+              </div>
+            </section>
+          </div>
+
+          <!-- Bonus snapshot: SQL Server -->
+          <div class="wb-view" data-view-panel="mssql" role="tabpanel" aria-label="SQL Server console">
+            <div class="wb-sql-split">
+              <section class="wb-island wb-editor" data-dock-host>
+                <div class="wb-island-head">
+                  <div class="wb-file-tab">
+                    <img src="/icons/services/mssql.svg" alt="" width="15" height="15" />
+                    <span class="wb-mono">invoice_totals.sql</span>
+                  </div>
+                  <span class="wb-badge-soft wb-mono">Windows Auth</span>
+                </div>
+                <div class="wb-code">
+                  <div class="wb-code-line"><span class="wb-ln">1</span><span class="wb-code-text"><span class="tok-kw">SELECT TOP</span> <span class="tok-num">10</span></span></div>
+                  <div class="wb-code-line"><span class="wb-ln">2</span><span class="wb-code-text">  i.invoice_id<span class="tok-punc">,</span> c.name<span class="tok-punc">,</span> i.amount_cents<span class="tok-punc">,</span> i.due_at</span></div>
+                  <div class="wb-code-line"><span class="wb-ln">3</span><span class="wb-code-text"><span class="tok-kw">FROM</span> dbo.<span class="tok-key">invoices</span> i</span></div>
+                  <div class="wb-code-line"><span class="wb-ln">4</span><span class="wb-code-text"><span class="tok-kw">JOIN</span> dbo.<span class="tok-key">customers</span> c <span class="tok-kw">ON</span> c.id <span class="tok-op">=</span> i.customer_id</span></div>
+                  <div class="wb-code-line"><span class="wb-ln">5</span><span class="wb-code-text"><span class="tok-kw">WHERE</span> i.status <span class="tok-op">=</span> <span class="tok-str">'open'</span></span></div>
+                  <div class="wb-code-line"><span class="wb-ln">6</span><span class="wb-code-text"><span class="tok-kw">ORDER BY</span> i.due_at <span class="tok-kw">ASC</span><span class="tok-punc">;</span></span></div>
+                </div>
+                <div class="wb-island-foot">
+                  <span>SQL Server 2022 · billing-dev</span>
+                  <span class="wb-readonly">
+                    <svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-lock" /></svg>
+                    READ ONLY
+                  </span>
+                </div>
+              </section>
+              <section class="wb-island wb-result">
+                <div class="wb-result-head">
+                  <div class="wb-subtabs">
+                    <span class="wb-subtab is-active">Invoices (top 10)</span>
+                  </div>
+                  <span class="wb-est-pill">≈ 42K rows</span>
+                </div>
+                <div class="wb-result-body">
+                  <table class="wb-table">
+                    <thead>
+                      <tr>
+                        <th>invoice_id</th>
+                        <th>customer</th>
+                        <th class="wb-num">amount_cents</th>
+                        <th>due_at</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr>
+                        <td class="wb-mono">INV-20418</td>
+                        <td>Northwind Logistics</td>
+                        <td class="wb-num wb-mono">$1,240.00</td>
+                        <td class="wb-mono text-faint">2026-12-28</td>
+                      </tr>
+                      <tr>
+                        <td class="wb-mono">INV-20417</td>
+                        <td>Acme Robotics</td>
+                        <td class="wb-num wb-mono">$820.50</td>
+                        <td class="wb-mono text-faint">2026-12-29</td>
+                      </tr>
+                      <tr>
+                        <td class="wb-mono">INV-20416</td>
+                        <td>Lumen Health</td>
+                        <td class="wb-num wb-mono">$2,400.00</td>
+                        <td class="wb-mono text-faint">2026-12-31</td>
+                      </tr>
+                      <tr>
+                        <td class="wb-mono">INV-20415</td>
+                        <td>Vertex Labs</td>
+                        <td class="wb-num wb-mono">$642.00</td>
+                        <td class="wb-mono text-faint">2027-01-04</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+                <div class="wb-island-foot">
+                  <span>4 rows · 9 ms</span>
+                  <span class="wb-readonly">
+                    <svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-lock" /></svg>
+                    READ ONLY
+                  </span>
+                </div>
+              </section>
+            </div>
+          </div>
+
+          <!-- Bonus snapshot: Redis -->
+          <div class="wb-view" data-view-panel="redis" role="tabpanel" aria-label="Redis key inspector">
+            <section class="wb-island" data-dock-host>
+              <div class="wb-island-head">
+                <div class="wb-file-tab">
+                  <img src="/icons/services/redis.svg" alt="" width="15" height="15" />
+                  <span class="wb-mono">cache-dev / db0</span>
+                </div>
+                <span class="wb-badge-soft wb-mono">2,418 keys</span>
+              </div>
+              <div class="wb-s3-split">
+                <div class="wb-s3-list">
+                  <div class="wb-s3-row is-selected">
+                    <span class="wb-file-badge csv">STR</span>
+                    <span class="wb-s3-name">session:8f3a9c1d</span>
+                    <span class="wb-s3-size">TTL 342s</span>
+                  </div>
+                  <div class="wb-s3-row">
+                    <span class="wb-file-badge parquet">HASH</span>
+                    <span class="wb-s3-name">cache:product:4821</span>
+                    <span class="wb-s3-size">TTL 58s</span>
+                  </div>
+                  <div class="wb-s3-row">
+                    <span class="wb-file-badge txt">ZSET</span>
+                    <span class="wb-s3-name">ratelimit:ip:10.0.4.12</span>
+                    <span class="wb-s3-size">TTL 12s</span>
+                  </div>
+                  <div class="wb-s3-row">
+                    <span class="wb-file-badge gz">LIST</span>
+                    <span class="wb-s3-name">queue:seen:orders</span>
+                    <span class="wb-s3-size">TTL 86400s</span>
+                  </div>
+                  <div class="wb-s3-row">
+                    <span class="wb-file-badge pdf">STR</span>
+                    <span class="wb-s3-name">lock:deploy:prod-eu</span>
+                    <span class="wb-s3-size">TTL 24s</span>
+                  </div>
+                </div>
+                <aside class="wb-s3-preview">
+                  <div class="wb-preview-head">
+                    <span class="wb-preview-icon wb-file-badge csv">STR</span>
+                    <div class="min-w-0">
+                      <div class="wb-preview-name">session:8f3a9c1d</div>
+                      <div class="wb-preview-key">cache-dev / db0 · string</div>
+                    </div>
+                  </div>
+                  <dl class="wb-meta">
+                    <dt>Value</dt>
+                    <dd>user_48213 · tenant_acme</dd>
+                    <dt>TTL</dt>
+                    <dd>342 s</dd>
+                    <dt>Encoding</dt>
+                    <dd>embstr</dd>
+                    <dt>Memory</dt>
+                    <dd>112 B</dd>
+                    <dt>Idle</dt>
+                    <dd>3 s</dd>
+                  </dl>
+                </aside>
+              </div>
+              <div class="wb-island-foot">
+                <span>Redis 7.4 · cache-dev</span>
+                <span class="wb-readonly">
+                  <svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-lock" /></svg>
+                  READ ONLY
+                </span>
+              </div>
+            </section>
+          </div>
+
+          <!-- RabbitMQ -->
+          <div class="wb-view" data-view-panel="rabbitmq" role="tabpanel" aria-label="RabbitMQ queues">
+            <section class="wb-island wb-rmq" data-dock-host data-queue-root>
+              <div class="wb-rmq-toolbar" role="toolbar" aria-label="RabbitMQ toolbar">
+                <div class="wb-rmq-toolbar-left">
+                  <span class="wb-rmq-label">VHost</span>
+                  <label class="wb-vhost-pill">
+                    <select data-queue-vhost aria-label="Virtual host">
+                      <option value="/" selected>/</option>
+                    </select>
+                    <svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-chevron" /></svg>
+                  </label>
+                  <span class="wb-tool-divider" aria-hidden="true"></span>
+                  <div class="wb-seg wb-rmq-tabs" role="tablist" aria-label="RabbitMQ entity type">
+                    <button type="button" class="wb-seg-btn is-active" data-queue-tab="queues" role="tab" aria-selected="true">Queues</button>
+                    <button type="button" class="wb-seg-btn" data-queue-tab="exchanges" role="tab" aria-selected="false">Exchanges</button>
+                  </div>
+                </div>
+                <div class="wb-rmq-toolbar-right">
+                  <button
+                    type="button"
+                    class="wb-tool-btn is-icon-only"
+                    data-queue-refresh
+                    aria-label="Refresh"
+                    title="Reload the active list"
+                  >
+                    <svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-refresh" /></svg>
+                  </button>
+                  <button
+                    type="button"
+                    class="wb-tool-btn"
+                    data-queue-publish
+                    aria-label="Publish"
+                    title="Publish is disabled in read-only mode"
+                    disabled
+                  >
+                    <svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-send" /></svg>
+                    <span>Publish</span>
+                  </button>
+                  <span class="wb-ro-tag">READ-ONLY</span>
+                </div>
+              </div>
+
+              <div class="wb-rmq-split">
+                <div class="wb-rmq-list-pane">
+                  <div class="wb-rmq-table-wrap" data-queue-table="queues">
+                    <div class="wb-rmq-table-scroll">
+                      <div class="wb-rmq-thead" role="row">
+                        <span role="columnheader">Name</span>
+                        <span role="columnheader">State</span>
+                        <span role="columnheader" class="wb-rmq-num">Ready</span>
+                        <span role="columnheader" class="wb-rmq-num">Unacked</span>
+                        <span role="columnheader" class="wb-rmq-num">Consumers</span>
+                        <span role="columnheader" class="wb-rmq-num">In/s</span>
+                        <span role="columnheader" class="wb-rmq-num">Out/s</span>
+                      </div>
+                      <div class="wb-rmq-tbody" data-queue-rows role="listbox" aria-label="Queues"></div>
+                    </div>
+                  </div>
+                  <div class="wb-rmq-table-wrap" data-queue-table="exchanges" hidden>
+                    <div class="wb-rmq-table-scroll">
+                      <div class="wb-rmq-thead wb-rmq-thead-exchanges" role="row">
+                        <span role="columnheader">Name</span>
+                        <span role="columnheader">Type</span>
+                        <span role="columnheader" class="wb-rmq-num">Durable</span>
+                        <span role="columnheader" class="wb-rmq-num">Internal</span>
+                      </div>
+                      <div class="wb-rmq-tbody" data-exchange-rows role="listbox" aria-label="Exchanges"></div>
+                    </div>
+                  </div>
+                </div>
+                <aside class="wb-rmq-details" data-queue-details aria-label="Queue inspector"></aside>
+              </div>
+
+              <div class="wb-island-foot">
+                <span data-queue-status>Peeked 2 message(s) from orders.retry</span>
+                <span class="wb-rmq-vhost-foot" data-queue-vhost-foot>vhost /</span>
+              </div>
+            </section>
+          </div>
+
+          <!-- Bonus snapshot: Jenkins -->
+          <div class="wb-view" data-view-panel="jenkins" role="tabpanel" aria-label="Jenkins console">
+            <section class="wb-island wb-term" data-dock-host>
+              <div class="wb-term-head">
+                <div class="wb-file-tab">
+                  <img src="/icons/services/jenkins.svg" alt="" width="15" height="15" />
+                  <span class="wb-mono">deploy-pipeline #418 · Console Output</span>
+                </div>
+                <span class="wb-badge-soft wb-mono">main</span>
+              </div>
+              <div class="wb-term-body" style="cursor: default;">
+                <pre class="wb-term-pre"><span class="t-muted">[2026-12-23T09:46:02Z]</span> <span class="t-cyan">Started by GitHub push to main (a1f9c2e)</span>
+<span class="t-muted">[2026-12-23T09:46:03Z]</span> <span class="t-blue">[Pipeline] stage</span> Checkout
+<span class="t-muted">[2026-12-23T09:46:08Z]</span> <span class="t-blue">[Pipeline] stage</span> Test
+<span class="t-muted">[2026-12-23T09:47:21Z]</span> <span class="t-green">test result: ok. 412 passed; 0 failed; 0 ignored</span>
+<span class="t-muted">[2026-12-23T09:47:22Z]</span> <span class="t-blue">[Pipeline] stage</span> Build (dist)
+<span class="t-muted">[2026-12-23T09:52:47Z]</span> <span class="t-purple">Compiling</span> kestrel v0.1.0
+<span class="t-muted">[2026-12-23T09:53:19Z]</span> <span class="t-purple">Finished</span> `dist` profile in 5m 57s
+<span class="t-muted">[2026-12-23T09:53:24Z]</span> Archive kestrel.exe <span class="t-muted">(81.4 MB)</span>
+<span class="t-muted">[2026-12-23T09:53:31Z]</span> <span class="t-amber">Uploading artifacts to release draft v0.1.0…</span>
+<span class="t-muted">[2026-12-23T09:53:44Z]</span> <span class="t-green t-bold">Finished: SUCCESS</span></pre>
+              </div>
+              <div class="wb-term-chips">
+                <span class="wb-chip-label">Build</span>
+                <span class="wb-chip">#418 · main · 7m 42s</span>
+                <span class="wb-chip">rustls + ring ✓</span>
+                <span class="wb-chip">412 tests ✓</span>
+              </div>
+            </section>
+          </div>
+        </main>
+
+        <!-- Copilot island -->
+        <aside class="wb-island wb-copilot" data-copilot-panel aria-label="Kestrel Copilot">
+          <div class="wb-copilot-inner">
+            <div class="wb-copilot-head">
+              <div class="wb-copilot-head-row">
+                <div class="wb-copilot-title">
+                  <span class="wb-copilot-orb">
+                    <svg viewBox="0 0 14 14" aria-hidden="true"><use href="#i-copilot" /></svg>
+                  </span>
+                  <span>Kestrel Copilot</span>
+                </div>
+                <span class="wb-ro-pill">
+                  <svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-lock" /></svg>
+                  READ-ONLY
+                </span>
+              </div>
+
+              <div class="wb-copilot-scope-row">
+                <div class="wb-copilot-scope-left">
+                  <span class="wb-env-tag prod">PROD</span>
+                  <button
+                    type="button"
+                    class="wb-sources-pill"
+                    data-sources-toggle
+                    aria-expanded="false"
+                    aria-controls="wb-sources-pop"
+                    title="Choose which sources Copilot can query"
+                  >
+                    <span class="wb-sources-prefix">Sources</span>
+                    <img src="/icons/services/postgres.svg" alt="" width="13" height="13" data-sources-icon />
+                    <span class="wb-sources-name" data-sources-name>shop-prod</span>
+                    <span class="wb-sources-more" data-sources-more>+1</span>
+                    <svg class="wb-sources-chev" viewBox="0 0 12 12" aria-hidden="true"><use href="#i-chevron" /></svg>
+                  </button>
+                </div>
+
+                <div class="wb-copilot-actions">
+                  <button type="button" class="wb-copilot-action" data-copilot-new-chat title="Start a new conversation">New chat</button>
+                  <button type="button" class="wb-copilot-icon-btn" aria-label="Conversation history" title="Conversation history">
+                    <svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-clock" /></svg>
+                  </button>
+                  <button type="button" class="wb-copilot-icon-btn" aria-label="AI settings" title="AI settings">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-settings" /></svg>
+                  </button>
+                  <button type="button" class="wb-copilot-icon-btn" data-copilot-close aria-label="Close Copilot" title="Close Copilot">
+                    <svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-close" /></svg>
+                  </button>
+                </div>
+              </div>
+
+              <div class="wb-copilot-endpoint">
+                <svg viewBox="0 0 14 14" aria-hidden="true"><use href="#i-copilot" /></svg>
+                <span>Sends to api.openai.com</span>
+              </div>
+
+              <div class="wb-sources-pop" id="wb-sources-pop" data-sources-pop hidden>
+                <div class="wb-sources-pop-head">
+                  <span>Sources in PROD</span>
+                  <span class="wb-sources-pop-actions">
+                    <button type="button" class="wb-source-mini" data-sources-all>All</button>
+                    <button type="button" class="wb-source-mini" data-sources-active>Active only</button>
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  class="wb-source-row is-checked"
+                  data-source-row
+                  data-source-name="shop-prod"
+                  data-source-kind="PostgreSQL"
+                  data-source-icon="/icons/services/postgres.svg"
+                >
+                  <span class="wb-source-check">✓</span>
+                  <img src="/icons/services/postgres.svg" alt="" width="12" height="12" />
+                  <span class="wb-source-name">shop-prod</span>
+                  <span class="wb-source-kind">PostgreSQL</span>
+                </button>
+                <button
+                  type="button"
+                  class="wb-source-row is-checked"
+                  data-source-row
+                  data-source-name="mongo-prod"
+                  data-source-kind="MongoDB"
+                  data-source-icon="/icons/services/mongodb.svg"
+                >
+                  <span class="wb-source-check">✓</span>
+                  <img src="/icons/services/mongodb.svg" alt="" width="12" height="12" />
+                  <span class="wb-source-name">mongo-prod</span>
+                  <span class="wb-source-kind">MongoDB</span>
+                </button>
+                <button
+                  type="button"
+                  class="wb-source-row"
+                  data-source-row
+                  data-source-name="prod-cluster"
+                  data-source-kind="Kubernetes"
+                  data-source-icon="/icons/services/kubernetes.svg"
+                >
+                  <span class="wb-source-check"></span>
+                  <img src="/icons/services/kubernetes.svg" alt="" width="12" height="12" />
+                  <span class="wb-source-name">prod-cluster</span>
+                  <span class="wb-source-kind">Kubernetes</span>
+                </button>
+                <button
+                  type="button"
+                  class="wb-source-row"
+                  data-source-row
+                  data-source-name="prod-exports"
+                  data-source-kind="MinIO"
+                  data-source-icon="/icons/services/minio.svg"
+                >
+                  <span class="wb-source-check"></span>
+                  <img src="/icons/services/minio.svg" alt="" width="12" height="12" />
+                  <span class="wb-source-name">prod-exports</span>
+                  <span class="wb-source-kind">MinIO</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="wb-copilot-scroll" data-copilot-scroll>
+              <div class="wb-chat-user">
+                <p>Why is <code>orders.retry</code> RabbitMQ queue backing up?</p>
+              </div>
+
+              <div class="wb-tool-list" aria-label="Copilot tool calls">
+                <div class="wb-tool-chip">
+                  <span class="wb-tool-check" aria-hidden="true">✓</span>
+                  <span class="wb-tool-name">queue_describe</span>
+                  <span class="wb-tool-dot" aria-hidden="true">·</span>
+                  <span class="wb-tool-ms">18 ms</span>
+                </div>
+                <div class="wb-tool-chip">
+                  <span class="wb-tool-check" aria-hidden="true">✓</span>
+                  <span class="wb-tool-name">k8s_logs</span>
+                  <span class="wb-tool-dot" aria-hidden="true">·</span>
+                  <span class="wb-tool-ms">42 ms</span>
+                </div>
+                <div class="wb-tool-chip">
+                  <span class="wb-tool-check" aria-hidden="true">✓</span>
+                  <span class="wb-tool-name">sql_explain</span>
+                  <span class="wb-tool-dot" aria-hidden="true">·</span>
+                  <span class="wb-tool-ms">27 ms</span>
+                </div>
+              </div>
+
+              <div class="wb-chat-assistant">
+                <p>
+                  <strong>Root cause:</strong> <code>payments-api</code> pods are crash-looping
+                  (<code>OOMKilled</code>, exit 137) after deploy <code>2.4.1</code>. Consumers can't ack,
+                  so <code>orders.retry</code> has 48.2K ready messages and rising.
+                </p>
+                <p>
+                  <code>k8s_logs</code> shows failures while acknowledging <code>order.retry</code>;
+                  <code>sql_explain</code> flags a 4.2s sequential scan on
+                  <code>orders(status, created_at)</code> with no composite index.
+                </p>
+                <div class="wb-chat-callout">
+                  <div class="wb-chat-callout-title">Suggested next steps</div>
+                  <ul>
+                    <li>Roll back <code>payments-api</code> to 2.3.9 or raise its memory limit.</li>
+                    <li>Add an index on <code>orders(status, created_at)</code>.</li>
+                  </ul>
+                </div>
+                <div class="wb-redacted-snippet">
+                  <div class="wb-redacted-head">
+                    <span>amqp_url</span>
+                    <span class="wb-redacted-badge">[REDACTED]</span>
+                  </div>
+                  <code>amqp://[REDACTED]@rabbitmq:5672</code>
+                </div>
+              </div>
+            </div>
+
+            <div class="wb-copilot-foot">
+              <div class="wb-copilot-composer">
+                <input
+                  type="text"
+                  class="wb-copilot-input"
+                  data-copilot-input
+                  placeholder="Ask about your schema or data…"
+                  autocomplete="off"
+                  spellcheck="false"
+                  aria-label="Ask Copilot"
+                />
+                <button type="button" class="wb-copilot-send" data-copilot-send aria-label="Send prompt">
+                  <svg viewBox="0 0 14 14" aria-hidden="true"><use href="#i-send" /></svg>
+                  <span>Send</span>
+                </button>
+              </div>
+              <p class="wb-copilot-hint">Enter to send. SQL is read-only until you insert or run it.</p>
+            </div>
+          </div>
+        </aside>
+      </div>
+
+      <!-- Status bar -->
+      <div class="wb-statusbar">
+        <span class="wb-statusbar-left">
+          <span>8 connections</span>
+          <span class="wb-statusbar-profile">
+            <span data-wb-profile>shop-prod</span>
+            <span class="wb-env-tag prod" data-wb-env>PROD</span>
+          </span>
+        </span>
+        <span class="wb-statusbar-right">Kestrel v0.1.0</span>
+      </div>
+    </div>
+
+    <p class="mt-4 text-sm text-muted">
+      This is a working demo. Open a tab, run the query, or type a <span class="inline-code">kubectl</span> command.
+      It runs entirely in your browser.
+    </p>
+  </div>
+</section>
+
+<script>
+  import '../scripts/workbench';
+</script>

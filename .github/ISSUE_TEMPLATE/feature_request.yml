@@ -1,0 +1,60 @@
+name: Feature Request
+description: Suggest a new capability or improvement for Kestrel
+title: "feat: "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for suggesting an improvement. Please describe the problem first, then the proposed solution. Do not include secrets, credentials, or private hostnames.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - PostgreSQL
+        - SQL Server / MSSQL
+        - MongoDB
+        - Redis
+        - RabbitMQ
+        - Kubernetes
+        - MinIO / S3
+        - Jenkins
+        - Kestrel Copilot
+        - UI / UX
+        - Import / export
+        - Build / tooling
+        - Documentation
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow is difficult or missing today?
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      description: Describe the behavior or UI you would like to see.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Any workarounds or alternative approaches.
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched existing issues and discussions before opening this request.
+          required: true
+        - label: I removed secrets, credentials, and private hostnames from this request.
+          required: true

@@ -1,0 +1,26 @@
+[package]
+name = "kestrel-provider-mssql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kestrel-core.workspace = true
+tokio = { workspace = true, features = ["net", "rt", "time", "sync", "macros"] }
+tokio-util = { workspace = true, features = ["compat"] }
+futures-util = { version = "0.3", default-features = false }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+async-trait.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+
+# Windows-clean TLS: tiberius' rustls backend (ring) only. Never enable native-tls or
+# integrated-auth-gssapi here; `scripts/check-tls-deps.sh` enforces that.
+tiberius = { version = "0.12", default-features = false, features = ["tds73", "rustls", "chrono", "sql-browser-tokio"] }
+
+[target.'cfg(windows)'.dependencies]
+tiberius = { version = "0.12", default-features = false, features = ["tds73", "rustls", "chrono", "sql-browser-tokio", "winauth"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

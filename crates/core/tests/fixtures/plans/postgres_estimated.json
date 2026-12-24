@@ -1,0 +1,45 @@
+[
+  {
+    "Plan": {
+      "Node Type": "Hash Join",
+      "Startup Cost": 10.0,
+      "Total Cost": 200.0,
+      "Plan Rows": 100,
+      "Hash Cond": "(o.customer_id = c.id)",
+      "Plans": [
+        {
+          "Node Type": "Seq Scan",
+          "Parent Relationship": "Outer",
+          "Relation Name": "orders",
+          "Schema": "public",
+          "Alias": "o",
+          "Startup Cost": 0.0,
+          "Total Cost": 120.0,
+          "Plan Rows": 10000,
+          "Filter": "(status = 'open')",
+          "Output": ["id", "customer_id", "status"]
+        },
+        {
+          "Node Type": "Hash",
+          "Parent Relationship": "Inner",
+          "Startup Cost": 10.0,
+          "Total Cost": 10.0,
+          "Plan Rows": 100,
+          "Plans": [
+            {
+              "Node Type": "Seq Scan",
+              "Relation Name": "customers",
+              "Schema": "public",
+              "Alias": "c",
+              "Startup Cost": 0.0,
+              "Total Cost": 5.0,
+              "Plan Rows": 100,
+              "Output": ["id", "name"]
+            }
+          ]
+        }
+      ]
+    },
+    "Planning Time": 1.0
+  }
+]
