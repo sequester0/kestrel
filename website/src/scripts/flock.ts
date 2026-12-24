@@ -12,10 +12,37 @@ const NARROWEST_GAP = 80;
 const SHADES = 12;
 
 type Rgb = [number, number, number];
+type SiteTheme = 'dark' | 'light';
 
-// The logo's facets: light and dark blue for calm, light and dark amber for alarmed.
-const LIGHT: [Rgb, Rgb] = [[56, 189, 248], [245, 158, 11]];
-const DARK: [Rgb, Rgb] = [[2, 132, 199], [217, 119, 6]];
+interface FlockPalette {
+  lightCalm: Rgb;
+  lightAlarm: Rgb;
+  darkCalm: Rgb;
+  darkAlarm: Rgb;
+}
+
+// The logo's facets: two blues for calm, two ambers for alarmed. Light mode uses deeper
+// ink-friendly shades so the flock stays crisp on the off-white page instead of glowing.
+const DARK_PALETTE: FlockPalette = {
+  lightCalm: [56, 189, 248],
+  lightAlarm: [245, 158, 11],
+  darkCalm: [2, 132, 199],
+  darkAlarm: [217, 119, 6],
+};
+const LIGHT_PALETTE: FlockPalette = {
+  lightCalm: [56, 189, 248],
+  lightAlarm: [217, 119, 6],
+  darkCalm: [2, 132, 199],
+  darkAlarm: [180, 83, 9],
+};
+
+function readSiteTheme(): SiteTheme {
+  return document.documentElement.dataset.siteTheme === 'light' ? 'light' : 'dark';
+}
+
+function paletteFor(theme: SiteTheme): FlockPalette {
+  return theme === 'light' ? LIGHT_PALETTE : DARK_PALETTE;
+}
 
 interface Box {
   left: number;
@@ -161,8 +188,10 @@ export function startFlock(canvas: HTMLCanvasElement, section: HTMLElement, demo
   const context = canvas.getContext('2d');
   if (!context) return;
 
-  const light = ramp(LIGHT);
-  const dark = ramp(DARK);
+  let activeTheme = readSiteTheme();
+  let palette = paletteFor(activeTheme);
+  let light = ramp([palette.lightCalm, palette.lightAlarm]);
+  let dark = ramp([palette.darkCalm, palette.darkAlarm]);
   let width = canvas.clientWidth;
   let height = canvas.clientHeight;
   // Top and bottom come from the section, because the window slides in on load.
@@ -240,6 +269,18 @@ export function startFlock(canvas: HTMLCanvasElement, section: HTMLElement, demo
   );
   document.documentElement.addEventListener('pointerleave', () => {
     cursor = null;
+  });
+
+  new MutationObserver(() => {
+    const next = readSiteTheme();
+    if (next === activeTheme) return;
+    activeTheme = next;
+    palette = paletteFor(next);
+    light = ramp([palette.lightCalm, palette.lightAlarm]);
+    dark = ramp([palette.darkCalm, palette.darkAlarm]);
+  }).observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ['data-site-theme'],
   });
 
   canvas.classList.add('is-ready');

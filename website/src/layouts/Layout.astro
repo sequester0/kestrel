@@ -36,12 +36,12 @@ const structuredData = {
 ---
 
 <!doctype html>
-<html lang="en">
+<html lang="en" data-site-theme="dark">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="generator" content={Astro.generator} />
-    <meta name="color-scheme" content="dark" />
+    <meta name="color-scheme" content="dark light" />
 
     <title>{title}</title>
     <meta name="description" content={description} />
@@ -53,6 +53,20 @@ const structuredData = {
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="apple-touch-icon" href="/favicon.svg" />
     <meta name="theme-color" content="#0A0A0A" />
+
+    <script is:inline>
+      (() => {
+        try {
+          const stored = localStorage.getItem('kestrel-site-theme');
+          const theme = stored === 'light' ? 'light' : 'dark';
+          document.documentElement.dataset.siteTheme = theme;
+          const meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', theme === 'light' ? '#FAFAFA' : '#0A0A0A');
+        } catch {
+          document.documentElement.dataset.siteTheme = 'dark';
+        }
+      })();
+    </script>
 
     <!-- Open Graph -->
     <meta property="og:type" content="website" />

@@ -12,6 +12,21 @@ type ViewId =
 type ResultTab = 'orders' | 'output';
 type MongoMode = 'find' | 'aggregate';
 type MongoDisplay = 'table' | 'json';
+type WorkbenchTheme =
+  | 'kestrel-midnight'
+  | 'kestrel-dark'
+  | 'kestrel-light'
+  | 'tokyo-night'
+  | 'catppuccin-mocha';
+type SiteTheme = 'dark' | 'light';
+
+const WORKBENCH_THEME_LABELS: Record<WorkbenchTheme, string> = {
+  'kestrel-midnight': 'Kestrel Midnight',
+  'kestrel-dark': 'Kestrel Dark',
+  'kestrel-light': 'Kestrel Light',
+  'tokyo-night': 'Tokyo Night',
+  'catppuccin-mocha': 'Catppuccin Mocha',
+};
 
 interface QueueSampleMessage {
   messageId: string;
@@ -24,6 +39,8 @@ interface QueueSampleMessage {
 interface WorkbenchState {
   view: ViewId;
   split: 'bottom' | 'right';
+  wbTheme: WorkbenchTheme;
+  wbThemeManual: boolean;
   copilotOpen: boolean;
   sidebarOpen: boolean;
   activeResultTab: ResultTab;
@@ -78,6 +95,8 @@ const SQL_VIEWS: ReadonlySet<ViewId> = new Set(['postgres', 'mssql']);
 const state: WorkbenchState = {
   view: 'postgres',
   split: 'bottom',
+  wbTheme: 'kestrel-midnight',
+  wbThemeManual: false,
   copilotOpen: true,
   sidebarOpen: true,
   activeResultTab: 'orders',
@@ -400,6 +419,103 @@ function initSplitToggle(): void {
     toggle.setAttribute('aria-label', label);
     toggle.setAttribute('title', label);
   });
+}
+
+function isWorkbenchTheme(value: string | undefined): value is WorkbenchTheme {
+  return value !== undefined && value in WORKBENCH_THEME_LABELS;
+}
+
+function readSiteTheme(): SiteTheme {
+  return document.documentElement.dataset.siteTheme === 'light' ? 'light' : 'dark';
+}
+
+function initWorkbenchTheme(): void {
+  const root = $<HTMLElement>('.workbench') ?? $('#wb-window');
+  const toggle = $<HTMLButtonElement>('[data-wb-theme-toggle]', root ?? document);
+  const menu = $<HTMLElement>('[data-wb-theme-menu]', root ?? document);
+  if (!root || !toggle || !menu) return;
+
+  const options = $$<HTMLButtonElement>('[data-wb-theme-option]', menu);
+  const current = $<HTMLElement>('[data-wb-theme-current]', menu);
+
+  const setOpen = (open: boolean): void => {
+    menu.hidden = !open;
+    toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (open) {
+      const active = options.find((option) => option.classList.contains('is-active')) ?? options[0];
+      active?.focus({ preventScroll: true });
+    }
+  };
+
+  const applyTheme = (theme: WorkbenchTheme, manual = false): void => {
+    state.wbTheme = theme;
+    if (manual) state.wbThemeManual = true;
+    root.dataset.wbTheme = theme;
+    options.forEach((option) => {
+      const active = option.dataset.wbThemeOption === theme;
+      option.classList.toggle('is-active', active);
+      option.setAttribute('aria-checked', active ? 'true' : 'false');
+    });
+    const label = WORKBENCH_THEME_LABELS[theme];
+    if (current) current.textContent = label;
+    toggle.setAttribute('aria-label', `Workbench theme: ${label}`);
+    toggle.title = `Workbench theme: ${label}`;
+  };
+
+  options.forEach((option) => {
+    option.addEventListener('click', () => {
+      const theme = option.dataset.wbThemeOption;
+      if (!isWorkbenchTheme(theme)) return;
+      applyTheme(theme, true);
+      setOpen(false);
+      toggle.focus({ preventScroll: true });
+    });
+  });
+
+  toggle.addEventListener('click', (event) => {
+    event.stopPropagation();
+    setOpen(menu.hidden);
+  });
+
+  document.addEventListener('click', (event) => {
+    if (menu.hidden) return;
+    const target = event.target as Node | null;
+    if (target && (menu.contains(target) || toggle.contains(target))) return;
+    setOpen(false);
+  });
+
+  document.addEventListener('keydown', (event) => {
+    if (menu.hidden) return;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      setOpen(false);
+      toggle.focus({ preventScroll: true });
+      return;
+    }
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      const currentIndex = options.indexOf(document.activeElement as HTMLButtonElement);
+      if (currentIndex < 0) return;
+      event.preventDefault();
+      const delta = event.key === 'ArrowDown' ? 1 : -1;
+      const next = options[(currentIndex + delta + options.length) % options.length];
+      next?.focus({ preventScroll: true });
+    }
+  });
+
+  const syncWithSiteTheme = (siteTheme: SiteTheme): void => {
+    if (state.wbThemeManual) return;
+    applyTheme(siteTheme === 'light' ? 'kestrel-light' : 'kestrel-midnight');
+  };
+
+  window.addEventListener('kestrel:site-theme', (event) => {
+    const detail = (event as CustomEvent<{ theme?: string }>).detail;
+    const theme: SiteTheme =
+      detail?.theme === 'light' || detail?.theme === 'dark' ? detail.theme : readSiteTheme();
+    syncWithSiteTheme(theme);
+  });
+
+  applyTheme(readSiteTheme() === 'light' ? 'kestrel-light' : 'kestrel-midnight');
 }
 
 function setCopilotOpen(open: boolean): void {
@@ -2017,6 +2133,7 @@ function initWorkbench(): void {
   initTabs();
   initExplorer();
   initSplitToggle();
+  initWorkbenchTheme();
   initCopilotToggle();
   initCopilotScope();
   initCopilotComposer();

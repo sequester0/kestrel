@@ -1,5 +1,51 @@
 import { startFlock } from './flock';
 
+type SiteTheme = 'dark' | 'light';
+const SITE_THEME_KEY = 'kestrel-site-theme';
+
+function readSiteTheme(): SiteTheme {
+  try {
+    return localStorage.getItem(SITE_THEME_KEY) === 'light' ? 'light' : 'dark';
+  } catch {
+    return 'dark';
+  }
+}
+
+function applySiteTheme(theme: SiteTheme, persist: boolean): void {
+  document.documentElement.dataset.siteTheme = theme;
+
+  const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+  if (meta) meta.content = theme === 'light' ? '#FAFAFA' : '#0A0A0A';
+
+  const label = theme === 'light' ? 'Switch to dark theme' : 'Switch to light theme';
+  document.querySelectorAll<HTMLButtonElement>('[data-site-theme-toggle]').forEach((button) => {
+    button.setAttribute('aria-label', label);
+    button.title = label;
+  });
+
+  if (persist) {
+    try {
+      localStorage.setItem(SITE_THEME_KEY, theme);
+    } catch {
+      /* storage unavailable: keep the session toggle */
+    }
+  }
+
+  window.dispatchEvent(new CustomEvent('kestrel:site-theme', { detail: { theme } }));
+}
+
+function initSiteTheme(): void {
+  let theme = readSiteTheme();
+  applySiteTheme(theme, false);
+
+  document.querySelectorAll<HTMLButtonElement>('[data-site-theme-toggle]').forEach((button) => {
+    button.addEventListener('click', () => {
+      theme = theme === 'dark' ? 'light' : 'dark';
+      applySiteTheme(theme, true);
+    });
+  });
+}
+
 function initMobileMenu(): void {
   const toggle = document.querySelector<HTMLButtonElement>('[data-menu-toggle]');
   const menu = document.querySelector<HTMLElement>('[data-mobile-menu]');
@@ -139,6 +185,7 @@ function initFlock(): void {
 }
 
 function initSite(): void {
+  initSiteTheme();
   initNavbarScroll();
   initMobileMenu();
   initCopyButtons();
