@@ -307,11 +307,25 @@ impl Render for AiSettingsDialogView {
             .child(
                 Checkbox::new("ai-never-send-row-values")
                     .checked(self.form.never_send_row_values)
-                    .label("Never send row values to AI")
+                    .label("Metadata-only mode (never send row values to AI)")
                     .on_change(cx.listener(|this, checked, _, cx| {
                         this.form.never_send_row_values = *checked;
                         cx.notify();
                     })),
+            )
+            .child(
+                div()
+                    .id("ai-never-send-row-values-help")
+                    .debug_selector(|| "ai-never-send-row-values-help".to_string())
+                    .w_full()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(
+                        "On by default: Copilot only reads schema and other metadata. Uncheck to \
+                         let Copilot read sample rows, documents, cache values, queue messages or \
+                         object text; credentials and PII are still redacted.",
+                    ),
             )
             .child(
                 Checkbox::new("ai-save-history")
@@ -694,15 +708,19 @@ mod tests {
         render(vcx);
         assert!(vcx.debug_bounds("ai-settings-dialog").is_some());
         assert!(vcx.debug_bounds("ai-tool-calling-badge").is_some());
-        assert!(!view.read_with(vcx, |view, _| view.form.never_send_row_values));
+        assert!(vcx.debug_bounds("ai-never-send-row-values-help").is_some());
+        assert!(
+            view.read_with(vcx, |view, _| view.form.never_send_row_values),
+            "metadata-only mode is on by default"
+        );
 
         vcx.update(|window, cx| {
             window.click("ai-never-send-row-values", cx);
         });
         vcx.run_until_parked();
         assert!(
-            view.read_with(vcx, |view, _| view.form.never_send_row_values),
-            "the privacy checkbox updates the form"
+            !view.read_with(vcx, |view, _| view.form.never_send_row_values),
+            "the privacy checkbox can opt into row values"
         );
 
         vcx.update(|window, cx| {

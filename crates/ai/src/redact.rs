@@ -3,6 +3,9 @@
 const REDACTED: &str = "[REDACTED]";
 const REDACTED_JWT: &str = "[REDACTED_JWT]";
 const REDACTED_PRIVATE_KEY: &str = "[REDACTED_PRIVATE_KEY]";
+const REDACTED_EMAIL: &str = "[REDACTED_EMAIL]";
+const REDACTED_IBAN: &str = "[REDACTED_IBAN]";
+const REDACTED_CARD: &str = "[REDACTED_CARD]";
 
 const SENSITIVE_KEYS: &[&str] = &[
     "password",
@@ -28,7 +31,10 @@ pub(crate) fn redact_secrets(input: &str) -> String {
     let url_redacted = redact_url_credentials(&pem_redacted);
     let bearer_redacted = redact_bearer_tokens(&url_redacted);
     let jwt_redacted = redact_jwts(&bearer_redacted);
-    redact_key_values(&jwt_redacted)
+    let key_value_redacted = redact_key_values(&jwt_redacted);
+    let email_redacted = redact_emails(&key_value_redacted);
+    let iban_redacted = redact_ibans(&email_redacted);
+    redact_credit_cards(&iban_redacted)
 }
 
 fn redact_pem_blocks(input: &str) -> String {
@@ -273,13 +279,176 @@ fn is_sensitive_key(token: &str) -> bool {
         })
 }
 
-/// Returns whether a field name, secret key or Redis key looks secret-bearing.
+fn identifier_words(name: &str) -> Vec<String> {
+    let chars: Vec<char> = name.chars().collect();
+    let mut words = Vec::new();
+    let mut current = String::new();
+    for (index, &ch) in chars.iter().enumerate() {
+        if !ch.is_ascii_alphanumeric() {
+            if !current.is_empty() {
+                words.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        if !current.is_empty() && ch.is_ascii_uppercase() {
+            let previous = chars[index - 1];
+            let next_is_lower = chars
+                .get(index + 1)
+                .is_some_and(|next| next.is_ascii_lowercase());
+            let camel_boundary = previous.is_ascii_lowercase()
+                || previous.is_ascii_digit()
+                || (previous.is_ascii_uppercase() && next_is_lower);
+            if camel_boundary {
+                words.push(std::mem::take(&mut current));
+            }
+        }
+        current.push(ch.to_ascii_lowercase());
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
+}
+
+const PII_STATUS_MARKERS: &[&str] = &[
+    "verified",
+    "unverified",
+    "confirmed",
+    "count",
+    "total",
+    "sent",
+    "enabled",
+    "disabled",
+    "valid",
+    "invalid",
+    "status",
+    "flag",
+    "exists",
+    "present",
+    "has",
+    "is",
+    "was",
+    "were",
+    "pending",
+    "failed",
+    "bounced",
+    "opened",
+    "clicked",
+    "subscribed",
+];
+
+const TECHNICAL_ADDRESS_QUALIFIERS: &[&str] = &[
+    "ip",
+    "mac",
+    "server",
+    "host",
+    "socket",
+    "bind",
+    "listen",
+    "source",
+    "destination",
+    "return",
+    "memory",
+    "network",
+    "remote",
+    "url",
+    "uri",
+    "proxy",
+    "gateway",
+    "interface",
+    "peer",
+];
+
+fn is_pii_name(name: &str) -> bool {
+    let words = identifier_words(name);
+    if words.is_empty() {
+        return false;
+    }
+    let joined = words.join("");
+    let has_status = words
+        .iter()
+        .any(|word| PII_STATUS_MARKERS.contains(&word.as_str()));
+    let has_word = |target: &str| words.iter().any(|word| word == target);
+    let has_sequence = |sequence: &[&str]| {
+        words.windows(sequence.len()).any(|window| {
+            window
+                .iter()
+                .zip(sequence)
+                .all(|(word, expected)| word.as_str() == *expected)
+        })
+    };
+
+    if matches!(
+        joined.as_str(),
+        "email"
+            | "phonenumber"
+            | "tckimlik"
+            | "nationalid"
+            | "taxid"
+            | "creditcard"
+            | "cardnumber"
+            | "birthdate"
+            | "dateofbirth"
+            | "homeaddress"
+            | "streetaddress"
+            | "billingaddress"
+            | "shippingaddress"
+    ) {
+        return !has_status;
+    }
+    if matches!(
+        joined.as_str(),
+        "dob" | "ssn" | "tckn" | "vkn" | "iban" | "cvv" | "cvc" | "passport"
+    ) {
+        return !has_status;
+    }
+    if has_word("email") || has_sequence(&["e", "mail"]) {
+        return !has_status;
+    }
+    if has_word("phone") || has_word("mobile") || has_word("gsm") {
+        return !has_status;
+    }
+    if has_word("ssn")
+        || has_word("tckn")
+        || has_word("vkn")
+        || has_word("iban")
+        || has_word("cvv")
+        || has_word("cvc")
+        || has_word("passport")
+        || has_word("dob")
+    {
+        return !has_status;
+    }
+    if has_sequence(&["tc", "kimlik"])
+        || has_sequence(&["national", "id"])
+        || has_sequence(&["tax", "id"])
+        || has_sequence(&["credit", "card"])
+        || has_sequence(&["card", "number"])
+        || has_sequence(&["birth", "date"])
+        || has_sequence(&["date", "of", "birth"])
+    {
+        return !has_status;
+    }
+    if has_word("address") {
+        let technical = words
+            .iter()
+            .any(|word| TECHNICAL_ADDRESS_QUALIFIERS.contains(&word.as_str()));
+        return !technical && !has_status;
+    }
+    false
+}
+
+/// Returns whether a field name, secret key or Redis key looks secret- or PII-bearing.
 ///
 /// Matches delimiter-separated sensitive segments (`db:password:1`, `user_token`) as well as
 /// unambiguous substrings (`userPassword`, `apikey`) without over-matching short words like
-/// `pass` inside ordinary words.
+/// `pass` inside ordinary words. PII names such as `email`, `phoneNumber`, `tckn`, `iban` and
+/// `billing_address` are detected case-insensitively across `snake_case`, `kebab-case` and
+/// `camelCase`, while status/audit fields such as `email_verified` or technical fields such as
+/// `ip_address` are intentionally left alone.
 pub(crate) fn is_sensitive_name(name: &str) -> bool {
-    let lower = name.trim().to_ascii_lowercase();
+    let trimmed = name.trim();
+    let lower = trimmed.to_ascii_lowercase();
     if lower.is_empty() {
         return false;
     }
@@ -305,9 +474,13 @@ pub(crate) fn is_sensitive_name(name: &str) -> bool {
         "privatekey",
         "credential",
     ];
-    UNAMBIGUOUS_PATTERNS
+    if UNAMBIGUOUS_PATTERNS
         .iter()
         .any(|pattern| lower.contains(pattern))
+    {
+        return true;
+    }
+    is_pii_name(trimmed)
 }
 
 struct QuoteStart {
@@ -506,6 +679,280 @@ fn redact_key_values(input: &str) -> String {
     out
 }
 
+fn is_email_local_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '%' | '+' | '-')
+}
+
+fn is_email_domain_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '-' | '.')
+}
+
+fn valid_email_local(local: &str) -> bool {
+    !local.is_empty()
+        && !local.starts_with('.')
+        && !local.ends_with('.')
+        && !local.contains("..")
+        && local.chars().any(|ch| ch.is_ascii_alphanumeric())
+}
+
+fn valid_email_domain(domain: &str) -> bool {
+    let labels = domain.split('.').collect::<Vec<_>>();
+    if labels.len() < 2 {
+        return false;
+    }
+    if labels.iter().any(|label| {
+        label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+    }) {
+        return false;
+    }
+    labels
+        .last()
+        .is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|ch| ch.is_ascii_alphabetic()))
+}
+
+fn redact_emails(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut copy_from = 0usize;
+    let mut search_from = 0usize;
+
+    while let Some(relative) = input[search_from..].find('@') {
+        let at = search_from + relative;
+        let mut start = at;
+        while start > 0 {
+            let Some(ch) = input[..start].chars().next_back() else {
+                break;
+            };
+            if is_email_local_char(ch) {
+                start -= ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let mut end = at + 1;
+        while end < input.len() {
+            let Some(ch) = input[end..].chars().next() else {
+                break;
+            };
+            if is_email_domain_char(ch) {
+                end += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        while end > at + 1 && input[..end].ends_with('.') {
+            end -= 1;
+        }
+        let local = &input[start..at];
+        let domain = &input[at + 1..end];
+        let preceded_by_scheme = input[..start].ends_with("://");
+        let already_redacted = input[start..end].starts_with("[REDACTED");
+        if start >= copy_from
+            && start < at
+            && end > at + 1
+            && !preceded_by_scheme
+            && !already_redacted
+            && valid_email_local(local)
+            && valid_email_domain(domain)
+        {
+            out.push_str(&input[copy_from..start]);
+            out.push_str(REDACTED_EMAIL);
+            copy_from = end;
+            search_from = end;
+        } else {
+            search_from = at + 1;
+        }
+    }
+    out.push_str(&input[copy_from..]);
+    out
+}
+
+fn has_iban_prefix(input: &str) -> bool {
+    let mut chars = input.chars();
+    let (Some(first), Some(second), Some(third), Some(fourth)) =
+        (chars.next(), chars.next(), chars.next(), chars.next())
+    else {
+        return false;
+    };
+    first.is_ascii_uppercase()
+        && second.is_ascii_uppercase()
+        && third.is_ascii_digit()
+        && fourth.is_ascii_digit()
+}
+
+fn is_valid_iban(compact: &str) -> bool {
+    if !(15..=34).contains(&compact.len()) {
+        return false;
+    }
+    let bytes = compact.as_bytes();
+    if !(bytes[0].is_ascii_uppercase()
+        && bytes[1].is_ascii_uppercase()
+        && bytes[2].is_ascii_digit()
+        && bytes[3].is_ascii_digit())
+    {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+    {
+        return false;
+    }
+    let mut remainder = 0u32;
+    for &byte in bytes[4..].iter().chain(bytes[..4].iter()) {
+        if byte.is_ascii_digit() {
+            remainder = (remainder * 10 + u32::from(byte - b'0')) % 97;
+        } else {
+            let value = u32::from(byte - b'A') + 10;
+            remainder = (remainder * 100 + value) % 97;
+        }
+    }
+    remainder == 1
+}
+
+fn redact_ibans(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut copy_from = 0usize;
+    let mut index = 0usize;
+
+    while index < input.len() {
+        let boundary_before = input[..index]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !ch.is_ascii_alphanumeric());
+        if boundary_before && index >= copy_from && has_iban_prefix(&input[index..]) {
+            let mut end = index;
+            while end < input.len() {
+                let Some(ch) = input[end..].chars().next() else {
+                    break;
+                };
+                if ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == ' ' {
+                    end += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            while end > index && input[..end].ends_with(' ') {
+                end -= 1;
+            }
+            let boundary_after = input[end..]
+                .chars()
+                .next()
+                .is_none_or(|ch| !ch.is_ascii_alphanumeric());
+            let candidate = &input[index..end];
+            let compact = candidate
+                .chars()
+                .filter(|ch| *ch != ' ')
+                .collect::<String>();
+            if boundary_after
+                && !candidate.contains("  ")
+                && !candidate.starts_with("[REDACTED")
+                && is_valid_iban(&compact)
+            {
+                out.push_str(&input[copy_from..index]);
+                out.push_str(REDACTED_IBAN);
+                copy_from = end;
+                index = end;
+                continue;
+            }
+        }
+        let Some(ch) = input[index..].chars().next() else {
+            break;
+        };
+        index += ch.len_utf8();
+    }
+    out.push_str(&input[copy_from..]);
+    out
+}
+
+fn passes_luhn(digits: &[u8]) -> bool {
+    let mut sum = 0u32;
+    let mut double = false;
+    for &digit in digits.iter().rev() {
+        let mut value = u32::from(digit - b'0');
+        if double {
+            value *= 2;
+            if value > 9 {
+                value -= 9;
+            }
+        }
+        sum += value;
+        double = !double;
+    }
+    sum.is_multiple_of(10)
+}
+
+fn redact_credit_cards(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut copy_from = 0usize;
+    let mut index = 0usize;
+
+    while index < input.len() {
+        let Some(ch) = input[index..].chars().next() else {
+            break;
+        };
+        let boundary_before = input[..index]
+            .chars()
+            .next_back()
+            .is_none_or(|previous| !previous.is_ascii_digit());
+        if ch.is_ascii_digit() && boundary_before && index >= copy_from {
+            let mut end = index;
+            let mut scan = index;
+            let mut digits = Vec::with_capacity(19);
+            while scan < input.len() {
+                let Some(current) = input[scan..].chars().next() else {
+                    break;
+                };
+                if current.is_ascii_digit() {
+                    digits.push(current as u8);
+                    scan += current.len_utf8();
+                    end = scan;
+                    continue;
+                }
+                if (current == ' ' || current == '-') && !digits.is_empty() {
+                    let after_separator = scan + current.len_utf8();
+                    let next_is_digit = input[after_separator..]
+                        .chars()
+                        .next()
+                        .is_some_and(|next| next.is_ascii_digit());
+                    if next_is_digit {
+                        scan = after_separator;
+                        continue;
+                    }
+                }
+                break;
+            }
+            let boundary_after = input[end..]
+                .chars()
+                .next()
+                .is_none_or(|next| !next.is_ascii_digit());
+            if (13..=19).contains(&digits.len())
+                && boundary_after
+                && !input[index..end].starts_with("[REDACTED")
+                && passes_luhn(&digits)
+            {
+                out.push_str(&input[copy_from..index]);
+                out.push_str(REDACTED_CARD);
+                copy_from = end;
+                index = end;
+                continue;
+            }
+            if end > index {
+                index = end;
+                continue;
+            }
+        }
+        index += ch.len_utf8();
+    }
+    out.push_str(&input[copy_from..]);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -599,6 +1046,154 @@ mod tests {
         assert!(!is_sensitive_name("user:1"));
         assert!(!is_sensitive_name("compass"));
         assert!(!is_sensitive_name(""));
+    }
+
+    #[test]
+    fn detects_pii_column_and_field_names() {
+        for name in [
+            "email",
+            "user_email",
+            "emailAddress",
+            "email_address",
+            "e_mail",
+            "phone",
+            "phoneNumber",
+            "phone_number",
+            "mobile",
+            "gsm",
+            "ssn",
+            "tckn",
+            "tc_kimlik",
+            "tcKimlik",
+            "national_id",
+            "tax_id",
+            "vkn",
+            "iban",
+            "credit_card",
+            "creditCard",
+            "card_number",
+            "cardNumber",
+            "cvv",
+            "cvc",
+            "passport",
+            "passport_number",
+            "birth_date",
+            "birthDate",
+            "date_of_birth",
+            "dob",
+            "home_address",
+            "street_address",
+            "billing_address",
+            "shippingAddress",
+            "address",
+        ] {
+            assert!(is_sensitive_name(name), "{name} must be sensitive");
+        }
+    }
+
+    #[test]
+    fn does_not_flag_non_pii_metadata_or_status_names() {
+        for name in [
+            "ip_address",
+            "ipAddress",
+            "IPAddress",
+            "mac_address",
+            "MACAddress",
+            "server_address",
+            "host_address",
+            "socket_address",
+            "bind_address",
+            "listen_address",
+            "source_address",
+            "destination_address",
+            "return_address",
+            "email_verified",
+            "emailVerified",
+            "email_confirmed",
+            "email_count",
+            "email_sent",
+            "email_enabled",
+            "phone_verified",
+            "phoneVerified",
+            "has_email",
+            "hasEmail",
+            "is_email_verified",
+            "isEmailVerified",
+            "order_id",
+            "created_at",
+        ] {
+            assert!(!is_sensitive_name(name), "{name} must not be sensitive");
+        }
+    }
+
+    #[test]
+    fn redacts_email_addresses() {
+        assert_eq!(
+            redact_secrets("Contact alice@example.com for details."),
+            "Contact [REDACTED_EMAIL] for details."
+        );
+        assert_eq!(
+            redact_secrets("a@b.co, first.last+tag@sub.example.co.uk"),
+            "[REDACTED_EMAIL], [REDACTED_EMAIL]"
+        );
+        assert_eq!(
+            redact_secrets(r#"{"email":"alice@example.com"}"#),
+            r#"{"email":"[REDACTED_EMAIL]"}"#
+        );
+        assert_eq!(
+            redact_secrets("amqp://user@rabbitmq:5672"),
+            "amqp://user@rabbitmq:5672"
+        );
+        assert_eq!(
+            redact_secrets("postgres://app_user:[REDACTED]@db.internal:5432/app"),
+            "postgres://app_user:[REDACTED]@db.internal:5432/app"
+        );
+        assert_eq!(
+            redact_secrets("local.at.example.com"),
+            "local.at.example.com"
+        );
+    }
+
+    #[test]
+    fn redacts_valid_ibans() {
+        assert_eq!(
+            redact_secrets("IBAN TR330006100519786457841326 approved"),
+            "IBAN [REDACTED_IBAN] approved"
+        );
+        assert_eq!(
+            redact_secrets("Pay to DE89 3704 0044 0532 0130 00 on Monday"),
+            "Pay to [REDACTED_IBAN] on Monday"
+        );
+        assert_eq!(
+            redact_secrets("invalid TR330006100519786457841327 stays"),
+            "invalid TR330006100519786457841327 stays"
+        );
+        assert_eq!(
+            redact_secrets("short DE89 3704 stays"),
+            "short DE89 3704 stays"
+        );
+    }
+
+    #[test]
+    fn redacts_luhn_valid_card_numbers_only() {
+        for input in [
+            "card 4111 1111 1111 1111 ok",
+            "card 4111-1111-1111-1111 ok",
+            "card 4111111111111111 ok",
+            "card 5555 5555 5555 4444 ok",
+        ] {
+            let redacted = redact_secrets(input);
+            assert_eq!(redacted, "card [REDACTED_CARD] ok", "{input}: {redacted}");
+        }
+        for untouched in [
+            "id 4111111111111112 stays",
+            "id 1234567890123456 stays",
+            "uuid 123e4567-e89b-12d3-a456-426614174000 stays",
+            "ts 1700000000000 stays",
+            "order 1234567890123 stays",
+        ] {
+            assert_eq!(redact_secrets(untouched), untouched);
+        }
     }
 
     #[test]

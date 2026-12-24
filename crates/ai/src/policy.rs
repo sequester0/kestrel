@@ -1130,7 +1130,12 @@ mod tests {
         };
         let err = ensure_row_values_allowed(&policy, "sql_probe").unwrap_err();
         assert!(err.contains("never send row values"), "{err}");
-        assert!(ensure_row_values_allowed(&AgentPolicy::default(), "sql_probe").is_ok());
+        assert!(ensure_row_values_allowed(&AgentPolicy::default(), "sql_probe").is_err());
+        let opted_in = AgentPolicy {
+            never_send_row_values: false,
+            ..AgentPolicy::default()
+        };
+        assert!(ensure_row_values_allowed(&opted_in, "sql_probe").is_ok());
 
         assert!(requires_prod_approval(Environment::Prod));
         assert!(!requires_prod_approval(Environment::Test));

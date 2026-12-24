@@ -36,8 +36,8 @@ pub struct AiConfig {
     /// Whether the configured endpoint/model supports OpenAI-style tool calling.
     #[serde(default)]
     pub tool_calling: ToolCallingSupport,
-    /// When true, row values must never be sent to the AI model.
-    #[serde(default)]
+    /// When true, row values must never be sent to the AI model (metadata-only mode).
+    #[serde(default = "default_true")]
     pub never_send_row_values: bool,
     /// Whether redacted Copilot conversations are saved locally for later review.
     #[serde(default = "default_true")]
@@ -51,7 +51,7 @@ impl Default for AiConfig {
             model: "gpt-4o-mini".to_string(),
             enabled: false,
             tool_calling: ToolCallingSupport::Unknown,
-            never_send_row_values: false,
+            never_send_row_values: true,
             save_history: true,
         }
     }
@@ -215,7 +215,7 @@ mod tests {
         assert_eq!(config.model, "gpt-4o-mini");
         assert!(!config.enabled);
         assert_eq!(config.tool_calling, ToolCallingSupport::Unknown);
-        assert!(!config.never_send_row_values);
+        assert!(config.never_send_row_values);
         assert!(config.save_history);
     }
 
@@ -246,7 +246,7 @@ mod tests {
         assert_eq!(parsed.endpoint_url, "https://api.openai.com/v1");
         assert_eq!(parsed.model, "gpt-4o-mini");
         assert_eq!(parsed.tool_calling, ToolCallingSupport::Unknown);
-        assert!(!parsed.never_send_row_values);
+        assert!(parsed.never_send_row_values);
         assert!(parsed.save_history);
     }
 
@@ -262,7 +262,7 @@ mod tests {
         assert_eq!(parsed.model, "custom-model");
         assert!(parsed.enabled);
         assert_eq!(parsed.tool_calling, ToolCallingSupport::Unknown);
-        assert!(!parsed.never_send_row_values);
+        assert!(parsed.never_send_row_values);
         assert!(parsed.save_history);
     }
 
@@ -277,6 +277,10 @@ mod tests {
         }"#;
         let parsed: AiConfig = serde_json::from_str(legacy).unwrap();
         assert_eq!(parsed.tool_calling, ToolCallingSupport::Native);
+        assert!(
+            !parsed.never_send_row_values,
+            "explicit false must remain false for users who opted into row values"
+        );
         assert!(
             parsed.save_history,
             "legacy ai_settings.json without save_history must default to true"

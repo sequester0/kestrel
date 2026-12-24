@@ -174,6 +174,7 @@ fn is_sensitive_column(name: &str) -> bool {
     SENSITIVE_COLUMN_PATTERNS
         .iter()
         .any(|pattern| lower.contains(pattern))
+        || redact::is_sensitive_name(name)
 }
 
 fn raw_cell(cell: &CellValue) -> String {
@@ -525,6 +526,29 @@ mod tests {
         assert_eq!(rendered.matches("[REDACTED]").count(), 2, "{rendered}");
         assert!(rendered.contains("[REDACTED_JWT]"), "{rendered}");
         assert!(!rendered.contains("eyJhbGciOiJIUzI1NiJ9"), "{rendered}");
+    }
+
+    #[test]
+    fn masks_pii_columns_and_redacts_pii_values_in_cells() {
+        let result = TabularResult::new(
+            vec![
+                ColumnMeta::new("email"),
+                ColumnMeta::new("phoneNumber"),
+                ColumnMeta::new("ip_address"),
+                ColumnMeta::new("note"),
+            ],
+            vec![vec![
+                CellValue::text("alice@example.com"),
+                CellValue::text("+90 555 000 00 00"),
+                CellValue::text("10.0.0.1"),
+                CellValue::text("reach alice@example.com"),
+            ]],
+        );
+        let (rendered, _) = render_tabular(&result, 64 * 1024);
+        assert_eq!(rendered.matches("[REDACTED]").count(), 2, "{rendered}");
+        assert!(rendered.contains("10.0.0.1"), "{rendered}");
+        assert!(rendered.contains("[REDACTED_EMAIL]"), "{rendered}");
+        assert!(!rendered.contains("alice@example.com"), "{rendered}");
     }
 
     #[test]

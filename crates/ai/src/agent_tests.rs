@@ -510,7 +510,12 @@ fn make_request(prompt: &str, scope: AgentScope, registry: Arc<ProviderRegistry>
         prompt: prompt.to_string(),
         focus: None,
         scope,
-        policy: AgentPolicy::default(),
+        // Most agent tests exercise row-returning tools; opt in explicitly. Safe-by-default
+        // behavior is covered separately.
+        policy: AgentPolicy {
+            never_send_row_values: false,
+            ..AgentPolicy::default()
+        },
         limits: AgentLimits::default(),
         providers: registry,
         secrets: Arc::new(InMemorySecretStore::new()),
@@ -1033,7 +1038,7 @@ async fn prod_sql_probe_denied_skips_execution() {
 }
 
 #[tokio::test]
-async fn never_send_row_values_blocks_probe_without_requesting_approval() {
+async fn default_policy_blocks_probe_without_requesting_approval() {
     let executed_count = Arc::new(AtomicUsize::new(0));
     let count = executed_count.clone();
     let execute_hook: ExecuteHook = Arc::new(move |_request| {
@@ -1060,7 +1065,8 @@ async fn never_send_row_values_blocks_probe_without_requesting_approval() {
         assistant_text("Row probes are disabled by policy."),
     ]);
     let mut request = make_request("Check players", scope, registry);
-    request.policy.never_send_row_values = true;
+    request.policy = AgentPolicy::default();
+    assert!(request.policy.never_send_row_values);
     let (result, events) = run_with_events(transport, request, ToolCallingSupport::Native).await;
     let outcome = result.unwrap();
 
@@ -5073,7 +5079,7 @@ async fn prod_mongo_find_requires_prod_data_read_approval_and_redacts_nested_fie
     assert_eq!(outcome.evidence.len(), 1);
     let body = &outcome.evidence[0].body;
     assert!(body.contains("alice"), "{body}");
-    assert!(body.contains("alice@example.com"), "{body}");
+    assert!(!body.contains("alice@example.com"), "{body}");
     assert!(body.contains("safe"), "{body}");
     assert!(!body.contains("hunter2"), "{body}");
     assert!(!body.contains("tok-abc"), "{body}");

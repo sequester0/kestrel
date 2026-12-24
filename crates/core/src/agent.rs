@@ -196,7 +196,7 @@ pub enum AgentFocus {
 }
 
 /// Conversation-level policy flags.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentPolicy {
     /// When true, row values must never be sent to the model; only metadata tools are allowed.
@@ -207,6 +207,17 @@ pub struct AgentPolicy {
     pub approved_prod_logs: bool,
     /// When true, the user already approved reading Prod data values for this conversation.
     pub approved_prod_data: bool,
+}
+
+impl Default for AgentPolicy {
+    fn default() -> Self {
+        Self {
+            never_send_row_values: true,
+            approved_prod_probes: false,
+            approved_prod_logs: false,
+            approved_prod_data: false,
+        }
+    }
 }
 
 /// Runtime limits for an agent run.
@@ -439,12 +450,17 @@ mod tests {
     }
 
     #[test]
-    fn agent_policy_defaults_to_allowing_row_values() {
-        assert!(!AgentPolicy::default().never_send_row_values);
+    fn agent_policy_defaults_to_metadata_only() {
+        assert!(AgentPolicy::default().never_send_row_values);
         let policy: AgentPolicy = serde_json::from_str("{}").unwrap();
+        assert!(policy.never_send_row_values);
         assert!(!policy.approved_prod_probes);
         assert!(!policy.approved_prod_logs);
         assert!(!policy.approved_prod_data);
+
+        let explicit: AgentPolicy =
+            serde_json::from_str(r#"{"never_send_row_values": false}"#).unwrap();
+        assert!(!explicit.never_send_row_values);
     }
 
     #[test]

@@ -519,7 +519,7 @@ mod tests {
             }"#,
         );
         assert!(redacted.contains("alice"), "{redacted}");
-        assert!(redacted.contains("alice@example.com"), "{redacted}");
+        assert!(!redacted.contains("alice@example.com"), "{redacted}");
         assert!(redacted.contains("[REDACTED]"), "{redacted}");
         assert!(!redacted.contains("hunter2"), "{redacted}");
         assert!(!redacted.contains("tok-123"), "{redacted}");
