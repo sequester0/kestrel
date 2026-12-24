@@ -18,7 +18,6 @@ use gpui_kit::component::dock::{
     BasePanelView, DockArea, DockEvent, DockLayout, DockPlacement, NodeId, PaneRef, PanelId,
     panel_handle,
 };
-use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, StyledExt as _, TitleBar,
@@ -53,7 +52,6 @@ use crate::panels::{
     TerminalServices,
 };
 use crate::runtime;
-use crate::service_menu;
 use crate::session::{
     LoadOutcome, OpenedTableSource, ResultSplitOrientation, SESSION_VERSION, SavedCopilot,
     SavedSidebar, SavedTab, SavedWindow, SessionStore, SharedSessionStore, WorkspaceSession,
@@ -76,9 +74,6 @@ const SIDEBAR_MIN_WIDTH: Pixels = px(80.);
 
 /// Upper bound the explorer can be dragged to.
 const SIDEBAR_MAX_WIDTH: Pixels = px(700.);
-
-/// Width of the icon rail shown while the explorer is collapsed.
-const SIDEBAR_RAIL_WIDTH: Pixels = px(40.);
 
 /// Default width of the right-side Copilot island.
 const COPILOT_DEFAULT_WIDTH: Pixels = px(400.);
@@ -536,8 +531,10 @@ pub struct WorkspaceView {
     sidebar_state: Entity<ResizableState>,
     /// Incremented on every user-triggered sidebar toggle to key one-shot width animations.
     sidebar_anim_seq: u64,
-    /// True while the explorer is animating from the collapsed rail back to `sidebar_width`.
+    /// True while the explorer is animating from the collapsed state back to `sidebar_width`.
     sidebar_animating_expand: bool,
+    /// True while the explorer is animating from `sidebar_width` down to zero width.
+    sidebar_animating_collapse: bool,
     copilot: Entity<CopilotPanel>,
     copilot_open: bool,
     copilot_width: Pixels,
@@ -750,6 +747,7 @@ impl WorkspaceView {
             sidebar_state,
             sidebar_anim_seq: 0,
             sidebar_animating_expand: false,
+            sidebar_animating_collapse: false,
             copilot,
             copilot_open: false,
             copilot_width: COPILOT_DEFAULT_WIDTH,
@@ -774,7 +772,7 @@ impl WorkspaceView {
         }
     }
 
-    /// Whether the explorer is currently hidden behind the icon rail.
+    /// Whether the explorer is currently collapsed.
     pub fn sidebar_collapsed(&self) -> bool {
         self.sidebar_collapsed
     }
@@ -4437,7 +4435,21 @@ impl WorkspaceView {
         let seq = self.sidebar_anim_seq;
         if self.sidebar_collapsed {
             self.sidebar_animating_expand = false;
+            self.sidebar_animating_collapse = true;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(SIDEBAR_TOGGLE_ANIMATION)
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.sidebar_anim_seq == seq && this.sidebar_animating_collapse {
+                        this.sidebar_animating_collapse = false;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
         } else {
+            self.sidebar_animating_collapse = false;
             self.sidebar_animating_expand = true;
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
@@ -4959,99 +4971,62 @@ impl WorkspaceView {
             )
     }
 
-    fn render_sidebar_rail(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme().clone();
-        let workspace = cx.weak_entity();
-        let rail = div().id("sidebar-rail").size_full().child(
-            v_flex()
-                .w_full()
-                .items_center()
-                .py_2()
-                .gap_2()
-                .child(
-                    Button::new("rail-toggle-sidebar")
-                        .ghost()
-                        .small()
-                        .icon(IconName::PanelLeftOpen)
-                        .accessibility_label("Show explorer")
-                        .tooltip("Show explorer (Ctrl+B)")
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
-                )
-                .child(div().w(px(20.)).h(px(1.)).bg(theme.border))
-                .child(
-                    Button::new("rail-new-connection")
-                        .ghost()
-                        .small()
-                        .icon(IconName::Plus)
-                        .accessibility_label("New connection")
-                        .tooltip("New connection (Ctrl+N)")
-                        .dropdown_menu_with_anchor(Anchor::RightCenter, move |menu, _, _| {
-                            let pick_workspace = workspace.clone();
-                            let import_dbeaver_workspace = workspace.clone();
-                            let import_datagrip_workspace = workspace.clone();
-                            service_menu::service_menu_with_import(
-                                menu,
-                                move |kind, window, cx| {
-                                    let workspace = pick_workspace.clone();
-                                    let _ = workspace.update(cx, |_, cx| {
-                                        cx.defer_in(window, move |this, window, cx| {
-                                            this.open_new_connection_dialog(kind, window, cx);
-                                        });
-                                    });
-                                },
-                                move |window, cx| {
-                                    let workspace = import_dbeaver_workspace.clone();
-                                    let _ = workspace.update(cx, |_, cx| {
-                                        cx.defer_in(window, move |this, window, cx| {
-                                            this.open_dbeaver_import_dialog(window, cx);
-                                        });
-                                    });
-                                },
-                                move |window, cx| {
-                                    let workspace = import_datagrip_workspace.clone();
-                                    let _ = workspace.update(cx, |_, cx| {
-                                        cx.defer_in(window, move |this, window, cx| {
-                                            this.open_datagrip_import_dialog(window, cx);
-                                        });
-                                    });
-                                },
-                            )
-                        }),
-                ),
-        );
-        let container = div().h_full().flex_shrink_0().child(islands::island(
-            "rail-island",
-            islands::RADIUS,
-            rail,
-            cx,
-        ));
-        if self.sidebar_anim_seq > 0 {
-            let from_w = self.sidebar_width;
-            let to_w = SIDEBAR_RAIL_WIDTH;
-            container
-                .with_animation(
-                    ("sidebar-collapse-anim", self.sidebar_anim_seq),
-                    Animation::new(SIDEBAR_TOGGLE_ANIMATION).with_easing(ease_out_quint()),
-                    move |el, t| el.w(from_w + (to_w - from_w) * t),
-                )
-                .into_any_element()
-        } else {
-            container.w(SIDEBAR_RAIL_WIDTH).into_any_element()
-        }
-    }
-
     fn render_workspace_body(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.sidebar_collapsed {
+        if self.sidebar_collapsed && self.sidebar_animating_collapse {
+            let from_w = self.sidebar_width;
+            let to_w = px(0.);
             h_flex()
                 .flex_1()
                 .min_h_0()
                 .w_full()
                 .items_stretch()
-                .gap(islands::GAP)
                 .px(islands::GAP)
-                .pt(px(2.))
+                .pt(islands::GAP)
                 .pb(px(2.))
-                .child(self.render_sidebar_rail(cx))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h_full()
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .size_full()
+                                .pr(islands::HALF_GAP)
+                                .child(islands::island(
+                                    "explorer-island",
+                                    islands::RADIUS,
+                                    self.explorer.clone(),
+                                    cx,
+                                )),
+                        )
+                        .with_animation(
+                            ("sidebar-collapse-anim", self.sidebar_anim_seq),
+                            Animation::new(SIDEBAR_TOGGLE_ANIMATION).with_easing(ease_out_quint()),
+                            move |el, t| {
+                                el.w(from_w + (to_w - from_w) * t)
+                                    .mr(islands::HALF_GAP * (1.0 - t))
+                            },
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .child(self.render_center_and_copilot(cx)),
+                )
+                .into_any_element()
+        } else if self.sidebar_collapsed {
+            h_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .items_stretch()
+                .px(islands::GAP)
+                .pt(islands::GAP)
+                .pb(px(2.))
+                .overflow_hidden()
                 .child(
                     div()
                         .flex_1()
@@ -5061,31 +5036,39 @@ impl WorkspaceView {
                 )
                 .into_any_element()
         } else if self.sidebar_animating_expand {
-            let from_w = SIDEBAR_RAIL_WIDTH;
+            let from_w = px(0.);
             let to_w = self.sidebar_width;
             h_flex()
                 .flex_1()
                 .min_h_0()
                 .w_full()
                 .items_stretch()
-                .gap(islands::GAP)
                 .px(islands::GAP)
-                .pt(px(2.))
+                .pt(islands::GAP)
                 .pb(px(2.))
+                .overflow_hidden()
                 .child(
                     div()
                         .h_full()
                         .flex_shrink_0()
-                        .child(islands::island(
-                            "explorer-island",
-                            islands::RADIUS,
-                            self.explorer.clone(),
-                            cx,
-                        ))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .size_full()
+                                .pr(islands::HALF_GAP)
+                                .child(islands::island(
+                                    "explorer-island",
+                                    islands::RADIUS,
+                                    self.explorer.clone(),
+                                    cx,
+                                )),
+                        )
                         .with_animation(
                             ("sidebar-expand-anim", self.sidebar_anim_seq),
                             Animation::new(SIDEBAR_TOGGLE_ANIMATION).with_easing(ease_out_quint()),
-                            move |el, t| el.w(from_w + (to_w - from_w) * t),
+                            move |el, t| {
+                                el.w(from_w + (to_w - from_w) * t).mr(islands::HALF_GAP * t)
+                            },
                         ),
                 )
                 .child(
@@ -5104,8 +5087,9 @@ impl WorkspaceView {
                 .w_full()
                 .items_stretch()
                 .px(islands::GAP)
-                .pt(px(2.))
+                .pt(islands::GAP)
                 .pb(px(2.))
+                .overflow_hidden()
                 .child(
                     div().flex_1().min_w_0().h_full().child(
                         h_resizable("workspace-split")
@@ -5231,7 +5215,7 @@ mod tests {
         SavedSidebar, SavedTab, SessionStore, SharedSessionStore, WorkspaceSession,
     };
     use crate::state::AppServices;
-    use crate::{NewConnection, NewQueryConsole, ToggleCopilot};
+    use crate::{NewConnection, NewQueryConsole, ToggleCopilot, ToggleSidebar};
 
     #[test]
     fn only_sql_server_kinds_use_the_sql_panel() {
@@ -8709,18 +8693,17 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn explorer_and_center_islands_have_a_gutter_and_toggle_to_the_rail_island(
+    fn explorer_and_center_islands_have_a_gutter_and_collapse_without_a_rail(
         cx: &mut TestAppContext,
     ) {
         let profile = test_profile("local");
         let (workspace, vcx) = build_workspace(cx, vec![profile]);
-        vcx.update(|window, cx| window.render_frame(cx));
-        vcx.run_until_parked();
-        vcx.update(|window, cx| window.render_frame(cx));
+        render_workspace(vcx);
 
         let explorer = vcx
             .debug_bounds("explorer-island")
             .expect("the explorer island is painted");
+        let explorer_left = explorer.left();
         let center = vcx
             .debug_bounds("center-island")
             .expect("the center island is painted");
@@ -8730,25 +8713,79 @@ mod tests {
             "the explorer-to-center gutter must be ~6px, got {gap}px (explorer {explorer:?}, center {center:?})"
         );
 
-        workspace.update(vcx, |this, cx| this.toggle_sidebar(cx));
-        vcx.update(|window, cx| window.render_frame(cx));
-        vcx.run_until_parked();
-        vcx.update(|window, cx| window.render_frame(cx));
+        vcx.update(|window, cx| {
+            window.click("titlebar-toggle-sidebar", cx);
+        });
+        render_workspace(vcx);
+        assert!(
+            workspace.read_with(vcx, |this, _| {
+                this.sidebar_collapsed && this.sidebar_animating_collapse
+            }),
+            "the sidebar enters the collapsing animation state"
+        );
+        assert!(
+            vcx.debug_bounds("explorer-island").is_some(),
+            "the explorer island stays mounted while the collapse animation runs"
+        );
 
+        vcx.executor().advance_clock(Duration::from_millis(250));
+        render_workspace(vcx);
+        assert!(
+            workspace.read_with(vcx, |this, _| {
+                this.sidebar_collapsed && !this.sidebar_animating_collapse
+            }),
+            "the sidebar settles into the fully collapsed state"
+        );
         assert!(
             vcx.debug_bounds("explorer-island").is_none(),
-            "the collapsed sidebar replaces the explorer island with the rail"
+            "the fully collapsed sidebar removes the explorer island"
         );
-        let rail = vcx
-            .debug_bounds("rail-island")
-            .expect("the rail island is painted");
+        assert!(
+            vcx.debug_bounds("rail-island").is_none() && vcx.debug_bounds("sidebar-rail").is_none(),
+            "no collapsed sidebar rail is rendered"
+        );
         let center = vcx
             .debug_bounds("center-island")
             .expect("the center island stays painted");
-        let gap = (center.left() - rail.right()).as_f32();
+        let left_gap = (center.left() - explorer_left).as_f32();
+        assert!(
+            left_gap.abs() <= 1.0,
+            "the collapsed center starts at the outer gutter instead of a rail, got {left_gap}px"
+        );
+
+        vcx.update(|window, cx| {
+            window.dispatch_action(Box::new(ToggleSidebar), cx);
+        });
+        render_workspace(vcx);
+        assert!(
+            workspace.read_with(vcx, |this, _| {
+                !this.sidebar_collapsed && this.sidebar_animating_expand
+            }),
+            "ToggleSidebar enters the expanding animation state"
+        );
+        assert!(
+            vcx.debug_bounds("explorer-island").is_some(),
+            "the explorer island returns while the expand animation runs"
+        );
+
+        vcx.executor().advance_clock(Duration::from_millis(250));
+        render_workspace(vcx);
+        assert!(
+            workspace.read_with(vcx, |this, _| {
+                !this.sidebar_collapsed && !this.sidebar_animating_expand
+            }),
+            "the sidebar settles back into the expanded state"
+        );
+        let explorer = vcx
+            .debug_bounds("explorer-island")
+            .expect("the explorer island is restored");
+        let center = vcx
+            .debug_bounds("center-island")
+            .expect("the center island stays painted");
+        let gap = (center.left() - explorer.right()).as_f32();
         assert!(
             (gap - 6.0).abs() <= 1.0,
-            "the rail-to-center gutter must be ~6px, got {gap}px (rail {rail:?}, center {center:?})"
+            "the restored explorer-to-center gutter must be ~6px, got {gap}px (explorer {explorer:?}, center {center:?})"
         );
     }
 
