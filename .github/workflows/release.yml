@@ -149,6 +149,8 @@ jobs:
 
           hdiutil create -volname "Kestrel" \
             -srcfolder "$DMG_STAGE" \
+            -fs HFS+ \
+            -size 256m \
             -ov -format UDZO \
             "dist/kestrel-macos-${ARCH}.dmg"
 
