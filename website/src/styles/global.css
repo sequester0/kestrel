@@ -721,6 +721,28 @@ button {
   background: var(--k-hover);
 }
 
+.btn-star {
+  background: #ffffff;
+  color: #09090b;
+  border-color: #ffffff;
+}
+
+.btn-star:hover {
+  background: #e4e4e7;
+  border-color: #e4e4e7;
+}
+
+:root[data-site-theme="light"] .btn-star {
+  background: #0284c7;
+  color: #ffffff;
+  border-color: #0284c7;
+}
+
+:root[data-site-theme="light"] .btn-star:hover {
+  background: #0369a1;
+  border-color: #0369a1;
+}
+
 /* Runs from behind the header to just under the top edge of the workbench. */
 .flock {
   position: absolute;
