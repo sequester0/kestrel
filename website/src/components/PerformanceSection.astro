@@ -25,6 +25,22 @@ const pillars = [
       'All eight providers run asynchronously in one process over rustls + ring, with no JDBC downloads or separate runtimes.',
   },
 ];
+const benchmarks = [
+  {
+    scenario: 'Idle (no open connections)',
+    kestrelMb: '63.3 MB',
+    kestrelPct: 5.1,
+    datagripMb: '1,240.5 MB',
+    datagripPct: 88.9,
+  },
+  {
+    scenario: 'Active (connections & tabs open)',
+    kestrelMb: '103.0 MB',
+    kestrelPct: 7.4,
+    datagripMb: '1,395.8 MB',
+    datagripPct: 100,
+  },
+];
 ---
 
 <section id="performance" class="scroll-mt-20 pt-28 sm:pt-40">
@@ -37,12 +53,52 @@ const pillars = [
       </p>
 
       <div class="mt-8 border-t border-hairline pt-5">
-        <p class="font-mono text-[11px] font-semibold uppercase tracking-[0.12em] text-faint">
-          One binary
-        </p>
-        <p class="mt-2 font-mono text-[13px] leading-6 text-muted">
-          rustc + LLVM <span class="text-faint">·</span> GPUI <span class="text-faint">·</span>
-          rustls + ring
+        <div class="flex items-baseline justify-between gap-4">
+          <p class="font-mono text-[11px] font-semibold uppercase tracking-[0.12em] text-faint">
+            Memory footprint
+          </p>
+          <p class="font-mono text-[11px] text-faint">Windows 11 Task Manager</p>
+        </div>
+
+        <div class="mt-4 space-y-5">
+          {
+            benchmarks.map((item) => (
+              <div>
+                <p class="text-xs font-medium text-muted">{item.scenario}</p>
+                <div class="mt-2 space-y-2">
+                  <div>
+                    <div class="flex items-baseline justify-between font-mono text-xs">
+                      <span class="font-semibold text-ink">Kestrel</span>
+                      <span class="font-semibold text-ink">{item.kestrelMb}</span>
+                    </div>
+                    <div class="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-surface-2">
+                      <div
+                        class="h-full rounded-full bg-[#38BDF8]"
+                        style={`width: ${item.kestrelPct}%`}
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <div class="flex items-baseline justify-between font-mono text-xs text-muted">
+                      <span>DataGrip</span>
+                      <span>{item.datagripMb}</span>
+                    </div>
+                    <div class="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-surface-2">
+                      <div
+                        class="h-full rounded-full bg-faint/45"
+                        style={`width: ${item.datagripPct}%`}
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ))
+          }
+        </div>
+
+        <p class="mt-4 text-xs leading-relaxed text-faint">
+          Measured side by side on the same Windows 11 machine. Roughly 13x to 19x less RAM than a
+          JVM database IDE.
         </p>
       </div>
     </div>
