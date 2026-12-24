@@ -2,7 +2,7 @@
 
 [![Rust](https://img.shields.io/badge/rust-stable-orange?logo=rust)](rust-toolchain.toml)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
-[![Windows CI](https://github.com/sequester0/kestrel/actions/workflows/build-windows.yml/badge.svg)](https://github.com/sequester0/kestrel/actions/workflows/build-windows.yml)
+[![CI](https://github.com/sequester0/kestrel/actions/workflows/ci.yml/badge.svg)](https://github.com/sequester0/kestrel/actions/workflows/ci.yml)
 
 Kestrel is a native Rust + GPUI desktop client for databases, queues, caches, object storage, Kubernetes, and CI/CD.
 
@@ -21,10 +21,10 @@ Kestrel is a native Rust + GPUI desktop client for databases, queues, caches, ob
 
 ## Highlights
 
-- Native GPU-accelerated UI (`gpui`) with Dark and Light Islands themes.
+- Native GPU-accelerated UI (`gpui`) with built-in themes (Kestrel Dark, Kestrel Midnight, Kestrel Light, Tokyo Night, Catppuccin Mocha) and custom JSON theme support (`themes/*.json`).
 - Built-in safety: OS keyring secret storage, Read-Only mode, and Production write confirmation guardrails.
-- One-click import from DataGrip (`dataSources.xml` / clipboard) and DBeaver (`.dbp` / local workspace).
-- Optional Kestrel Copilot: read-only cross-datasource AI assistant with secret redaction and Prod approval gates.
+- Local import from DataGrip (`dataSources.xml` / clipboard) and DBeaver (`.dbp` / local workspace).
+- Optional Kestrel Copilot: read-only, metadata-only by default cross-datasource AI assistant with automatic secret and PII redaction plus Prod approval gates.
 - Zero OpenSSL / `aws-lc-rs`: pure `rustls` + `ring` TLS stack.
 
 ## Demo Mode
@@ -59,9 +59,13 @@ cargo test --workspace
 
 Tagged releases use the `dist` Cargo profile (`cargo build --profile dist -p kestrel`).
 
+## Acknowledgments
+
+Special thanks to [@alp1x](https://github.com/alp1x) for designing the [usekestrel.dev](https://usekestrel.dev) landing page, the interactive bird flock canvas, and the platform download experience.
+
 ## Contributing & License
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the Gitflow branching model, commit conventions, and verification checklist. Security reports should follow [SECURITY.md](SECURITY.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the GitHub Flow branching model, commit conventions, and verification checklist. Security reports should follow [SECURITY.md](SECURITY.md).
 
 Kestrel is dual-licensed under either of:
 
