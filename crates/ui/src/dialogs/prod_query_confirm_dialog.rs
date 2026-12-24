@@ -563,7 +563,7 @@ pub fn open_prod_write_confirm_dialog_with_labels(
                             .child(title.clone()),
                     ),
             )
-            .w(px(720.))
+            .w(px(520.))
             .child(dialog_view.clone())
     });
     view.update(cx, |this, _| this.dialog_id = Some(dialog_id));
