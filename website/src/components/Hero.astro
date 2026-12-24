@@ -1,5 +1,6 @@
 ---
 import DemoCommand from './DemoCommand.astro';
+import OtherPlatforms from './OtherPlatforms.astro';
 
 const releasesUrl = 'https://github.com/sequester0/kestrel/releases/latest';
 const services = [
@@ -78,15 +79,7 @@ const services = [
           <span class="os-download-label" data-os-label="macos">Download for macOS</span>
           <span class="os-download-label" data-os-label="linux">Download for Linux</span>
         </a>
-        <a
-          href={releasesUrl}
-          target="_blank"
-          rel="noreferrer"
-          class="os-platforms"
-          aria-label="All platforms: Windows, macOS, and Linux"
-        >
-          Windows · macOS · Linux
-        </a>
+        <OtherPlatforms id="hero-platforms" />
         <div class="w-full">
           <DemoCommand id="hero-command" />
         </div>

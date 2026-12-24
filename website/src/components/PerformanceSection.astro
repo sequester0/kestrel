@@ -22,7 +22,7 @@ const pillars = [
     eyebrow: 'Providers',
     title: 'Zero external drivers',
     description:
-      'All eight providers (PostgreSQL, SQL Server, MongoDB, Redis, RabbitMQ, Kubernetes, MinIO, Jenkins) run asynchronously inside one process over rustls + ring, with no JDBC downloads or separate runtimes.',
+      'All eight providers run asynchronously in one process over rustls + ring, with no JDBC downloads or separate runtimes.',
   },
 ];
 ---
@@ -47,15 +47,15 @@ const pillars = [
       </div>
     </div>
 
-    <dl class="grid min-w-0 gap-x-10 sm:grid-cols-2 lg:col-span-7">
+    <dl class="grid min-w-0 gap-x-10 sm:auto-rows-fr sm:grid-cols-2 lg:col-span-7">
       {
         pillars.map((pillar) => (
-          <div class="border-t border-hairline py-6">
+          <div class="border-t border-hairline py-5">
             <span class="font-mono text-[11px] font-semibold uppercase tracking-[0.12em] text-faint">
               {pillar.eyebrow}
             </span>
             <dt class="mt-2 text-base font-bold tracking-[-0.02em] text-ink">{pillar.title}</dt>
-            <dd class="mt-1.5 text-pretty text-[15px] leading-relaxed text-muted">
+            <dd class="mt-1 text-pretty text-[15px] leading-relaxed text-muted">
               {pillar.description}
             </dd>
           </div>

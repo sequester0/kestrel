@@ -1,5 +1,6 @@
 ---
 import DemoCommand from './DemoCommand.astro';
+import OtherPlatforms from './OtherPlatforms.astro';
 
 const releasesUrl = 'https://github.com/sequester0/kestrel/releases/latest';
 const buildUrl = 'https://github.com/sequester0/kestrel#building-from-source';
@@ -48,15 +49,9 @@ const buildUrl = 'https://github.com/sequester0/kestrel#building-from-source';
           Build from source
         </a>
       </div>
-      <a
-        href={releasesUrl}
-        target="_blank"
-        rel="noreferrer"
-        class="os-platforms mt-3"
-        aria-label="All platforms: Windows, macOS, and Linux"
-      >
-        Windows · macOS · Linux
-      </a>
+      <div class="mt-3">
+        <OtherPlatforms id="download-platforms" />
+      </div>
     </div>
 
     <div class="min-w-0 lg:col-span-5">

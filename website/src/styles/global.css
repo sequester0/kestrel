@@ -818,18 +818,123 @@ button {
 .os-platforms {
   display: inline-flex;
   align-items: center;
+  gap: 4px;
+  padding-block: 4px;
+  border-radius: 4px;
   font-size: 12.5px;
   line-height: 1.4;
   color: var(--k-muted);
-  text-decoration: underline;
-  text-decoration-color: var(--k-hairline);
-  text-underline-offset: 4px;
-  transition: color 0.16s ease, text-decoration-color 0.16s ease;
+  cursor: pointer;
+  transition: color 0.16s ease;
 }
 
-.os-platforms:hover {
+.os-platforms:hover,
+.os-platforms:has(+ .os-menu:popover-open) {
   color: var(--k-ink);
-  text-decoration-color: var(--k-line);
+}
+
+.os-platforms svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+.os-platforms:has(+ .os-menu:popover-open) svg {
+  transform: rotate(180deg);
+}
+
+.os-menu {
+  width: 256px;
+  max-width: calc(100vw - 2.5rem);
+  padding: 6px;
+  border-radius: 12px;
+  border: 1px solid var(--k-hairline);
+  background: var(--k-island);
+  color: var(--k-ink);
+  box-shadow: var(--k-shadow-menu);
+  opacity: 0;
+  transition: opacity 0.16s cubic-bezier(0.23, 1, 0.32, 1), transform 0.16s cubic-bezier(0.23, 1, 0.32, 1),
+    display 0.16s allow-discrete, overlay 0.16s allow-discrete;
+}
+
+.os-menu:popover-open {
+  opacity: 1;
+}
+
+@starting-style {
+  .os-menu:popover-open {
+    opacity: 0;
+  }
+}
+
+/* The trigger is the popover's implicit anchor. Without support the menu opens centered. */
+@supports (position-area: bottom) {
+  .os-menu {
+    inset: auto;
+    margin: 6px 0;
+    position-area: bottom span-right;
+    position-try-fallbacks: flip-block;
+    transform-origin: top left;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .os-platforms svg {
+    transition: transform 0.16s cubic-bezier(0.23, 1, 0.32, 1);
+  }
+
+  .os-menu:not(:popover-open) {
+    transform: scale(0.97);
+  }
+
+  @starting-style {
+    .os-menu:popover-open {
+      transform: scale(0.97);
+    }
+  }
+}
+
+.os-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  transition: background-color 0.16s ease;
+}
+
+.os-menu-item:hover {
+  background: var(--k-hover);
+}
+
+.os-menu-item svg {
+  width: 20px;
+  height: 20px;
+  flex: none;
+  color: var(--k-muted);
+}
+
+.os-menu-name,
+.os-menu-detail {
+  display: block;
+  line-height: 1.4;
+}
+
+.os-menu-name {
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.os-menu-detail {
+  font-size: 12.5px;
+  color: var(--k-muted);
+}
+
+.os-download[data-os="windows"] [data-platform="windows"],
+.os-download[data-os="macos"] [data-platform="macos"],
+.os-download[data-os="linux"] [data-platform="linux"] {
+  display: none;
 }
 
 /* -------------------------------------------------------------------------- */
