@@ -61,7 +61,7 @@ Tagged releases use the `dist` Cargo profile (`cargo build --profile dist -p kes
 
 ## Acknowledgments
 
-Special thanks to [@alp1x](https://github.com/alp1x) for designing the [usekestrel.dev](https://usekestrel.dev) landing page, the interactive bird flock canvas, and the platform download experience.
+Special thanks to [@alp1x](https://github.com/alp1x) for designing [usekestrel.dev](https://usekestrel.dev).
 
 ## Contributing & License
 
