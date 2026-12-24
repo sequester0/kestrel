@@ -13,6 +13,7 @@
 
 # Personal local orchestration rules (not part of the public repository)
 AGENTS.local.md
+scripts/generate_kestrel_assets.py
 
 # Logs
 *.log
