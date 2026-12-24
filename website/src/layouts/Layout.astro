@@ -7,9 +7,9 @@ interface Props {
 }
 
 const {
-  title = 'Kestrel — One native client for your data & infrastructure stack',
+  title = 'Kestrel: native desktop client for databases, queues, and infrastructure',
   description =
-    'Kestrel is a native Rust + GPUI desktop client for PostgreSQL, SQL Server, MongoDB, Redis, RabbitMQ, Kubernetes, MinIO, and Jenkins — with a read-only AI Copilot, OS keyring secrets, and Production write guardrails.',
+    'Kestrel is a native Rust + GPUI desktop client for PostgreSQL, SQL Server, MongoDB, Redis, RabbitMQ, Kubernetes, MinIO, and Jenkins. It includes a read-only AI Copilot, OS keyring secret storage, and confirmation prompts for writes to Production connections.',
 } = Astro.props;
 
 const canonical = new URL(Astro.url.pathname, Astro.site ?? 'https://usekestrel.dev').href;
@@ -67,7 +67,7 @@ const structuredData = {
     <meta property="og:image:height" content="630" />
     <meta
       property="og:image:alt"
-      content="Kestrel — one native client for databases, queues, caches, object storage, Kubernetes, and CI/CD"
+      content="Kestrel: desktop client for databases, queues, caches, object storage, Kubernetes, and CI/CD"
     />
 
     <!-- Twitter -->
@@ -77,7 +77,7 @@ const structuredData = {
     <meta name="twitter:image" content={ogImage} />
     <meta
       name="twitter:image:alt"
-      content="Kestrel — one native client for databases, queues, caches, object storage, Kubernetes, and CI/CD"
+      content="Kestrel: desktop client for databases, queues, caches, object storage, Kubernetes, and CI/CD"
     />
 
     <!-- Fonts -->

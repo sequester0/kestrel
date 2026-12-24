@@ -9,7 +9,7 @@ const pillars = [
   {
     title: 'Hard Read-Only Mode',
     description:
-      'Enforced in the UI and in every provider. The SQL guard rejects writes before they ever reach the server.',
+      'Enforced in the UI and in every provider. The SQL guard rejects writes before they reach the server.',
     icon: 'shield',
   },
   {
@@ -21,7 +21,7 @@ const pillars = [
   {
     title: 'Isolated KUBECONFIG & Pure rustls + ring',
     description:
-      'Per-session 0700 directories with 0600 kubeconfigs and lease-based cleanup. Zero OpenSSL, zero aws-lc-rs.',
+      'Per-session 0700 directories with 0600 kubeconfigs and lease-based cleanup. TLS uses rustls with the ring backend, with no OpenSSL or aws-lc-rs dependency.',
     icon: 'terminal',
   },
 ];
@@ -35,11 +35,12 @@ const pillars = [
           Safety by default
         </p>
         <h2 class="mt-3 max-w-xl text-balance text-3xl font-bold leading-[1.08] tracking-[-0.03em] text-ink sm:text-[2.6rem]">
-          Fast is easy. Safe is the architecture.
+          Built for safe production access
         </h2>
         <p class="mt-4 max-w-xl text-[14.5px] leading-relaxed text-muted">
-          Kestrel treats production access as a first-class design constraint — not a warning label
-          bolted on afterwards.
+          Kestrel enforces read-only mode in the UI and in each provider, stores credentials in the
+          OS keyring, and asks for confirmation before writes or privileged probes on Production
+          connections.
         </p>
 
         <ul class="mt-9 flex flex-col gap-5">

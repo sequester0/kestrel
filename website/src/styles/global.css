@@ -1,7 +1,7 @@
 @import "tailwindcss";
 
 /* -------------------------------------------------------------------------- */
-/*  Design tokens — Kestrel Islands                                           */
+/*  Design tokens: Kestrel Islands                                            */
 /* -------------------------------------------------------------------------- */
 
 @theme inline {
@@ -271,6 +271,17 @@ button {
   background: var(--k-elevated);
 }
 
+.icon-btn[data-theme-toggle] {
+  border-color: transparent;
+  border-radius: 8px;
+  background: transparent;
+}
+
+.icon-btn[data-theme-toggle]:hover {
+  border-color: transparent;
+  background: var(--k-hover);
+}
+
 :root[data-theme="dark"] .theme-icon-sun { display: block; }
 :root[data-theme="dark"] .theme-icon-moon { display: none; }
 :root[data-theme="light"] .theme-icon-sun { display: none; }
@@ -394,7 +405,7 @@ button {
   white-space: nowrap;
 }
 
-/* Hero atmosphere: crisp grid + subtle sky-cyan radial glow (no gradient text). */
+/* Hero atmosphere: subtle grid + sky-cyan radial glow (no gradient text). */
 .hero-backdrop {
   position: absolute;
   inset: 0;
@@ -442,7 +453,7 @@ button {
 }
 
 /* -------------------------------------------------------------------------- */
-/*  Interactive Workbench — Kestrel Islands replica                           */
+/*  Interactive Workbench: Kestrel Islands layout                             */
 /* -------------------------------------------------------------------------- */
 
 .wb-stage {
@@ -454,6 +465,8 @@ button {
 .wb-window {
   --wb-explorer: 252px;
   --wb-copilot: 356px;
+  --wb-collapse-duration: 0.22s;
+  --wb-collapse-ease: cubic-bezier(0.22, 1, 0.36, 1);
   --k-tabbar: #0d121c;
   --k-tag-prod-bg: #ef4444;
   --k-tag-prod-fg: #1c0a0a;
@@ -578,8 +591,12 @@ button {
   height: 660px;
   padding: 2px 6px 6px;
   background: var(--k-canvas);
-  transition: grid-template-columns 0.32s cubic-bezier(0.4, 0, 0.2, 1),
-    padding-right 0.32s cubic-bezier(0.4, 0, 0.2, 1), background-color 0.28s ease;
+  transition:
+    grid-template-columns var(--wb-collapse-duration) var(--wb-collapse-ease),
+    padding-left var(--wb-collapse-duration) var(--wb-collapse-ease),
+    padding-top var(--wb-collapse-duration) var(--wb-collapse-ease),
+    padding-right 0.32s cubic-bezier(0.4, 0, 0.2, 1),
+    background-color 0.28s ease;
 }
 
 .wb-body[data-copilot="closed"] {
@@ -588,18 +605,15 @@ button {
 }
 
 .wb-window[data-sidebar="closed"] .wb-body {
-  grid-template-columns: minmax(0, 1fr) var(--wb-copilot);
+  grid-template-columns: 0px minmax(0, 1fr) var(--wb-copilot);
+  padding-left: 0;
 }
 
 .wb-window[data-sidebar="closed"] .wb-body[data-copilot="closed"] {
-  grid-template-columns: minmax(0, 1fr);
+  grid-template-columns: 0px minmax(0, 1fr) 0px;
 }
 
 .wb-window[data-sidebar="closed"] .wb-body[data-copilot="closed"] .wb-copilot {
-  display: none;
-}
-
-.wb-window[data-sidebar="closed"] .wb-explorer {
   display: none;
 }
 
@@ -788,6 +802,20 @@ button {
 
 .wb-explorer {
   overflow: hidden;
+  min-width: 0;
+  opacity: 1;
+  transition:
+    opacity var(--wb-collapse-duration) var(--wb-collapse-ease),
+    border-width var(--wb-collapse-duration) var(--wb-collapse-ease),
+    background-color 0.28s ease,
+    border-color 0.28s ease,
+    box-shadow 0.28s ease;
+}
+
+.wb-window[data-sidebar="closed"] .wb-explorer {
+  opacity: 0;
+  border-width: 0;
+  pointer-events: none;
 }
 
 .wb-explorer-head {
@@ -3698,6 +3726,21 @@ button.wb-s3-row:hover {
 
   .wb-explorer {
     max-height: 300px;
+    transition:
+      max-height var(--wb-collapse-duration) var(--wb-collapse-ease),
+      opacity var(--wb-collapse-duration) var(--wb-collapse-ease),
+      border-width var(--wb-collapse-duration) var(--wb-collapse-ease),
+      background-color 0.28s ease,
+      border-color 0.28s ease,
+      box-shadow 0.28s ease;
+  }
+
+  .wb-window[data-sidebar="closed"] .wb-explorer {
+    max-height: 0;
+  }
+
+  .wb-window[data-sidebar="closed"] .wb-body {
+    padding-top: 0;
   }
 
   .wb-center {

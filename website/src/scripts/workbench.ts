@@ -199,12 +199,22 @@ function initTabs(): void {
 function initSidebarToggle(): void {
   const windowEl = $('#wb-window');
   const toggle = $<HTMLButtonElement>('[data-sidebar-toggle]');
+  const explorer = $<HTMLElement>('.wb-explorer');
   if (!windowEl || !toggle) return;
+
+  const syncSidebar = (): void => {
+    windowEl.dataset.sidebar = state.sidebarOpen ? 'open' : 'closed';
+    toggle.setAttribute('aria-pressed', state.sidebarOpen ? 'true' : 'false');
+    if (explorer) {
+      explorer.toggleAttribute('inert', !state.sidebarOpen);
+      if (state.sidebarOpen) explorer.removeAttribute('aria-hidden');
+      else explorer.setAttribute('aria-hidden', 'true');
+    }
+  };
 
   toggle.addEventListener('click', () => {
     state.sidebarOpen = !state.sidebarOpen;
-    windowEl.dataset.sidebar = state.sidebarOpen ? 'open' : 'closed';
-    toggle.setAttribute('aria-pressed', state.sidebarOpen ? 'true' : 'false');
+    syncSidebar();
   });
 }
 
@@ -413,7 +423,7 @@ function initCopilotComposer(): void {
     reply.className = 'wb-chat-assistant wb-chat-dynamic';
     const note = document.createElement('p');
     note.textContent =
-      'This browser demo is read-only — connect an OpenAI-compatible endpoint in the desktop app to run live Copilot tools.';
+      'This browser demo is read-only. Connect an OpenAI-compatible endpoint in the desktop app to run live Copilot tools.';
     reply.appendChild(note);
     scroll.appendChild(reply);
     scroll.scrollTop = scroll.scrollHeight;
@@ -782,7 +792,7 @@ const DESCRIBE_API = `<span class="t-cyan t-bold">Name:</span>             payme
 
 const LOGS_API = `<span class="t-muted">2026-12-23T09:44:51Z</span> <span class="t-cyan">INFO</span>  ack order.retry message_id=8f3a9c1d
 <span class="t-muted">2026-12-23T09:44:52Z</span> <span class="t-red">ERROR</span> failed to acknowledge order.retry: connection reset
-<span class="t-muted">2026-12-23T09:44:53Z</span> <span class="t-amber">WARN</span>  retry consumer stalled — 0 active consumers
+<span class="t-muted">2026-12-23T09:44:53Z</span> <span class="t-amber">WARN</span>  retry consumer stalled: 0 active consumers
 <span class="t-muted">2026-12-23T09:44:54Z</span> <span class="t-muted">DEBUG</span> broker=amqp://[REDACTED]@rabbitmq:5672
 fatal error: runtime: out of memory`;
 
@@ -900,7 +910,7 @@ function initTerminal(): void {
       }
     } else {
       appendLine(
-        `<span class="t-red">bash: ${escapeHtml(raw)}: command not found</span> <span class="t-muted">— type</span> <span class="t-amber">help</span>`,
+        `<span class="t-red">bash: ${escapeHtml(raw)}: command not found</span> <span class="t-muted">(type</span> <span class="t-amber">help</span><span class="t-muted">)</span>`,
       );
     }
 

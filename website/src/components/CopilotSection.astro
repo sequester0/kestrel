@@ -2,19 +2,19 @@
 const features = [
   {
     title: 'Bring your own endpoint',
-    detail: 'Any OpenAI-compatible API — cloud or self-hosted.',
+    detail: 'Use any OpenAI-compatible API, cloud or self-hosted.',
   },
   {
     title: 'Tool-calling across 8 services',
-    detail: 'Cross-datasource investigation from one prompt.',
+    detail: 'Query multiple connected services from one prompt.',
   },
   {
     title: 'Automatic secret redaction',
-    detail: 'Credentials and row values are scrubbed before context leaves Kestrel.',
+    detail: 'Credentials and row values are redacted before context leaves Kestrel.',
   },
   {
     title: 'Production approval gates',
-    detail: 'Read-only by default; Prod probes wait for your approval.',
+    detail: 'Read-only by default. Production probes require your approval.',
   },
 ];
 ---
@@ -26,7 +26,7 @@ const features = [
         Kestrel Copilot
       </p>
       <h2 class="mt-2.5 text-[22px] font-bold tracking-[-0.025em] text-ink sm:text-[26px]">
-        Optional. Read-only. Scoped.
+        Read-only AI Copilot
       </h2>
     </div>
     <span class="inline-flex flex-none items-center gap-1 rounded-md border border-dev/25 bg-dev-soft px-2 py-1 font-mono text-[8.5px] font-bold tracking-[0.06em] text-dev-text">
@@ -39,8 +39,9 @@ const features = [
   </div>
 
   <p class="mt-3 max-w-lg text-[13.5px] leading-relaxed text-muted">
-    A built-in incident copilot that queries your connected services through the same provider
-    traits as the UI — with strict environment scoping and redaction at every boundary.
+    A built-in copilot that queries connected services through the same provider traits as the UI.
+    It is off until configured, read-only by default, scoped to the selected environment, and
+    redacts secrets before context leaves Kestrel.
   </p>
 
   <ul class="mt-5 grid gap-2.5 sm:grid-cols-2">
@@ -62,6 +63,6 @@ const features = [
   </ul>
 
   <p class="mt-auto pt-5 font-mono text-[10px] text-faint">
-    Off until configured · zero telemetry · Prod reads and privileged probes require approval
+    Off until configured · zero telemetry · Production data reads and privileged probes require approval
   </p>
 </article>

@@ -8,7 +8,7 @@
         Migration
       </p>
       <h2 class="mt-2.5 text-[22px] font-bold tracking-[-0.025em] text-ink sm:text-[26px]">
-        Migrate in Seconds
+        Import existing connections
       </h2>
     </div>
     <span class="flex h-9 w-9 flex-none items-center justify-center rounded-[10px] border border-hairline bg-elevated text-accent-text">
@@ -19,8 +19,8 @@
   </div>
 
   <p class="mt-3 max-w-lg text-[13.5px] leading-relaxed text-muted">
-    Bring existing connection profiles over without retyping hosts, ports, or credentials. Imports
-    run locally and move secrets straight into your OS keyring.
+    Import existing connection profiles instead of retyping hosts, ports, and credentials. Imports
+    run locally and store secrets in your OS keyring.
   </p>
 
   <div class="mt-5 flex flex-col gap-2.5">
@@ -31,7 +31,7 @@
       </div>
       <p class="mt-1.5 text-[12.5px] leading-relaxed text-muted">
         Import <span class="inline-code">dataSources.xml</span> directly, or copy a connection in DataGrip
-        and paste it from the clipboard with <span class="inline-code">Ctrl+C</span>.
+        with <span class="inline-code">Ctrl+C</span> and paste it into Kestrel.
       </p>
     </div>
 
@@ -41,8 +41,8 @@
         <span class="tag">.dbp · AES-128-CBC</span>
       </div>
       <p class="mt-1.5 text-[12.5px] leading-relaxed text-muted">
-        Import <span class="inline-code">.dbp</span> files or run a one-click local workspace scan.
-        Encrypted credentials are decrypted locally with AES-128-CBC and re-keyed into the OS keyring.
+        Import <span class="inline-code">.dbp</span> files or run a local workspace scan.
+        Encrypted credentials are decrypted locally with AES-128-CBC and saved to the OS keyring.
       </p>
     </div>
   </div>
