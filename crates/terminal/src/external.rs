@@ -233,11 +233,14 @@ mod tests {
         let root = tempfile::tempdir().expect("temp root");
         let bins = tempfile::tempdir().expect("bin root");
         let capture = bins.path().join("captured");
+        let capture_tmp = bins.path().join("captured.tmp");
         let kitty = bins.path().join("kitty");
         fs::write(
             &kitty,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}' && mv '{}' '{}'\n",
+                capture_tmp.display(),
+                capture_tmp.display(),
                 capture.display()
             ),
         )
