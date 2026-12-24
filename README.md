@@ -1,35 +1,68 @@
-# Kestrel
+<div align="center">
+  <img src="crates/ui/assets/kestrel-logo.svg" alt="Kestrel logo" width="68" height="68" />
+  <h1>Kestrel</h1>
+  <p>
+    <strong>Databases, queues, and clusters in one native Rust + GPUI desktop app.</strong>
+  </p>
+  <p>
+    <a href="https://usekestrel.dev"><img src="https://img.shields.io/badge/website-usekestrel.dev-38BDF8?style=flat" alt="Website" /></a>
+    <a href="https://github.com/sequester0/kestrel/releases/latest"><img src="https://img.shields.io/github/v/release/sequester0/kestrel?include_prereleases&label=download&color=0284C7" alt="Latest Release" /></a>
+    <a href="https://github.com/sequester0/kestrel/actions/workflows/ci.yml"><img src="https://github.com/sequester0/kestrel/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+    <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/rust-stable-orange?logo=rust" alt="Rust" /></a>
+    <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="License" /></a>
+  </p>
+  <p>
+    <a href="https://usekestrel.dev">Live Browser Demo</a> ·
+    <a href="https://github.com/sequester0/kestrel/releases/latest">Download (Windows · macOS · Linux)</a> ·
+    <a href="#building-from-source">Build from Source</a>
+  </p>
+</div>
 
-[![Rust](https://img.shields.io/badge/rust-stable-orange?logo=rust)](rust-toolchain.toml)
-[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
-[![CI](https://github.com/sequester0/kestrel/actions/workflows/ci.yml/badge.svg)](https://github.com/sequester0/kestrel/actions/workflows/ci.yml)
+<br />
 
-Kestrel is a native Rust + GPUI desktop client for databases, queues, caches, object storage, Kubernetes, and CI/CD.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/kestrel-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/kestrel-light.png" />
+    <img src="docs/screenshots/kestrel-dark.png" alt="Kestrel desktop workbench showing Explorer, SQL console, results grid, and read-only Copilot" width="100%" />
+  </picture>
+</p>
 
 ## Supported Services
 
 | Service | Capabilities |
 | --- | --- |
-| PostgreSQL | SQL console, multi-result tabs, WHERE filter, FK navigation, ER diagrams, row counts, roles/grants DDL, tablespaces |
-| SQL Server / MSSQL | SQL console, Windows Auth & SQL Auth, ER diagrams, row counts, server/database principals, linked servers |
-| MongoDB | Find & aggregation pipelines, table & Extended JSON views, document CRUD, Atlas SRV & replica sets |
-| Redis | Key browser, scanner, inspector, command runner |
-| RabbitMQ | Queues, exchanges, bindings, message peek/publish |
-| Kubernetes | Resources, live pod logs, embedded ConPTY/PTY terminal with isolated `KUBECONFIG`, external terminal launcher |
-| MinIO / S3 | Bucket/prefix browser, instant filter, preview/zoom/pan, upload/download |
-| Jenkins | Jobs, build history, live build console logs |
+| **PostgreSQL** | SQL console, multi-result tabs, WHERE filter, FK navigation, ER diagrams, row counts, roles/grants DDL, tablespaces |
+| **SQL Server / MSSQL** | SQL console, Windows Auth & SQL Auth, ER diagrams, row counts, server/database principals, linked servers |
+| **MongoDB** | Find & aggregation pipelines, table & Extended JSON views, document CRUD, Atlas SRV & replica sets |
+| **Redis** | Key browser, scanner, inspector, command runner |
+| **RabbitMQ** | Queues, exchanges, bindings, message peek/publish |
+| **Kubernetes** | Resources, live pod logs, embedded ConPTY/PTY terminal with isolated `KUBECONFIG`, external terminal launcher |
+| **MinIO / S3** | Bucket/prefix browser, instant filter, structured CSV/TSV table preview, PDF/image/text preview with zoom/pan, upload/download |
+| **Jenkins** | Jobs, build history, live build console logs |
+
+## Native Performance
+
+Kestrel compiles to a single native binary with GPU-accelerated rendering (`gpui`), with no Electron, Chromium, or JVM runtime.
+
+| Scenario (Windows 11 Task Manager) | Kestrel | DataGrip | Difference |
+| --- | ---: | ---: | ---: |
+| **Idle** (no open connections) | **63.3 MB** | 1,240.5 MB | **19.6x less RAM** |
+| **Active** (connections & tabs open) | **103.0 MB** | 1,395.8 MB | **13.5x less RAM** |
 
 ## Highlights
 
-- Native GPU-accelerated UI (`gpui`) with built-in themes (Kestrel Dark, Kestrel Midnight, Kestrel Light, Tokyo Night, Catppuccin Mocha) and custom JSON theme support (`themes/*.json`).
-- Built-in safety: OS keyring secret storage, Read-Only mode, and Production write confirmation guardrails.
-- Local import from DataGrip (`dataSources.xml` / clipboard) and DBeaver (`.dbp` / local workspace).
-- Optional Kestrel Copilot: read-only, metadata-only by default cross-datasource AI assistant with automatic secret and PII redaction plus Prod approval gates.
-- Zero OpenSSL / `aws-lc-rs`: pure `rustls` + `ring` TLS stack.
+- **GPU-accelerated Islands UI (`gpui`)** with 5 built-in themes (Kestrel Dark, Kestrel Midnight, Kestrel Light, Tokyo Night, Catppuccin Mocha) and custom user themes (`themes/*.json`).
+- **Safety by default:** OS keyring secret storage, hard Read-Only mode, and Production write confirmation guardrails.
+- **Local migration:** import connections from DataGrip (`dataSources.xml` / clipboard) and DBeaver (`.dbp` / local workspace) without sending credentials over the network.
+- **Optional Kestrel Copilot:** read-only, metadata-only by default (`never_send_row_values: true`) cross-datasource AI assistant with automatic secret and PII redaction plus Production approval gates.
+- **Pure `rustls` + `ring` TLS stack:** zero OpenSSL or `aws-lc-rs` dependencies, verified in CI by `scripts/check-tls-deps.sh`.
 
-## Demo Mode
+## Download & Demo Mode
 
-Run Kestrel with in-process demo providers and sample data, without any live services:
+Pre-built binaries for **Windows (x86_64)**, **macOS (Apple Silicon & Intel)**, and **Linux (x86_64 & ARM64)** are published on [GitHub Releases](https://github.com/sequester0/kestrel/releases/latest).
+
+You can also try Kestrel with in-process demo providers and sample data, without any live services:
 
 ```sh
 cargo run -p kestrel -- --demo
