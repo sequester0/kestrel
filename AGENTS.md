@@ -26,9 +26,9 @@ Kestrel is a native Rust + GPUI desktop client for databases, queues, caches, ob
 
 ## Agent Boundaries
 
-- **Always:** Branch from `develop` (`feat/*`, `fix/*`, `docs/*`, `refactor/*`, `test/*`, `chore/*`), run the verification commands below for affected areas, and open a Pull Request against `develop` so release notes track every change.
-- **Ask first:** Before adding workspace dependencies, introducing `unsafe` blocks, changing public traits in `kestrel-core`, or cutting a release (`main` merge or `v*` tag).
-- **Never:** Commit or push directly to `main` or `develop`, weaken or delete tests to make CI pass, commit secrets or private/company identifiers, or add banned TLS crates (`openssl`, `native-tls`, `aws-lc`).
+- **Always:** Branch from `main` (`feat/*`, `fix/*`, `docs/*`, `refactor/*`, `test/*`, `chore/*`), run the verification commands below for affected areas, and open a Pull Request targeting `main` so CI and GitHub Release notes track every change.
+- **Ask first:** Before adding workspace dependencies, introducing `unsafe` blocks, changing public traits in `kestrel-core`, or cutting a release (`v*` tag).
+- **Never:** Commit or push directly to `main`, weaken or delete tests to make CI pass, commit secrets or private/company identifiers, or add banned TLS crates (`openssl`, `native-tls`, `aws-lc`).
 
 ## Core Architectural Invariants
 
@@ -80,13 +80,12 @@ Run the demo workspace with `cargo run -p kestrel -- --demo`.
 
 Release builds must use `rustls` + `ring` only; the TLS dependency check runs in CI and before releases.
 
-## Gitflow, PRs, and Commits
+## GitHub Flow, PRs, and Commits
 
-- `main` is the release branch. Every commit on `main` must be release-ready; release tags use the `v*` format.
-- `develop` is the active integration branch for the next release.
-- Never commit or push directly to `main` or `develop`. Always create a topic branch from `develop`: `feat/*`, `fix/*`, `docs/*`, `refactor/*`, `test/*`, `chore/*`.
-- Open a Pull Request targeting `develop` for every change (PR titles and commits feed GitHub Release notes automatically).
-- Prepare releases from `develop` to `main`, then tag `v*` on `main` and sync `develop`.
+- `main` is the single long-lived branch and must always stay green and releasable.
+- Never commit or push directly to `main`. Always create a topic branch from `main`: `feat/*`, `fix/*`, `docs/*`, `refactor/*`, `test/*`, `chore/*`.
+- Open a Pull Request targeting `main` for every change (PR titles and commits feed GitHub Release notes automatically).
+- Cut releases directly from `main` using `v*` tags (`v0.2.0-pre` for pre-releases, `v0.2.0` for stable releases).
 - Use Conventional Commits: `<type>(<scope>): <summary>`, with imperative, lowercase summaries and no trailing period. Examples: `feat(explorer): add table filter`, `fix(postgres): handle empty result sets`, `chore(ci): install Linux GUI dependencies`.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md) for the full contributor and vulnerability reporting process.

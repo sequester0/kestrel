@@ -13,18 +13,17 @@ Thanks for your interest in contributing to Kestrel. This document covers the br
 cargo run -p kestrel -- --demo
 ```
 
-## Branching Model (Gitflow)
+## Branching Model (GitHub Flow)
 
-- `main` holds release-ready code. Releases are tagged `v*` from `main`.
-- `develop` is the integration branch for the next release.
-- Create topic branches from `develop`:
+- `main` is the single primary branch and always holds releasable code.
+- Create topic branches from `main`:
   - `feat/*` for new features
   - `fix/*` for bug fixes
   - `docs/*` for documentation
   - `refactor/*` for behavior-preserving changes
   - `test/*` and `chore/*` for tests and maintenance
-- Open pull requests for `feat/*`, `fix/*`, `docs/*`, and `refactor/*` against `develop`.
-- Release preparation happens on `release/*` branches cut from `develop`, which are then merged into `main` and back into `develop`.
+- Open pull requests targeting `main` for every change.
+- Releases are tagged directly from `main`: `v0.x.y-pre` for pre-releases and `v0.x.y` for stable releases.
 - Keep pull requests focused. Split large changes into independently reviewable PRs.
 
 ## Commit Conventions
