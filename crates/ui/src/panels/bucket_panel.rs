@@ -60,6 +60,113 @@ const PREVIEW_ZOOM_BASE_WIDTH: f32 = 620.0;
 /// Zoom presets offered by the preview zoom controls.
 const PREVIEW_ZOOM_STEPS: [u16; 7] = [50, 75, 100, 125, 150, 200, 250];
 
+/// Maximum number of data rows rendered in a CSV / TSV preview.
+const MAX_CSV_PREVIEW_ROWS: usize = 500;
+
+/// Maximum number of columns rendered in a CSV / TSV preview.
+const MAX_CSV_PREVIEW_COLS: usize = 100;
+
+/// Minimum pixel width of a CSV / TSV preview column.
+const CSV_PREVIEW_MIN_COL_WIDTH: f32 = 72.0;
+
+/// Maximum pixel width of a CSV / TSV preview column.
+const CSV_PREVIEW_MAX_COL_WIDTH: f32 = 280.0;
+
+/// Estimated pixel width of one monospace character at `text_xs`.
+const CSV_PREVIEW_CHAR_WIDTH: f32 = 6.8;
+
+/// Horizontal padding applied to each CSV / TSV preview cell.
+const CSV_PREVIEW_CELL_PADDING: f32 = 16.0;
+
+/// Height of one CSV / TSV preview row.
+const CSV_PREVIEW_ROW_HEIGHT: Pixels = px(24.);
+
+/// Number of data rows sampled when sizing CSV / TSV preview columns.
+const CSV_PREVIEW_WIDTH_SAMPLE_ROWS: usize = 100;
+
+/// Kind of delimited object recognized by the preview pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DelimitedKind {
+    /// Comma- or semicolon-separated values.
+    Csv,
+    /// Tab-separated values.
+    Tsv,
+}
+
+/// Parsed CSV / TSV preview table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DelimitedTable {
+    /// Delimiter the table was parsed with (`','`, `';'` or `'\t'`).
+    delimiter: char,
+    /// Header cells from the first record, padded to the column count.
+    header: Vec<String>,
+    /// Data rows (capped at [`MAX_CSV_PREVIEW_ROWS`]).
+    rows: Vec<Vec<String>>,
+    /// Whether more data rows existed after the display cap.
+    truncated: bool,
+}
+
+impl DelimitedTable {
+    /// Number of columns represented by the table.
+    fn column_count(&self) -> usize {
+        self.header.len()
+    }
+
+    /// Badge label shown in the preview sub-toolbar.
+    fn badge(&self) -> &'static str {
+        if self.delimiter == '\t' { "TSV" } else { "CSV" }
+    }
+
+    /// Compact row/column summary shown next to the view toggle.
+    fn summary_label(&self) -> String {
+        let rows = self.rows.len();
+        let cols = self.column_count();
+        if self.truncated {
+            format!("{rows}+ rows · {cols} cols")
+        } else if rows == 1 {
+            format!("1 row · {cols} cols")
+        } else {
+            format!("{rows} rows · {cols} cols")
+        }
+    }
+
+    /// Computes a pixel width for every column from the header and sampled rows.
+    fn column_widths(&self) -> Vec<f32> {
+        let columns = self.column_count();
+        let mut max_chars = vec![0usize; columns];
+        for (index, cell) in self.header.iter().enumerate().take(columns) {
+            max_chars[index] = max_chars[index].max(display_cell_len(cell));
+        }
+        for row in self.rows.iter().take(CSV_PREVIEW_WIDTH_SAMPLE_ROWS) {
+            for (index, cell) in row.iter().enumerate().take(columns) {
+                max_chars[index] = max_chars[index].max(display_cell_len(cell));
+            }
+        }
+        max_chars
+            .into_iter()
+            .map(|chars| {
+                let width = chars as f32 * CSV_PREVIEW_CHAR_WIDTH + CSV_PREVIEW_CELL_PADDING;
+                width.clamp(CSV_PREVIEW_MIN_COL_WIDTH, CSV_PREVIEW_MAX_COL_WIDTH)
+            })
+            .collect()
+    }
+}
+
+/// Length of a cell after newlines/tabs are flattened for single-line display.
+fn display_cell_len(cell: &str) -> usize {
+    cell.chars().count().min(512)
+}
+
+/// Flattens control whitespace so a cell stays on one line inside a table row.
+fn display_cell(cell: &str) -> String {
+    cell.chars()
+        .map(|ch| match ch {
+            '\r' | '\n' | '\t' => ' ',
+            _ => ch,
+        })
+        .collect()
+}
+
 /// Events raised by [`BucketPanel`] so the workspace can drop its tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BucketPanelEvent {
@@ -78,6 +185,10 @@ enum Preview {
         text: String,
         /// Detected highlight language, if any.
         language: Option<&'static str>,
+        /// Parsed CSV / TSV table when the object is a delimited file with at least two columns.
+        table: Option<DelimitedTable>,
+        /// Whether the user switched a delimited preview to raw text.
+        raw_view: bool,
     },
     /// Body that is not valid UTF-8.
     Binary {
@@ -1767,77 +1878,76 @@ impl BucketPanel {
                 .justify_center()
                 .child(Spinner::new().small())
                 .into_any_element(),
-            Some(Preview::Text { text, language }) => {
+            Some(Preview::Text {
+                text,
+                language,
+                table,
+                raw_view,
+            }) => {
                 let language = *language;
                 let expanded = self.preview_expanded;
-                let badge = language
-                    .map(|lang| {
-                        preview_language_badge(lang, &key, self.preview_content_type.as_deref())
-                    })
-                    .unwrap_or_else(|| "TEXT".to_string());
-                let bar = h_flex()
-                    .id("bucket-preview-text-bar")
-                    .debug_selector(|| "bucket-preview-text-bar".to_string())
-                    .flex_shrink_0()
-                    .w_full()
-                    .min_w_0()
-                    .gap_2()
-                    .items_center()
-                    .justify_between()
-                    .px_3()
-                    .py_1p5()
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .items_center()
-                            .gap_2()
-                            .child(Tag::secondary().small().child(badge)),
+                if let Some(table) = table {
+                    Self::render_delimited_preview(
+                        text, language, table, *raw_view, expanded, &theme, cx,
                     )
-                    .child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                Button::new("bucket-preview-copy")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(Lucide::Copy)
-                                    .label("Copy")
-                                    .debug_selector(|| "bucket-preview-copy".to_string())
-                                    .accessibility_label("Copy preview")
-                                    .tooltip("Copy preview")
-                                    .on_click(cx.listener(|this, _, _, cx| this.copy_preview(cx))),
-                            )
-                            .child(Self::render_expand_button(expanded, cx)),
-                    );
-                let body = div()
-                    .id("bucket-preview-text")
-                    .debug_selector(|| "bucket-preview-text".to_string())
-                    .flex_1()
-                    .min_h_0()
-                    .min_w_0()
-                    .w_full()
-                    .overflow_scroll()
-                    .p_3()
-                    .font_family(theme.mono_font_family.clone())
-                    .text_xs();
-                let body = match language {
-                    Some(language) => body.child(highlight_text(text, language, &theme)),
-                    None => body.child(text.clone()),
-                };
-                v_flex()
-                    .id("bucket-preview-text-pane")
-                    .debug_selector(|| "bucket-preview-text-pane".to_string())
-                    .size_full()
-                    .min_h_0()
-                    .min_w_0()
-                    .child(bar)
-                    .child(body)
-                    .into_any_element()
+                } else {
+                    let badge = language
+                        .map(|lang| {
+                            preview_language_badge(lang, &key, self.preview_content_type.as_deref())
+                        })
+                        .unwrap_or_else(|| "TEXT".to_string());
+                    let bar = h_flex()
+                        .id("bucket-preview-text-bar")
+                        .debug_selector(|| "bucket-preview-text-bar".to_string())
+                        .flex_shrink_0()
+                        .w_full()
+                        .min_w_0()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .px_3()
+                        .py_1p5()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_center()
+                                .gap_2()
+                                .child(Tag::secondary().small().child(badge)),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Button::new("bucket-preview-copy")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(Lucide::Copy)
+                                        .label("Copy")
+                                        .debug_selector(|| "bucket-preview-copy".to_string())
+                                        .accessibility_label("Copy preview")
+                                        .tooltip("Copy preview")
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.copy_preview(cx)),
+                                        ),
+                                )
+                                .child(Self::render_expand_button(expanded, cx)),
+                        );
+                    let body = Self::render_text_body(text, language, &theme);
+                    v_flex()
+                        .id("bucket-preview-text-pane")
+                        .debug_selector(|| "bucket-preview-text-pane".to_string())
+                        .size_full()
+                        .min_h_0()
+                        .min_w_0()
+                        .child(bar)
+                        .child(body)
+                        .into_any_element()
+                }
             }
             Some(Preview::Binary { size, truncated }) => {
                 v_flex()
@@ -2279,6 +2389,252 @@ impl BucketPanel {
             .on_click(cx.listener(|this, _, _, cx| this.toggle_preview_expanded(cx)))
     }
 
+    /// Renders the scrollable raw text body shared by plain text and CSV/TSV raw mode.
+    fn render_text_body(
+        text: &str,
+        language: Option<&'static str>,
+        theme: &gpui_kit::component::Theme,
+    ) -> AnyElement {
+        let body = div()
+            .id("bucket-preview-text")
+            .debug_selector(|| "bucket-preview-text".to_string())
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .w_full()
+            .overflow_scroll()
+            .p_3()
+            .font_family(theme.mono_font_family.clone())
+            .text_xs();
+        match language {
+            Some(language) => body
+                .child(highlight_text(text, language, theme))
+                .into_any_element(),
+            None => body.child(text.to_string()).into_any_element(),
+        }
+    }
+
+    /// Renders the CSV / TSV sub-toolbar and either the parsed table or the raw text body.
+    fn render_delimited_preview(
+        text: &str,
+        language: Option<&'static str>,
+        table: &DelimitedTable,
+        raw_view: bool,
+        expanded: bool,
+        theme: &gpui_kit::component::Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let table_active = !raw_view;
+        let table_toggle = h_flex()
+            .id("bucket-preview-csv-table")
+            .debug_selector(|| "bucket-preview-csv-table".to_string())
+            .h(px(20.))
+            .px(px(6.))
+            .items_center()
+            .rounded(theme.radius)
+            .cursor_pointer()
+            .text_xs()
+            .when(table_active, |this| {
+                this.bg(theme.popover)
+                    .text_color(theme.foreground)
+                    .font_medium()
+            })
+            .when(!table_active, |this| {
+                this.text_color(theme.muted_foreground)
+                    .hover(|this| this.text_color(theme.foreground))
+            })
+            .on_click(cx.listener(|this, _, _, cx| this.set_delimited_raw_view(false, cx)))
+            .child("Table");
+        let raw_toggle = h_flex()
+            .id("bucket-preview-csv-raw")
+            .debug_selector(|| "bucket-preview-csv-raw".to_string())
+            .h(px(20.))
+            .px(px(6.))
+            .items_center()
+            .rounded(theme.radius)
+            .cursor_pointer()
+            .text_xs()
+            .when(raw_view, |this| {
+                this.bg(theme.popover)
+                    .text_color(theme.foreground)
+                    .font_medium()
+            })
+            .when(!raw_view, |this| {
+                this.text_color(theme.muted_foreground)
+                    .hover(|this| this.text_color(theme.foreground))
+            })
+            .on_click(cx.listener(|this, _, _, cx| this.set_delimited_raw_view(true, cx)))
+            .child("Raw");
+        let toggle = h_flex()
+            .flex_shrink_0()
+            .h(px(22.))
+            .p(px(1.))
+            .items_center()
+            .gap(px(1.))
+            .rounded(theme.radius)
+            .bg(theme.secondary.opacity(0.6))
+            .border_1()
+            .border_color(theme.border)
+            .child(table_toggle)
+            .child(raw_toggle);
+
+        let bar = h_flex()
+            .id("bucket-preview-csv-bar")
+            .debug_selector(|| "bucket-preview-csv-bar".to_string())
+            .flex_shrink_0()
+            .w_full()
+            .min_w_0()
+            .gap_2()
+            .items_center()
+            .justify_between()
+            .px_3()
+            .py_1p5()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .child(Tag::secondary().small().child(table.badge()))
+                    .child(toggle)
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(table.summary_label()),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new("bucket-preview-copy")
+                            .ghost()
+                            .xsmall()
+                            .icon(Lucide::Copy)
+                            .label("Copy")
+                            .debug_selector(|| "bucket-preview-copy".to_string())
+                            .accessibility_label("Copy preview")
+                            .tooltip("Copy preview")
+                            .on_click(cx.listener(|this, _, _, cx| this.copy_preview(cx))),
+                    )
+                    .child(Self::render_expand_button(expanded, cx)),
+            );
+
+        let body = if raw_view {
+            Self::render_text_body(text, language, theme)
+        } else {
+            Self::render_delimited_table_body(table, theme)
+        };
+
+        v_flex()
+            .id("bucket-preview-csv")
+            .debug_selector(|| "bucket-preview-csv".to_string())
+            .size_full()
+            .min_h_0()
+            .min_w_0()
+            .child(bar)
+            .child(body)
+            .into_any_element()
+    }
+
+    /// Renders the horizontally and vertically scrollable parsed CSV / TSV table grid.
+    fn render_delimited_table_body(
+        table: &DelimitedTable,
+        theme: &gpui_kit::component::Theme,
+    ) -> AnyElement {
+        let widths = table.column_widths();
+        let total_width = px(widths.iter().sum::<f32>().max(1.0));
+
+        let mut header = h_flex()
+            .flex_none()
+            .w(total_width)
+            .h(px(26.))
+            .items_center()
+            .bg(theme.secondary.opacity(0.55))
+            .border_b_1()
+            .border_color(theme.border);
+        for (cell, width) in table.header.iter().zip(widths.iter()) {
+            header = header.child(
+                div()
+                    .flex_none()
+                    .w(px(*width))
+                    .h_full()
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .min_w_0()
+                    .truncate()
+                    .whitespace_nowrap()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(theme.muted_foreground)
+                    .child(display_cell(cell)),
+            );
+        }
+
+        let mut rows = v_flex().flex_none().w(total_width);
+        for (index, row) in table.rows.iter().enumerate() {
+            let mut row_el = h_flex()
+                .id(("bucket-preview-csv-row", index))
+                .debug_selector(move || format!("bucket-preview-csv-row-{index}"))
+                .flex_none()
+                .w(total_width)
+                .h(CSV_PREVIEW_ROW_HEIGHT)
+                .items_center()
+                .border_b_1()
+                .border_color(theme.border.opacity(0.6))
+                .when(index % 2 == 1, |this| {
+                    this.bg(theme.secondary.opacity(0.16))
+                })
+                .hover(|this| this.bg(theme.list_hover));
+            for (cell, width) in row.iter().zip(widths.iter()) {
+                row_el = row_el.child(
+                    div()
+                        .flex_none()
+                        .w(px(*width))
+                        .h_full()
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .min_w_0()
+                        .truncate()
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .text_color(theme.foreground)
+                        .child(display_cell(cell)),
+                );
+            }
+            rows = rows.child(row_el);
+        }
+
+        div()
+            .id("bucket-preview-csv-table-body")
+            .debug_selector(|| "bucket-preview-csv-table-body".to_string())
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .w_full()
+            .overflow_scroll()
+            .font_family(theme.mono_font_family.clone())
+            .text_xs()
+            .child(
+                v_flex()
+                    .flex_none()
+                    .w(total_width)
+                    .child(header)
+                    .child(rows),
+            )
+            .into_any_element()
+    }
+
     fn set_preview_zoom(&mut self, zoom: PreviewZoom, window: &mut Window, cx: &mut Context<Self>) {
         if zoom == PreviewZoom::Fit {
             self.reset_preview_scroll();
@@ -2300,6 +2656,23 @@ impl BucketPanel {
 
     fn toggle_preview_expanded(&mut self, cx: &mut Context<Self>) {
         self.preview_expanded = !self.preview_expanded;
+        cx.notify();
+    }
+
+    /// Switches a delimited preview between the parsed table and raw text view.
+    fn set_delimited_raw_view(&mut self, raw_view: bool, cx: &mut Context<Self>) {
+        let Some(Preview::Text {
+            table: Some(_),
+            raw_view: current,
+            ..
+        }) = self.preview.as_mut()
+        else {
+            return;
+        };
+        if *current == raw_view {
+            return;
+        }
+        *current = raw_view;
         cx.notify();
     }
 
@@ -2566,6 +2939,199 @@ fn preview_language_badge(lang: &str, key: &str, content_type: Option<&str>) -> 
     }
 }
 
+/// Returns the delimited kind identified by an object key extension or MIME type.
+fn delimited_kind_for(key: Option<&str>, content_type: Option<&str>) -> Option<DelimitedKind> {
+    if let Some(key) = key {
+        let file_name = key.rsplit('/').next().unwrap_or(key);
+        if let Some((_, extension)) = file_name.rsplit_once('.') {
+            if extension.eq_ignore_ascii_case("tsv") {
+                return Some(DelimitedKind::Tsv);
+            }
+            if extension.eq_ignore_ascii_case("csv") {
+                return Some(DelimitedKind::Csv);
+            }
+        }
+    }
+
+    let mime = content_type?
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    match mime.as_str() {
+        "text/tab-separated-values" => Some(DelimitedKind::Tsv),
+        "text/csv" | "application/csv" => Some(DelimitedKind::Csv),
+        _ => None,
+    }
+}
+
+/// Picks `;` only when it clearly dominates outside quoted fields on the first non-empty line.
+fn detect_csv_delimiter(text: &str) -> char {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let line = text
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("");
+    let mut commas = 0usize;
+    let mut semicolons = 0usize;
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                if in_quotes && chars.peek() == Some(&'"') {
+                    chars.next();
+                } else {
+                    in_quotes = !in_quotes;
+                }
+            }
+            ',' if !in_quotes => commas += 1,
+            ';' if !in_quotes => semicolons += 1,
+            _ => {}
+        }
+    }
+    if semicolons > commas { ';' } else { ',' }
+}
+
+/// Parses a CSV / TSV body into a bounded preview table.
+fn parse_delimited_table(text: &str, delimiter: char) -> Option<DelimitedTable> {
+    let (mut records, truncated) = parse_delimited_records(
+        text,
+        delimiter,
+        MAX_CSV_PREVIEW_ROWS + 1,
+        MAX_CSV_PREVIEW_COLS,
+    );
+    if records.is_empty() {
+        return None;
+    }
+
+    let column_count = records
+        .iter()
+        .map(Vec::len)
+        .max()
+        .unwrap_or(0)
+        .min(MAX_CSV_PREVIEW_COLS);
+    if column_count < 2 {
+        return None;
+    }
+
+    let mut header = records.remove(0);
+    header.resize(column_count, String::new());
+    let mut rows = records;
+    for row in &mut rows {
+        row.resize(column_count, String::new());
+    }
+
+    Some(DelimitedTable {
+        delimiter,
+        header,
+        rows,
+        truncated,
+    })
+}
+
+/// Parses up to `max_records` non-empty RFC 4180 records with at most `max_columns` fields each.
+fn parse_delimited_records(
+    text: &str,
+    delimiter: char,
+    max_records: usize,
+    max_columns: usize,
+) -> (Vec<Vec<String>>, bool) {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let max_records = max_records.max(1);
+    let max_columns = max_columns.max(1);
+    let mut records: Vec<Vec<String>> = Vec::new();
+    let mut record: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut in_quotes = false;
+    let mut chars = text.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            match ch {
+                '"' if chars.peek() == Some(&'"') => {
+                    chars.next();
+                    field.push('"');
+                }
+                '"' => in_quotes = false,
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    field.push('\n');
+                }
+                ch => field.push(ch),
+            }
+            continue;
+        }
+
+        if ch == '"' && field.is_empty() {
+            in_quotes = true;
+            continue;
+        }
+
+        if ch == delimiter {
+            push_delimited_field(&mut record, &mut field, max_columns);
+        } else if ch == '\r' || ch == '\n' {
+            if ch == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            push_delimited_field(&mut record, &mut field, max_columns);
+            if finish_delimited_record(&mut records, &mut record, max_records) {
+                return (records, true);
+            }
+        } else {
+            field.push(ch);
+        }
+    }
+
+    push_delimited_field(&mut record, &mut field, max_columns);
+    let truncated = finish_delimited_record(&mut records, &mut record, max_records);
+    (records, truncated)
+}
+
+fn push_delimited_field(record: &mut Vec<String>, field: &mut String, max_columns: usize) {
+    if record.len() < max_columns {
+        record.push(std::mem::take(field));
+    } else {
+        field.clear();
+    }
+}
+
+/// Flushes a parsed record, skipping blank lines and returning `true` when the row cap is exceeded.
+fn finish_delimited_record(
+    records: &mut Vec<Vec<String>>,
+    record: &mut Vec<String>,
+    max_records: usize,
+) -> bool {
+    if record.is_empty() || (record.len() == 1 && record[0].is_empty()) {
+        record.clear();
+        return false;
+    }
+    if records.len() < max_records {
+        records.push(std::mem::take(record));
+        false
+    } else {
+        record.clear();
+        true
+    }
+}
+
+/// Builds a table preview for `.csv` / `.tsv` keys and CSV / TSV MIME types.
+fn delimited_table_for(
+    key: Option<&str>,
+    content_type: Option<&str>,
+    text: &str,
+) -> Option<DelimitedTable> {
+    let kind = delimited_kind_for(key, content_type)?;
+    let delimiter = match kind {
+        DelimitedKind::Tsv => '\t',
+        DelimitedKind::Csv => detect_csv_delimiter(text),
+    };
+    parse_delimited_table(text, delimiter)
+}
+
 /// Converts a downloaded object into the preview representation.
 ///
 /// A truncated preview can cut a multi-byte UTF-8 sequence at the slice end. When the only
@@ -2601,8 +3167,14 @@ fn preview_from_parts(key: Option<&str>, data: ObjectData) -> Preview {
 
 fn text_preview(key: Option<&str>, content_type: Option<&str>, text: String) -> Preview {
     let language = detect_language(key, content_type, &text);
+    let table = delimited_table_for(key, content_type, &text);
     let text = format_preview_body(language, &text);
-    Preview::Text { text, language }
+    Preview::Text {
+        text,
+        language,
+        table,
+        raw_view: false,
+    }
 }
 
 impl Focusable for BucketPanel {
@@ -2851,8 +3423,10 @@ pub fn is_bucket_kind(kind: ServiceKind) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        Preview, PreviewZoom, image_format_for, is_bucket_kind, matches_bucket_filter,
-        parent_prefix, preview_from_object, short_key,
+        DelimitedKind, MAX_CSV_PREVIEW_COLS, MAX_CSV_PREVIEW_ROWS, Preview, PreviewZoom,
+        delimited_kind_for, delimited_table_for, detect_csv_delimiter, image_format_for,
+        is_bucket_kind, matches_bucket_filter, parent_prefix, parse_delimited_table,
+        preview_from_object, short_key,
     };
     use gpui_kit::{ImageFormat, px};
     use kestrel_core::{ObjectData, ServiceKind};
@@ -3043,6 +3617,8 @@ mod tests {
             Preview::Text {
                 text: "hello ".to_string(),
                 language: None,
+                table: None,
+                raw_view: false,
             }
         );
 
@@ -3076,6 +3652,193 @@ mod tests {
                 truncated: false
             }
         );
+    }
+
+    #[test]
+    fn csv_parser_handles_quoted_commas_escaped_quotes_and_crlf() {
+        let table = parse_delimited_table(
+            "name,note,amount\r\n\"Doe, Jane\",\"She said \"\"hi\"\"\",42\r\n",
+            ',',
+        )
+        .expect("a valid CSV table");
+        assert_eq!(table.header, ["name", "note", "amount"]);
+        assert_eq!(
+            table.rows,
+            [vec![
+                "Doe, Jane".to_string(),
+                "She said \"hi\"".to_string(),
+                "42".to_string(),
+            ]]
+        );
+        assert!(!table.truncated);
+        assert_eq!(table.summary_label(), "1 row · 3 cols");
+
+        let multiline = parse_delimited_table("a,b\r\n\"line1\r\nline2\",x\r\n", ',')
+            .expect("quoted newlines are part of one field");
+        assert_eq!(
+            multiline.rows,
+            [vec!["line1\nline2".to_string(), "x".to_string()]]
+        );
+    }
+
+    #[test]
+    fn csv_delimiter_detection_prefers_commas_unless_semicolons_dominate_outside_quotes() {
+        assert_eq!(detect_csv_delimiter("name,age\nAda,36\n"), ',');
+        assert_eq!(
+            detect_csv_delimiter("\u{feff}name;age;city\nAda;36;London\n"),
+            ';'
+        );
+        assert_eq!(detect_csv_delimiter("\"a;b\",c,d\n"), ',');
+        assert_eq!(detect_csv_delimiter("\"a;b\";c;d\n"), ';');
+        assert_eq!(detect_csv_delimiter("plain text\n"), ',');
+
+        let table = delimited_table_for(Some("exports/users.csv"), None, "name;age\nAda;36\n")
+            .expect("semicolon CSV table");
+        assert_eq!(table.delimiter, ';');
+        assert_eq!(table.header, ["name", "age"]);
+        assert_eq!(table.rows, [vec!["Ada".to_string(), "36".to_string()]]);
+        assert_eq!(table.badge(), "CSV");
+    }
+
+    #[test]
+    fn tsv_parser_uses_tabs_for_tsv_extensions_and_mime_types() {
+        let table = delimited_table_for(
+            Some("reports/export.TSV"),
+            None,
+            "id\tlabel\n1\t\"hello\tworld\"\n",
+        )
+        .expect("a valid TSV table");
+        assert_eq!(table.delimiter, '\t');
+        assert_eq!(table.badge(), "TSV");
+        assert_eq!(table.header, ["id", "label"]);
+        assert_eq!(
+            table.rows,
+            [vec!["1".to_string(), "hello\tworld".to_string()]]
+        );
+
+        let by_mime = delimited_table_for(
+            None,
+            Some("text/tab-separated-values; charset=utf-8"),
+            "a\tb\n1\t2\n",
+        )
+        .expect("detected from the MIME type");
+        assert_eq!(by_mime.badge(), "TSV");
+    }
+
+    #[test]
+    fn delimited_detection_matches_extensions_and_content_types() {
+        assert_eq!(
+            delimited_kind_for(Some("folder/data.CSV"), None),
+            Some(DelimitedKind::Csv)
+        );
+        assert_eq!(
+            delimited_kind_for(Some("folder/data.tsv"), None),
+            Some(DelimitedKind::Tsv)
+        );
+        assert_eq!(
+            delimited_kind_for(None, Some("text/csv; charset=utf-8")),
+            Some(DelimitedKind::Csv)
+        );
+        assert_eq!(
+            delimited_kind_for(None, Some("application/csv")),
+            Some(DelimitedKind::Csv)
+        );
+        assert_eq!(
+            delimited_kind_for(None, Some("text/tab-separated-values")),
+            Some(DelimitedKind::Tsv)
+        );
+        assert_eq!(
+            delimited_kind_for(Some("notes.txt"), Some("text/plain")),
+            None
+        );
+        assert_eq!(delimited_kind_for(Some("archive.csv.gz"), None), None);
+    }
+
+    #[test]
+    fn csv_parser_strips_utf8_bom_and_skips_blank_lines() {
+        let table = delimited_table_for(
+            Some("bom.csv"),
+            Some("text/csv"),
+            "\u{feff}name,city\n\nAda,Paris\n",
+        )
+        .expect("a table with a BOM");
+        assert_eq!(table.header, ["name", "city"]);
+        assert_eq!(table.rows, [vec!["Ada".to_string(), "Paris".to_string()]]);
+    }
+
+    #[test]
+    fn csv_parser_caps_rows_and_columns_and_tracks_truncation() {
+        let mut csv = String::from("id,value\n");
+        for index in 0..(MAX_CSV_PREVIEW_ROWS + 7) {
+            csv.push_str(&format!("{index},v{index}\n"));
+        }
+        let table = parse_delimited_table(&csv, ',').expect("a capped table");
+        assert_eq!(table.rows.len(), MAX_CSV_PREVIEW_ROWS);
+        assert!(table.truncated);
+        assert_eq!(
+            table.summary_label(),
+            format!("{MAX_CSV_PREVIEW_ROWS}+ rows · 2 cols")
+        );
+        let expected_last = (MAX_CSV_PREVIEW_ROWS - 1).to_string();
+        assert_eq!(
+            table
+                .rows
+                .last()
+                .and_then(|row| row.first())
+                .map(String::as_str),
+            Some(expected_last.as_str())
+        );
+
+        let header: Vec<String> = (0..MAX_CSV_PREVIEW_COLS + 5)
+            .map(|index| format!("column_{index}"))
+            .collect();
+        let row: Vec<String> = (0..MAX_CSV_PREVIEW_COLS + 5)
+            .map(|index| format!("{index}"))
+            .collect();
+        let wide = format!("{}\n{}\n", header.join(","), row.join(","));
+        let table = parse_delimited_table(&wide, ',').expect("a capped table");
+        assert_eq!(table.column_count(), MAX_CSV_PREVIEW_COLS);
+        assert_eq!(table.rows[0].len(), MAX_CSV_PREVIEW_COLS);
+    }
+
+    #[test]
+    fn csv_parser_falls_back_for_empty_or_single_column_input() {
+        assert!(parse_delimited_table("", ',').is_none());
+        assert!(parse_delimited_table("\n\n", ',').is_none());
+        assert!(parse_delimited_table("only one column\nstill one\n", ',').is_none());
+        assert!(delimited_table_for(Some("plain.csv"), None, "just text\n").is_none());
+
+        let preview = preview_from_object(ObjectData {
+            bytes: b"plain,single".to_vec(),
+            content_type: None,
+            size: 12,
+            truncated: false,
+        });
+        assert!(matches!(
+            preview,
+            Preview::Text {
+                table: None,
+                raw_view: false,
+                ..
+            }
+        ));
+        let csv_preview = super::preview_from_parts(
+            Some("users.csv"),
+            ObjectData {
+                bytes: b"name,age\nAda,36\n".to_vec(),
+                content_type: Some("text/csv".to_string()),
+                size: 17,
+                truncated: false,
+            },
+        );
+        assert!(matches!(
+            csv_preview,
+            Preview::Text {
+                table: Some(table),
+                raw_view: false,
+                ..
+            } if table.rows.len() == 1 && table.column_count() == 2
+        ));
     }
 }
 
@@ -3164,11 +3927,15 @@ mod panel_tests {
         pdf
     }
 
+    /// Sample CSV used by table preview tests.
+    const CSV_SAMPLE: &str = "name,role,notes\nAda Lovelace,Engineer,\"Pioneer, mathematician\"\nGrace Hopper,Admiral,\"COBOL \"\"grandmother\"\"\"\n";
+
     /// S3 stand-in with one prefix and one JSON object, optionally adding a PDF.
     struct FakeStore {
         profile: ConnectionProfile,
         uploads: Arc<AtomicUsize>,
         with_pdf: bool,
+        with_csv: bool,
         guid_object: bool,
         nested_prefix: bool,
         get_limits: GetLimits,
@@ -3272,6 +4039,14 @@ mod panel_tests {
                     is_prefix: false,
                 });
             }
+            if self.with_csv {
+                entries.push(ObjectEntry {
+                    key: "users.csv".to_string(),
+                    size: CSV_SAMPLE.len() as u64,
+                    modified: None,
+                    is_prefix: false,
+                });
+            }
             if self.guid_object {
                 entries.push(ObjectEntry {
                     key: "aaaaaaaa-bbbbbbb-x2klsxi324sad1.pdf".to_string(),
@@ -3311,6 +4086,15 @@ mod panel_tests {
                     truncated: false,
                 });
             }
+            if key.ends_with(".csv") {
+                let bytes = CSV_SAMPLE.as_bytes().to_vec();
+                return Ok(ObjectData {
+                    size: bytes.len() as u64,
+                    bytes,
+                    content_type: Some("text/csv".to_string()),
+                    truncated: false,
+                });
+            }
             let bytes = br#"{"animal":"cat"}"#.to_vec();
             Ok(ObjectData {
                 size: bytes.len() as u64,
@@ -3339,6 +4123,7 @@ mod panel_tests {
     struct FakeStoreFactory {
         uploads: Arc<AtomicUsize>,
         with_pdf: bool,
+        with_csv: bool,
         guid_object: bool,
         nested_prefix: bool,
         get_limits: GetLimits,
@@ -3359,6 +4144,7 @@ mod panel_tests {
                 profile: profile.clone(),
                 uploads: self.uploads.clone(),
                 with_pdf: self.with_pdf,
+                with_csv: self.with_csv,
                 guid_object: self.guid_object,
                 nested_prefix: self.nested_prefix,
                 get_limits: self.get_limits.clone(),
@@ -3385,6 +4171,22 @@ mod panel_tests {
         guid_object: bool,
         nested_prefix: bool,
     ) -> (Entity<BucketPanel>, &mut VisualTestContext, GetLimits) {
+        build_panel_with_options_and_csv(cx, with_pdf, false, guid_object, nested_prefix)
+    }
+
+    fn build_panel_with_csv(
+        cx: &mut TestAppContext,
+    ) -> (Entity<BucketPanel>, &mut VisualTestContext, GetLimits) {
+        build_panel_with_options_and_csv(cx, false, true, false, false)
+    }
+
+    fn build_panel_with_options_and_csv(
+        cx: &mut TestAppContext,
+        with_pdf: bool,
+        with_csv: bool,
+        guid_object: bool,
+        nested_prefix: bool,
+    ) -> (Entity<BucketPanel>, &mut VisualTestContext, GetLimits) {
         let uploads = Arc::new(AtomicUsize::new(0));
         let get_limits = Arc::new(Mutex::new(Vec::new()));
         cx.executor().allow_parking();
@@ -3394,6 +4196,7 @@ mod panel_tests {
                 Arc::new(FakeStoreFactory {
                     uploads,
                     with_pdf,
+                    with_csv,
                     guid_object,
                     nested_prefix,
                     get_limits: get_limits.clone(),
@@ -4457,6 +5260,7 @@ mod panel_tests {
                 Arc::new(FakeStoreFactory {
                     uploads,
                     with_pdf: false,
+                    with_csv: false,
                     guid_object: false,
                     nested_prefix: false,
                     get_limits,
@@ -4546,6 +5350,103 @@ mod panel_tests {
                 bucket: "photos".to_string(),
                 prefix: "2024/".to_string()
             }
+        );
+    }
+
+    #[gpui_kit::test]
+    fn csv_preview_defaults_to_table_mode_and_toggles_to_raw(cx: &mut TestAppContext) {
+        let (panel, vcx, _) = build_panel_with_csv(cx);
+        settle(vcx, |vcx| {
+            panel.read_with(vcx, |panel, _| {
+                panel.prefix.is_empty() && !panel.listing && panel.entries.len() == 4
+            })
+        });
+
+        vcx.update(|window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.select_object("users.csv".to_string(), window, cx);
+            });
+        });
+        settle(vcx, |vcx| {
+            panel.read_with(vcx, |panel, _| {
+                matches!(
+                    &panel.preview,
+                    Some(Preview::Text {
+                        table: Some(table),
+                        raw_view: false,
+                        ..
+                    }) if table.rows.len() == 2 && table.column_count() == 3
+                )
+            })
+        });
+        assert_eq!(
+            panel.read_with(vcx, |panel, _| match &panel.preview {
+                Some(Preview::Text { text, .. }) => text.clone(),
+                _ => String::new(),
+            }),
+            CSV_SAMPLE,
+            "the raw CSV text stays available for copy and raw mode"
+        );
+
+        render(vcx);
+        assert!(
+            vcx.debug_bounds("bucket-preview-csv").is_some(),
+            "the CSV preview pane is painted"
+        );
+        assert!(
+            vcx.debug_bounds("bucket-preview-csv-table").is_some(),
+            "the Table toggle is painted"
+        );
+        assert!(
+            vcx.debug_bounds("bucket-preview-csv-raw").is_some(),
+            "the Raw toggle is painted"
+        );
+        assert!(
+            vcx.debug_bounds("bucket-preview-csv-table-body").is_some(),
+            "table mode renders the parsed CSV grid by default"
+        );
+        assert!(
+            vcx.debug_bounds("bucket-preview-text").is_none(),
+            "table mode does not render the raw text body"
+        );
+
+        click_selector(vcx, "bucket-preview-copy");
+        let clipboard = vcx
+            .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+            .expect("clipboard text");
+        assert_eq!(clipboard, CSV_SAMPLE, "Copy copies the raw CSV text");
+
+        click_selector(vcx, "bucket-preview-csv-raw");
+        assert!(panel.read_with(vcx, |panel, _| matches!(
+            panel.preview,
+            Some(Preview::Text { raw_view: true, .. })
+        )));
+        render(vcx);
+        assert!(
+            vcx.debug_bounds("bucket-preview-csv-table-body").is_none(),
+            "raw mode hides the parsed table"
+        );
+        assert!(
+            vcx.debug_bounds("bucket-preview-text").is_some(),
+            "raw mode renders the raw CSV text body"
+        );
+
+        click_selector(vcx, "bucket-preview-csv-table");
+        assert!(panel.read_with(vcx, |panel, _| matches!(
+            panel.preview,
+            Some(Preview::Text {
+                raw_view: false,
+                ..
+            })
+        )));
+        render(vcx);
+        assert!(
+            vcx.debug_bounds("bucket-preview-csv-table-body").is_some(),
+            "switching back to Table restores the parsed grid"
+        );
+        assert!(
+            vcx.debug_bounds("bucket-preview-text").is_none(),
+            "switching back to Table hides the raw text body"
         );
     }
 }
