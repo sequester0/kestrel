@@ -244,6 +244,8 @@ jobs:
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TARGET_SHA: ${{ github.sha }}
           TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag }}
         run: |
           PRERELEASE_FLAG=""
@@ -251,10 +253,12 @@ jobs:
             PRERELEASE_FLAG="--prerelease"
           fi
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-assets/* --clobber
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --repo "$GH_REPO" --clobber
           else
             gh release create "$TAG" release-assets/* \
+              --repo "$GH_REPO" \
+              --target "$TARGET_SHA" \
               --title "Kestrel $TAG" \
               --generate-notes \
               $PRERELEASE_FLAG
