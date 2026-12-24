@@ -13,9 +13,6 @@ on:
         required: false
         default: "v0.1.0"
         type: string
-  push:
-    tags:
-      - "v*"
 
 permissions:
   contents: write

@@ -1,0 +1,261 @@
+name: Release (Windows, macOS, Linux)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to build and publish (e.g. v0.2.0 or v0.2.0-pre)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    name: Windows (x86_64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Exclude build directories from Windows Defender
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, (Join-Path $env:USERPROFILE ".cargo") -ErrorAction Stop
+          } catch {
+            Write-Host "Skipping Defender exclusion: $_"
+          }
+
+      - name: Build Kestrel (dist profile)
+        shell: pwsh
+        run: cargo build --profile dist -p kestrel
+
+      - name: Package Windows executable and embed icon
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\dist\kestrel.exe dist\kestrel-windows-x86_64.exe
+
+          $tag = if ("${{ github.ref }}".StartsWith("refs/tags/")) { "${{ github.ref_name }}" } else { "${{ inputs.release_tag }}" }
+          $ver = ($tag -replace '^v', '' -replace '-.*$', '')
+          if ($ver -notmatch '^\d+\.\d+\.\d+$') { $ver = "0.1.0" }
+          $winVer = "$ver.0"
+
+          $rcedit = Join-Path $env:RUNNER_TEMP "rcedit-x64.exe"
+          Invoke-WebRequest -Uri "https://github.com/electron/rcedit/releases/download/v2.0.0/rcedit-x64.exe" -OutFile $rcedit
+          & $rcedit dist\kestrel-windows-x86_64.exe `
+            --set-icon crates\app\assets\kestrel.ico `
+            --set-version-string ProductName "Kestrel" `
+            --set-version-string FileDescription "Kestrel" `
+            --set-version-string OriginalFilename "kestrel-windows-x86_64.exe" `
+            --set-file-version $winVer `
+            --set-product-version $winVer
+
+      - name: Upload Windows asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: kestrel-windows-x86_64
+          path: dist/kestrel-windows-x86_64.exe
+          if-no-files-found: error
+
+  build-macos:
+    name: macOS (${{ matrix.arch }})
+    runs-on: macos-14
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            target: aarch64-apple-darwin
+          - arch: x86_64
+            target: x86_64-apple-darwin
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-${{ matrix.arch }}
+
+      - name: Build Kestrel (dist profile)
+        run: cargo build --profile dist -p kestrel --target ${{ matrix.target }}
+
+      - name: Package macOS .app and .dmg
+        env:
+          RAW_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag }}
+          ARCH: ${{ matrix.arch }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          VER="${RAW_TAG#v}"
+          VER="${VER%%-*}"
+          [ -n "$VER" ] || VER="0.1.0"
+
+          APP_DIR="dist/Kestrel.app"
+          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+          cp "target/$TARGET/dist/kestrel" "$APP_DIR/Contents/MacOS/kestrel"
+          chmod +x "$APP_DIR/Contents/MacOS/kestrel"
+
+          cat > "$APP_DIR/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>Kestrel</string>
+            <key>CFBundleDisplayName</key>
+            <string>Kestrel</string>
+            <key>CFBundleIdentifier</key>
+            <string>dev.usekestrel.kestrel</string>
+            <key>CFBundleVersion</key>
+            <string>${VER}</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VER}</string>
+            <key>CFBundleExecutable</key>
+            <string>kestrel</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>12.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+
+          DMG_STAGE="dist/dmg-stage"
+          mkdir -p "$DMG_STAGE"
+          cp -R "$APP_DIR" "$DMG_STAGE/Kestrel.app"
+          ln -s /Applications "$DMG_STAGE/Applications"
+
+          hdiutil create -volname "Kestrel" \
+            -srcfolder "$DMG_STAGE" \
+            -ov -format UDZO \
+            "dist/kestrel-macos-${ARCH}.dmg"
+
+      - name: Upload macOS asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: kestrel-macos-${{ matrix.arch }}
+          path: dist/kestrel-macos-${{ matrix.arch }}.dmg
+          if-no-files-found: error
+
+  build-linux:
+    name: Linux (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-${{ matrix.arch }}
+
+      - name: Install Linux GUI dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libdbus-1-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libx11-dev \
+            libx11-xcb-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libvulkan-dev \
+            libasound2-dev \
+            libssl-dev
+
+      - name: Build Kestrel (dist profile)
+        run: cargo build --profile dist -p kestrel
+
+      - name: Package Linux tarball
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          STAGE="dist/kestrel-linux-${ARCH}"
+          mkdir -p "$STAGE"
+          cp target/dist/kestrel "$STAGE/kestrel"
+          chmod +x "$STAGE/kestrel"
+          cp LICENSE-MIT LICENSE-APACHE README.md "$STAGE/"
+          tar -czf "dist/kestrel-linux-${ARCH}.tar.gz" -C dist "kestrel-linux-${ARCH}"
+
+      - name: Upload Linux asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: kestrel-linux-${{ matrix.arch }}
+          path: dist/kestrel-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-windows, build-macos, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release assets
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum kestrel-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag }}
+        run: |
+          PRERELEASE_FLAG=""
+          if [[ "$TAG" == *-* ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "Kestrel $TAG" \
+              --generate-notes \
+              $PRERELEASE_FLAG
+          fi
