@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::future::{Future, poll_fn};
+use std::path::PathBuf;
 use std::pin::pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,10 +19,11 @@ use gpui_kit::component::dock::{
     BasePanelView, DockArea, DockEvent, DockLayout, DockPlacement, NodeId, PaneRef, PanelId,
     panel_handle,
 };
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, StyledExt as _, TitleBar,
-    WindowExt as _, h_flex, v_flex,
+    WindowExt as _, h_flex, try_parse_color, v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -133,6 +135,53 @@ fn clamp_copilot_width(width: Pixels) -> Pixels {
         return COPILOT_DEFAULT_WIDTH;
     }
     px(raw.clamp(COPILOT_MIN_WIDTH.as_f32(), COPILOT_MAX_WIDTH.as_f32()))
+}
+
+fn default_theme_export_dir() -> PathBuf {
+    let Some(dirs) = directories::UserDirs::new() else {
+        return PathBuf::from(".");
+    };
+    dirs.download_dir()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dirs.home_dir().to_path_buf())
+}
+
+fn theme_menu_item(entry: theme::ThemeEntry, active: bool) -> PopupMenuItem {
+    let id = entry.id;
+    let name = entry.name;
+    let accessibility_label = name.clone();
+    let swatches = entry
+        .swatches
+        .iter()
+        .filter_map(|hex| try_parse_color(hex).ok())
+        .collect::<Vec<_>>();
+    PopupMenuItem::element(move |_, cx| {
+        let theme = cx.theme();
+        h_flex().gap_2().items_center().child(
+            h_flex()
+                .gap_0p5()
+                .items_center()
+                .children(swatches.iter().copied().map(|color| {
+                    div()
+                        .size(px(10.))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(color)
+                }))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.foreground)
+                        .child(name.clone()),
+                ),
+        )
+    })
+    .accessibility_label(accessibility_label)
+    .checked(active)
+    .on_click(move |_, window, cx| {
+        let _ = theme::apply_theme(&id, Some(window), cx);
+    })
 }
 
 /// Awaits `work` unless `deadline` completes first.
@@ -4907,6 +4956,146 @@ impl WorkspaceView {
         }
     }
 
+    fn report_theme_status(&mut self, message: StatusMessage, cx: &mut Context<Self>) {
+        self.profiles
+            .update(cx, |model, cx| model.set_status(message, cx));
+        cx.notify();
+    }
+
+    fn import_theme_from_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(SharedString::from("Import Theme (.json)")),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let paths = match receiver.await {
+                Ok(Ok(Some(paths))) => paths,
+                Ok(Ok(None)) | Err(_) => return,
+                Ok(Err(error)) => {
+                    let _ = this.update_in(cx, |this, _window, cx| {
+                        this.report_theme_status(
+                            StatusMessage::error(format!(
+                                "Could not open the file picker: {error}"
+                            )),
+                            cx,
+                        );
+                    });
+                    return;
+                }
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let Ok(import_task) = this.update_in(cx, |_, _, cx| {
+                let path = path.clone();
+                runtime::spawn_blocking_io(cx, move || theme::import_theme_from_path(&path))
+            }) else {
+                return;
+            };
+            let result = import_task.await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(entry) => {
+                    let applied = theme::apply_theme(&entry.id, Some(window), cx);
+                    let message = if applied {
+                        StatusMessage::success(format!("Imported theme \"{}\"", entry.name))
+                    } else {
+                        StatusMessage::error(format!(
+                            "Imported theme \"{}\" but could not apply it",
+                            entry.name
+                        ))
+                    };
+                    this.report_theme_status(message, cx);
+                }
+                Err(error) => {
+                    this.report_theme_status(
+                        StatusMessage::error(format!("Theme import failed: {error}")),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn export_active_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let json = match theme::export_active_theme_json(cx) {
+            Ok(json) => json,
+            Err(error) => {
+                self.report_theme_status(
+                    StatusMessage::error(format!("Theme export failed: {error}")),
+                    cx,
+                );
+                return;
+            }
+        };
+        let suggested_name = format!("{}.json", theme::active_theme_id(cx));
+        let directory = default_theme_export_dir();
+        let receiver = cx.prompt_for_new_path(&directory, Some(&suggested_name));
+        cx.spawn_in(window, async move |this, cx| {
+            let path = match receiver.await {
+                Ok(Ok(Some(path))) => path,
+                Ok(Ok(None)) | Err(_) => return,
+                Ok(Err(error)) => {
+                    let _ = this.update_in(cx, |this, _window, cx| {
+                        this.report_theme_status(
+                            StatusMessage::error(format!(
+                                "Could not open the file picker: {error}"
+                            )),
+                            cx,
+                        );
+                    });
+                    return;
+                }
+            };
+            let display_name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            let Ok(write) = this.update_in(cx, |_, _, cx| {
+                let path = path.clone();
+                runtime::spawn_blocking_io(cx, move || -> CoreResult<()> {
+                    if let Some(parent) = path.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::write(&path, json.as_bytes())?;
+                    Ok(())
+                })
+            }) else {
+                return;
+            };
+            let outcome = write.await;
+            let _ = this.update_in(cx, |this, _window, cx| {
+                let message = match outcome {
+                    Ok(()) => StatusMessage::success(format!("Exported theme to {display_name}")),
+                    Err(error) => StatusMessage::error(format!("Theme export failed: {error}")),
+                };
+                this.report_theme_status(message, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn open_themes_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let task = runtime::spawn_blocking_io(cx, theme::open_themes_folder);
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = task.await;
+            let _ = this.update_in(cx, |this, _window, cx| {
+                let message = match outcome {
+                    Ok(path) => {
+                        StatusMessage::success(format!("Opened themes folder: {}", path.display()))
+                    }
+                    Err(error) => {
+                        StatusMessage::error(format!("Could not open themes folder: {error}"))
+                    }
+                };
+                this.report_theme_status(message, cx);
+            });
+        })
+        .detach();
+    }
+
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let theme_icon = if theme.is_dark() {
@@ -4914,6 +5103,19 @@ impl WorkspaceView {
         } else {
             IconName::Moon
         };
+        let active_theme_id = theme::active_theme_id(cx);
+        let all_themes = theme::list_themes();
+        let builtin_themes: Vec<_> = all_themes
+            .iter()
+            .filter(|entry| !entry.is_custom)
+            .cloned()
+            .collect();
+        let custom_themes: Vec<_> = all_themes
+            .iter()
+            .filter(|entry| entry.is_custom)
+            .cloned()
+            .collect();
+        let workspace = cx.entity().downgrade();
         TitleBar::new()
             .bg(theme.title_bar)
             .border_color(theme.title_bar)
@@ -4962,10 +5164,50 @@ impl WorkspaceView {
                             .small()
                             .ghost()
                             .icon(theme_icon)
-                            .accessibility_label("Toggle theme")
-                            .tooltip("Toggle theme (Ctrl+Shift+T)")
-                            .on_click(|_, window, cx| {
-                                theme::toggle_theme(window, cx);
+                            .accessibility_label("Theme")
+                            .tooltip("Switch theme (Ctrl+Shift+T)")
+                            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                                let mut menu = menu.min_w(px(230.));
+                                for entry in &builtin_themes {
+                                    menu = menu.item(theme_menu_item(
+                                        entry.clone(),
+                                        entry.id == active_theme_id,
+                                    ));
+                                }
+                                if !custom_themes.is_empty() {
+                                    menu = menu.separator();
+                                    for entry in &custom_themes {
+                                        menu = menu.item(theme_menu_item(
+                                            entry.clone(),
+                                            entry.id == active_theme_id,
+                                        ));
+                                    }
+                                }
+                                let import_workspace = workspace.clone();
+                                let export_workspace = workspace.clone();
+                                let folder_workspace = workspace.clone();
+                                menu.separator()
+                                    .item(PopupMenuItem::new("Import Theme (.json)…").on_click(
+                                        move |_, window, cx| {
+                                            let _ = import_workspace.update(cx, |this, cx| {
+                                                this.import_theme_from_file(window, cx);
+                                            });
+                                        },
+                                    ))
+                                    .item(PopupMenuItem::new("Export Current Theme…").on_click(
+                                        move |_, window, cx| {
+                                            let _ = export_workspace.update(cx, |this, cx| {
+                                                this.export_active_theme(window, cx);
+                                            });
+                                        },
+                                    ))
+                                    .item(PopupMenuItem::new("Open Themes Folder").on_click(
+                                        move |_, window, cx| {
+                                            let _ = folder_workspace.update(cx, |this, cx| {
+                                                this.open_themes_folder(window, cx);
+                                            });
+                                        },
+                                    ))
                             }),
                     ),
             )
