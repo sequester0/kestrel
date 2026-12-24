@@ -22,6 +22,13 @@ Kestrel is a native Rust + GPUI desktop client for databases, queues, caches, ob
 | `kestrel-provider-minio` | `crates/providers/minio` | MinIO / S3 object storage provider |
 | `kestrel-provider-kubernetes` | `crates/providers/kubernetes` | Kubernetes resources, logs, and kubeconfig handling |
 | `kestrel-provider-jenkins` | `crates/providers/jenkins` | Jenkins jobs, builds, and console logs |
+| `website` | `website/` | Astro + Tailwind landing page and interactive workbench for `usekestrel.dev` |
+
+## Agent Boundaries
+
+- **Always:** Branch from `develop` (`feat/*`, `fix/*`, `docs/*`, `refactor/*`, `test/*`, `chore/*`), run the verification commands below for affected areas, and open a Pull Request against `develop` so release notes track every change.
+- **Ask first:** Before adding workspace dependencies, introducing `unsafe` blocks, changing public traits in `kestrel-core`, or cutting a release (`main` merge or `v*` tag).
+- **Never:** Commit or push directly to `main` or `develop`, weaken or delete tests to make CI pass, commit secrets or private/company identifiers, or add banned TLS crates (`openssl`, `native-tls`, `aws-lc`).
 
 ## Core Architectural Invariants
 
@@ -38,7 +45,7 @@ Kestrel is a native Rust + GPUI desktop client for databases, queues, caches, ob
 - Secrets live only in `SecretStore` (OS keyring). Never write secrets to `profiles.json`, logs, crash output, or `Debug` output; custom `Debug` implementations and serializations must redact secret material.
 - `read_only` is a hard guarantee enforced in both the UI and every provider. Use `ensure_writable` and the SQL guard helpers before any write operation.
 - Writes and privileged probes against `Environment::Prod` connections must pass through the confirmation and approval guardrails in the UI and Copilot policy.
-- Kestrel Copilot is read-only by default. Preserve secret redaction, environment scoping, row-value policy, and Prod approval gates.
+- Kestrel Copilot is read-only and metadata-only (`never_send_row_values: true`) by default. Preserve secret and PII redaction, environment scoping, row-value policy, and Prod approval gates.
 - Embedded terminal and Kubernetes sessions use isolated `KUBECONFIG` files in private per-session directories (mode `0700`; files `0600`/`0700` on Unix) with lease-based cleanup of stale sessions.
 
 ### Capability Traits
@@ -56,22 +63,30 @@ cargo test --workspace
 ./scripts/check-tls-deps.sh
 ```
 
+When modifying `website/`:
+
+```sh
+cd website && npm run check && npm run build
+```
+
 Run the demo workspace with `cargo run -p kestrel -- --demo`.
 
-## Release Profiles
+## Release Profiles and CI
 
-- `[profile.release]`: `lto = "off"`, `strip = true`. Used for fast manual and `workflow_dispatch` test builds (Windows `.exe` is roughly 95 MB).
-- `[profile.dist]`: inherits `release`, with `lto = "thin"`, `codegen-units = 1`, `strip = true`. Used for tagged releases (`v*`) and produces a roughly 80 MB Windows `.exe`.
+- `[profile.release]`: `lto = "off"`, `strip = true`. Used for fast local release builds.
+- `[profile.dist]`: inherits `release`, with `lto = "thin"`, `codegen-units = 1`, `strip = true`. Used by `.github/workflows/release.yml` for tagged multi-OS releases (`v*` -> Windows x86_64, macOS Apple Silicon & Intel, Linux x86_64 & ARM64, plus `SHA256SUMS.txt`).
 - `[profile.dev.package."*"]`: `opt-level = 3` for dependencies.
+- Tags containing `-` (such as `v0.2.0-pre` or `v0.2.0-rc.1`) are published as GitHub Pre-releases; clean tags (`v0.2.0`) become Latest release.
 
 Release builds must use `rustls` + `ring` only; the TLS dependency check runs in CI and before releases.
 
-## Gitflow and Commits
+## Gitflow, PRs, and Commits
 
-- `main` is the release branch. Every commit on `main` should be release-ready; release tags use the `v*` format.
+- `main` is the release branch. Every commit on `main` must be release-ready; release tags use the `v*` format.
 - `develop` is the active integration branch for the next release.
-- Work on topic branches created from `develop`: `feat/*`, `fix/*`, `docs/*`, `refactor/*`, `test/*`, `chore/*`. Open pull requests against `develop`.
-- Prepare releases on `release/*` branches from `develop`, then merge to `main` and back into `develop`.
+- Never commit or push directly to `main` or `develop`. Always create a topic branch from `develop`: `feat/*`, `fix/*`, `docs/*`, `refactor/*`, `test/*`, `chore/*`.
+- Open a Pull Request targeting `develop` for every change (PR titles and commits feed GitHub Release notes automatically).
+- Prepare releases from `develop` to `main`, then tag `v*` on `main` and sync `develop`.
 - Use Conventional Commits: `<type>(<scope>): <summary>`, with imperative, lowercase summaries and no trailing period. Examples: `feat(explorer): add table filter`, `fix(postgres): handle empty result sets`, `chore(ci): install Linux GUI dependencies`.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md) for the full contributor and vulnerability reporting process.
