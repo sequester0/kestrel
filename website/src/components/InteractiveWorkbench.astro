@@ -14,7 +14,7 @@
         <p class="mt-4 text-[14.5px] leading-relaxed text-muted">
           An interactive demo of the desktop workbench. Filter connections, run the SQL console,
           type <span class="inline-code">kubectl</span> commands, zoom the ER diagram, filter S3 objects,
-          and toggle the read-only Copilot panel.
+          peek RabbitMQ queues, and toggle the read-only Copilot panel.
         </p>
       </div>
       <div class="flex flex-wrap items-center gap-2 lg:justify-end">
@@ -140,6 +140,32 @@
       </symbol>
       <symbol id="i-moon" viewBox="0 0 20 20">
         <path d="M16.2 12.15A6.75 6.75 0 0 1 7.85 3.8a6.75 6.75 0 1 0 8.35 8.35Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
+      </symbol>
+      <symbol id="i-arrow-up" viewBox="0 0 12 12">
+        <path d="M6 9.8V2.4M6 2.4 2.9 5.5M6 2.4l3.1 3.1" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
+      </symbol>
+      <symbol id="i-refresh" viewBox="0 0 12 12">
+        <path d="M9.8 5.2A4 4 0 1 0 9.7 7.7M9.8 2.5v2.8H7" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" />
+      </symbol>
+      <symbol id="i-upload" viewBox="0 0 12 12">
+        <path d="M6 8V2.2m0 0L3.8 4.4M6 2.2l2.2 2.2M2 9.8h8" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" />
+      </symbol>
+      <symbol id="i-trash" viewBox="0 0 12 12">
+        <path d="M2.2 3.4h7.6M4.7 3.4V2.2h2.6v1.2M3.4 3.4l.5 6.4h4.2l.5-6.4M5 5.2v3M7 5.2v3" fill="none" stroke="currentColor" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round" />
+      </symbol>
+      <symbol id="i-file" viewBox="0 0 12 12">
+        <path d="M3 1.7h4l2.2 2.2v6.4H3V1.7Z" fill="none" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round" />
+        <path d="M7 1.7v2.2h2.2" fill="none" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round" />
+      </symbol>
+      <symbol id="i-chevron-left" viewBox="0 0 12 12">
+        <path d="M7.5 2.8 4.3 6l3.2 3.2" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
+      </symbol>
+      <symbol id="i-chevron-right" viewBox="0 0 12 12">
+        <path d="M4.5 2.8 7.7 6 4.5 9.2" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
+      </symbol>
+      <symbol id="i-eye" viewBox="0 0 12 12">
+        <path d="M1.4 6s1.7-3 4.6-3 4.6 3 4.6 3-1.7 3-4.6 3S1.4 6 1.4 6Z" fill="none" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round" />
+        <circle cx="6" cy="6" r="1.35" fill="none" stroke="currentColor" stroke-width="1.15" />
       </symbol>
     </svg>
 
@@ -535,6 +561,11 @@
                     <button type="button" class="wb-dock-tab" data-view="minio" data-crumb="prod-exports / exports/2026/" role="tab" aria-selected="false" title="prod-exports">
                       <img src="/icons/services/minio.svg" alt="" width="14" height="14" />
                       <span class="wb-dock-tab-title">prod-exports</span>
+                      <span class="wb-dock-tab-close" aria-hidden="true"><svg viewBox="0 0 12 12"><use href="#i-close" /></svg></span>
+                    </button>
+                    <button type="button" class="wb-dock-tab" data-view="rabbitmq" data-crumb="orders-retry / queues" role="tab" aria-selected="false" title="orders-retry">
+                      <img src="/icons/services/rabbitmq.svg" alt="" width="14" height="14" />
+                      <span class="wb-dock-tab-title">orders-retry</span>
                       <span class="wb-dock-tab-close" aria-hidden="true"><svg viewBox="0 0 12 12"><use href="#i-close" /></svg></span>
                     </button>
                     <button type="button" class="wb-dock-tab wb-dock-tab-extra" data-view="" role="tab" aria-selected="false" hidden>
@@ -1220,210 +1251,90 @@ postgres-0                        1/1     <span class="t-green">Running</span>  
 
           <!-- 5. MinIO / S3 -->
           <div class="wb-view" data-view-panel="minio" role="tabpanel" aria-label="MinIO object browser">
-            <section class="wb-island" data-dock-host>
-              <div class="wb-island-head">
-                <div class="wb-file-tab">
-                  <img src="/icons/services/minio.svg" alt="" width="15" height="15" />
-                  <span class="wb-mono">prod-exports / exports/2026/</span>
+            <section class="wb-island wb-bucket" data-dock-host data-s3-root>
+              <div class="wb-bucket-toolbar" role="toolbar" aria-label="Bucket toolbar">
+                <div class="wb-bucket-toolbar-left">
+                  <button
+                    type="button"
+                    class="wb-tool-btn is-icon-only"
+                    data-s3-up
+                    aria-label="Parent folder"
+                    title="Parent folder (Backspace)"
+                  >
+                    <svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-arrow-up" /></svg>
+                  </button>
+                  <span class="wb-bucket-toolbar-divider" aria-hidden="true"></span>
+                  <nav class="wb-breadcrumbs" data-s3-breadcrumbs aria-label="Bucket path"></nav>
                 </div>
-                <span class="wb-badge-soft wb-mono">142K objects</span>
+                <div class="wb-bucket-toolbar-right">
+                  <button
+                    type="button"
+                    class="wb-tool-btn is-icon-only"
+                    data-s3-refresh
+                    aria-label="Refresh"
+                    title="Reload the current prefix"
+                  >
+                    <svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-refresh" /></svg>
+                  </button>
+                  <button
+                    type="button"
+                    class="wb-tool-btn"
+                    data-s3-upload
+                    aria-label="Upload"
+                    title="Upload is disabled in read-only mode"
+                    disabled
+                  >
+                    <svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-upload" /></svg>
+                    <span>Upload</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="wb-tool-btn"
+                    data-s3-download
+                    aria-label="Download"
+                    title="Save the selected object to disk"
+                  >
+                    <svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-download" /></svg>
+                    <span>Download</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="wb-tool-btn"
+                    data-s3-delete
+                    aria-label="Delete"
+                    title="Delete is disabled in read-only mode"
+                    disabled
+                  >
+                    <svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-trash" /></svg>
+                    <span>Delete</span>
+                  </button>
+                  <span class="wb-ro-tag">READ-ONLY</span>
+                </div>
               </div>
 
-              <div class="wb-s3-toolbar">
+              <div class="wb-bucket-filter">
                 <div class="wb-search-wrap">
                   <svg viewBox="0 0 14 14" aria-hidden="true"><use href="#i-search" /></svg>
                   <input
                     type="search"
                     data-s3-filter
-                    placeholder="Filter keys or extensions (e.g. x2k9 or .pdf)"
+                    placeholder="Filter folders & files..."
                     autocomplete="off"
                     spellcheck="false"
-                    aria-label="Filter S3 objects"
+                    aria-label="Filter folders and files"
                   />
                 </div>
-                <span class="wb-s3-count" data-s3-count>7 of 7 shown</span>
+                <span class="wb-bucket-filter-count" data-s3-filter-count hidden></span>
               </div>
 
-              <div class="wb-s3-split">
-                <div class="wb-s3-list" data-s3-list role="listbox" aria-label="Objects">
-                  <button
-                    type="button"
-                    class="wb-s3-row is-selected"
-                    role="option"
-                    aria-selected="true"
-                    data-s3-row
-                    data-search="exports/2026/12/invoice-8f3a-x2k9.pdf invoice-8f3a-x2k9.pdf pdf"
-                    data-key="exports/2026/12/invoice-8f3a-x2k9.pdf"
-                    data-name="invoice-8f3a-x2k9.pdf"
-                    data-size="482 KB"
-                    data-type="application/pdf"
-                    data-etag="9f2c1a7e4b6d8031"
-                    data-modified="2026-12-23 09:44 UTC"
-                    data-badge="pdf"
-                    data-badge-label="PDF"
-                  >
-                    <span class="wb-file-badge pdf">PDF</span>
-                    <span class="wb-s3-name">invoice-8f3a-x2k9.pdf</span>
-                    <span class="wb-s3-size">482 KB</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="wb-s3-row"
-                    role="option"
-                    aria-selected="false"
-                    data-s3-row
-                    data-search="exports/2026/12/invoice-2b7c-x2k9.pdf invoice-2b7c-x2k9.pdf pdf"
-                    data-key="exports/2026/12/invoice-2b7c-x2k9.pdf"
-                    data-name="invoice-2b7c-x2k9.pdf"
-                    data-size="511 KB"
-                    data-type="application/pdf"
-                    data-etag="4d81e0b2a6f9c533"
-                    data-modified="2026-12-23 09:42 UTC"
-                    data-badge="pdf"
-                    data-badge-label="PDF"
-                  >
-                    <span class="wb-file-badge pdf">PDF</span>
-                    <span class="wb-s3-name">invoice-2b7c-x2k9.pdf</span>
-                    <span class="wb-s3-size">511 KB</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="wb-s3-row"
-                    role="option"
-                    aria-selected="false"
-                    data-s3-row
-                    data-search="exports/2026/12/orders-2026-12-22.parquet orders-2026-12-22.parquet parquet"
-                    data-key="exports/2026/12/orders-2026-12-22.parquet"
-                    data-name="orders-2026-12-22.parquet"
-                    data-size="18.4 MB"
-                    data-type="application/vnd.apache.parquet"
-                    data-etag="c0a7f31d8e2b9466"
-                    data-modified="2026-12-23 04:10 UTC"
-                    data-badge="parquet"
-                    data-badge-label="PQ"
-                  >
-                    <span class="wb-file-badge parquet">PQ</span>
-                    <span class="wb-s3-name">orders-2026-12-22.parquet</span>
-                    <span class="wb-s3-size">18.4 MB</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="wb-s3-row"
-                    role="option"
-                    aria-selected="false"
-                    data-s3-row
-                    data-search="exports/2026/12/customers-9c1d.jsonl.gz customers-9c1d.jsonl.gz gz"
-                    data-key="exports/2026/12/customers-9c1d.jsonl.gz"
-                    data-name="customers-9c1d.jsonl.gz"
-                    data-size="3.2 MB"
-                    data-type="application/gzip"
-                    data-etag="7b3e5a90c1d2f846"
-                    data-modified="2026-12-23 03:58 UTC"
-                    data-badge="gz"
-                    data-badge-label="GZ"
-                  >
-                    <span class="wb-file-badge gz">GZ</span>
-                    <span class="wb-s3-name">customers-9c1d.jsonl.gz</span>
-                    <span class="wb-s3-size">3.2 MB</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="wb-s3-row"
-                    role="option"
-                    aria-selected="false"
-                    data-s3-row
-                    data-search="exports/2026/11/reconciliation-x2k9.csv reconciliation-x2k9.csv csv"
-                    data-key="exports/2026/11/reconciliation-x2k9.csv"
-                    data-name="reconciliation-x2k9.csv"
-                    data-size="64 KB"
-                    data-type="text/csv"
-                    data-etag="e6f1b8c30a4d7925"
-                    data-modified="2026-11-30 22:15 UTC"
-                    data-badge="csv"
-                    data-badge-label="CSV"
-                  >
-                    <span class="wb-file-badge csv">CSV</span>
-                    <span class="wb-s3-name">reconciliation-x2k9.csv</span>
-                    <span class="wb-s3-size">64 KB</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="wb-s3-row"
-                    role="option"
-                    aria-selected="false"
-                    data-s3-row
-                    data-search="exports/2026/11/audit-log-71ae.tar.zst audit-log-71ae.tar.zst zst"
-                    data-key="exports/2026/11/audit-log-71ae.tar.zst"
-                    data-name="audit-log-71ae.tar.zst"
-                    data-size="92.1 MB"
-                    data-type="application/zstd"
-                    data-etag="2a9d6f4c8b1e0537"
-                    data-modified="2026-11-29 18:02 UTC"
-                    data-badge="zst"
-                    data-badge-label="ZST"
-                  >
-                    <span class="wb-file-badge zst">ZST</span>
-                    <span class="wb-s3-name">audit-log-71ae.tar.zst</span>
-                    <span class="wb-s3-size">92.1 MB</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="wb-s3-row"
-                    role="option"
-                    aria-selected="false"
-                    data-s3-row
-                    data-search="exports/2026/11/readme.txt readme.txt txt"
-                    data-key="exports/2026/11/README.txt"
-                    data-name="README.txt"
-                    data-size="1.2 KB"
-                    data-type="text/plain"
-                    data-etag="b4c82d1e9a6f7031"
-                    data-modified="2026-11-28 11:27 UTC"
-                    data-badge="txt"
-                    data-badge-label="TXT"
-                  >
-                    <span class="wb-file-badge txt">TXT</span>
-                    <span class="wb-s3-name">README.txt</span>
-                    <span class="wb-s3-size">1.2 KB</span>
-                  </button>
-                  <p class="wb-empty" data-s3-empty hidden>No objects match that filter.</p>
-                </div>
-
-                <aside class="wb-s3-preview" aria-label="Object metadata preview">
-                  <div class="wb-preview-head">
-                    <span class="wb-preview-icon wb-file-badge pdf" data-s3-preview-icon>PDF</span>
-                    <div class="min-w-0">
-                      <div class="wb-preview-name" data-s3-preview-name>invoice-8f3a-x2k9.pdf</div>
-                      <div class="wb-preview-key" data-s3-preview-key>prod-exports/exports/2026/12/invoice-8f3a-x2k9.pdf</div>
-                    </div>
-                  </div>
-                  <dl class="wb-meta">
-                    <dt>Bucket</dt>
-                    <dd>prod-exports</dd>
-                    <dt>Size</dt>
-                    <dd data-s3-preview-size>482 KB</dd>
-                    <dt>Content-Type</dt>
-                    <dd data-s3-preview-type>application/pdf</dd>
-                    <dt>ETag</dt>
-                    <dd data-s3-preview-etag>9f2c1a7e4b6d8031</dd>
-                    <dt>Modified</dt>
-                    <dd data-s3-preview-modified>2026-12-23 09:44 UTC</dd>
-                    <dt>Storage class</dt>
-                    <dd>STANDARD</dd>
-                    <dt>Encryption</dt>
-                    <dd>SSE-S3 · AES256</dd>
-                    <dt>Presigned URL</dt>
-                    <dd><span class="redacted-badge">[REDACTED]</span></dd>
-                  </dl>
-                </aside>
+              <div class="wb-bucket-split">
+                <div class="wb-bucket-list" data-s3-list role="listbox" aria-label="Folders and objects"></div>
+                <aside class="wb-bucket-preview" data-s3-preview aria-label="Object preview"></aside>
               </div>
 
               <div class="wb-island-foot">
-                <span>MinIO · prod-exports</span>
-                <span class="wb-readonly">
-                  <svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-lock" /></svg>
-                  READ ONLY
-                </span>
+                <span data-s3-count>0 objects</span>
+                <span class="wb-bucket-prefix" data-s3-prefix>/exports/2026/</span>
               </div>
             </section>
           </div>
@@ -1581,82 +1492,83 @@ postgres-0                        1/1     <span class="t-green">Running</span>  
             </section>
           </div>
 
-          <!-- Bonus snapshot: RabbitMQ -->
+          <!-- RabbitMQ -->
           <div class="wb-view" data-view-panel="rabbitmq" role="tabpanel" aria-label="RabbitMQ queues">
-            <section class="wb-island" data-dock-host>
-              <div class="wb-island-head">
-                <div class="wb-file-tab">
-                  <img src="/icons/services/rabbitmq.svg" alt="" width="15" height="15" />
-                  <span class="wb-mono">orders-retry / queues</span>
-                </div>
-                <span class="wb-badge-soft wb-mono">vhost /</span>
-              </div>
-              <div class="wb-term-alert">
-                <svg viewBox="0 0 14 14" aria-hidden="true"><use href="#i-alert" /></svg>
-                <span>Backlog detected: orders.retry has 48,214 ready messages</span>
-              </div>
-              <div class="wb-result-body">
-                <table class="wb-table">
-                  <thead>
-                    <tr>
-                      <th>queue</th>
-                      <th class="wb-num">ready</th>
-                      <th class="wb-num">unacked</th>
-                      <th class="wb-num">consumers</th>
-                      <th>state</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr>
-                      <td class="wb-mono">orders.retry</td>
-                      <td class="wb-num wb-mono text-prod-text">48,214</td>
-                      <td class="wb-num wb-mono">1,204</td>
-                      <td class="wb-num wb-mono">0</td>
-                      <td><span class="wb-status-chip wb-status-failed">Backlog</span></td>
-                    </tr>
-                    <tr>
-                      <td class="wb-mono">orders.new</td>
-                      <td class="wb-num wb-mono">18</td>
-                      <td class="wb-num wb-mono">0</td>
-                      <td class="wb-num wb-mono">4</td>
-                      <td><span class="wb-status-chip wb-status-paid">Healthy</span></td>
-                    </tr>
-                    <tr>
-                      <td class="wb-mono">payments.settle</td>
-                      <td class="wb-num wb-mono">3</td>
-                      <td class="wb-num wb-mono">0</td>
-                      <td class="wb-num wb-mono">1</td>
-                      <td><span class="wb-status-chip wb-status-paid">Healthy</span></td>
-                    </tr>
-                    <tr>
-                      <td class="wb-mono">emails.transactional</td>
-                      <td class="wb-num wb-mono">0</td>
-                      <td class="wb-num wb-mono">0</td>
-                      <td class="wb-num wb-mono">2</td>
-                      <td><span class="wb-status-chip wb-status-paid">Healthy</span></td>
-                    </tr>
-                  </tbody>
-                </table>
-                <div class="wb-output-line"><span class="text-faint">hint</span><span>No active consumers on orders.retry. payments-api pods are crash-looping.</span></div>
-                <div class="mx-2.5 mb-2.5 mt-2 overflow-hidden rounded-lg border border-hairline bg-elevated/50">
-                  <div class="flex items-center justify-between border-b border-hairline px-3 py-2 font-mono text-[8px] uppercase tracking-[0.08em] text-faint">
-                    <span>Message sample · orders.retry</span>
-                    <span>payload preview</span>
+            <section class="wb-island wb-rmq" data-dock-host data-queue-root>
+              <div class="wb-rmq-toolbar" role="toolbar" aria-label="RabbitMQ toolbar">
+                <div class="wb-rmq-toolbar-left">
+                  <span class="wb-rmq-label">VHost</span>
+                  <label class="wb-vhost-pill">
+                    <select data-queue-vhost aria-label="Virtual host">
+                      <option value="/" selected>/</option>
+                    </select>
+                    <svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-chevron" /></svg>
+                  </label>
+                  <span class="wb-tool-divider" aria-hidden="true"></span>
+                  <div class="wb-seg wb-rmq-tabs" role="tablist" aria-label="RabbitMQ entity type">
+                    <button type="button" class="wb-seg-btn is-active" data-queue-tab="queues" role="tab" aria-selected="true">Queues</button>
+                    <button type="button" class="wb-seg-btn" data-queue-tab="exchanges" role="tab" aria-selected="false">Exchanges</button>
                   </div>
-                  <pre class="overflow-x-auto px-3 py-2.5 font-mono text-[9.5px] leading-[1.72] text-muted"><code>&#123;
-  <span class="tok-key">"order_id"</span>: <span class="tok-str">"ord_48211"</span>,
-  <span class="tok-key">"attempt"</span>: <span class="tok-num">4</span>,
-  <span class="tok-key">"reason"</span>: <span class="tok-str">"payment_capture_timeout"</span>,
-  <span class="tok-key">"amqp_url"</span>: <span class="tok-str">"amqp://[REDACTED]@rabbitmq:5672"</span>
-&#125;</code></pre>
+                </div>
+                <div class="wb-rmq-toolbar-right">
+                  <button
+                    type="button"
+                    class="wb-tool-btn is-icon-only"
+                    data-queue-refresh
+                    aria-label="Refresh"
+                    title="Reload the active list"
+                  >
+                    <svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-refresh" /></svg>
+                  </button>
+                  <button
+                    type="button"
+                    class="wb-tool-btn"
+                    data-queue-publish
+                    aria-label="Publish"
+                    title="Publish is disabled in read-only mode"
+                    disabled
+                  >
+                    <svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-send" /></svg>
+                    <span>Publish</span>
+                  </button>
+                  <span class="wb-ro-tag">READ-ONLY</span>
                 </div>
               </div>
+
+              <div class="wb-rmq-split">
+                <div class="wb-rmq-list-pane">
+                  <div class="wb-rmq-table-wrap" data-queue-table="queues">
+                    <div class="wb-rmq-table-scroll">
+                      <div class="wb-rmq-thead" role="row">
+                        <span role="columnheader">Name</span>
+                        <span role="columnheader">State</span>
+                        <span role="columnheader" class="wb-rmq-num">Ready</span>
+                        <span role="columnheader" class="wb-rmq-num">Unacked</span>
+                        <span role="columnheader" class="wb-rmq-num">Consumers</span>
+                        <span role="columnheader" class="wb-rmq-num">In/s</span>
+                        <span role="columnheader" class="wb-rmq-num">Out/s</span>
+                      </div>
+                      <div class="wb-rmq-tbody" data-queue-rows role="listbox" aria-label="Queues"></div>
+                    </div>
+                  </div>
+                  <div class="wb-rmq-table-wrap" data-queue-table="exchanges" hidden>
+                    <div class="wb-rmq-table-scroll">
+                      <div class="wb-rmq-thead wb-rmq-thead-exchanges" role="row">
+                        <span role="columnheader">Name</span>
+                        <span role="columnheader">Type</span>
+                        <span role="columnheader" class="wb-rmq-num">Durable</span>
+                        <span role="columnheader" class="wb-rmq-num">Internal</span>
+                      </div>
+                      <div class="wb-rmq-tbody" data-exchange-rows role="listbox" aria-label="Exchanges"></div>
+                    </div>
+                  </div>
+                </div>
+                <aside class="wb-rmq-details" data-queue-details aria-label="Queue inspector"></aside>
+              </div>
+
               <div class="wb-island-foot">
-                <span>RabbitMQ 4 · orders-retry</span>
-                <span class="wb-readonly">
-                  <svg viewBox="0 0 12 12" aria-hidden="true"><use href="#i-lock" /></svg>
-                  READ ONLY
-                </span>
+                <span data-queue-status>Peeked 2 message(s) from orders.retry</span>
+                <span class="wb-rmq-vhost-foot" data-queue-vhost-foot>vhost /</span>
               </div>
             </section>
           </div>

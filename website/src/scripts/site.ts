@@ -170,8 +170,107 @@ function initFooterYear(): void {
   });
 }
 
+function initNavbarScroll(): void {
+  const nav = document.querySelector<HTMLElement>('[data-site-nav]');
+  if (!nav) return;
+
+  const threshold = 12;
+  const sync = (): void => {
+    nav.classList.toggle('is-scrolled', window.scrollY > threshold);
+  };
+
+  sync();
+  window.addEventListener('scroll', sync, { passive: true });
+}
+
+function initHeroSpotlight(): void {
+  const hero = document.querySelector<HTMLElement>('.hero');
+  if (!hero) return;
+
+  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+  const coarsePointer = window.matchMedia('(pointer: coarse)');
+  if (reducedMotion.matches || coarsePointer.matches) return;
+
+  let frame = 0;
+  let nextX = 0;
+  let nextY = 0;
+
+  const apply = (): void => {
+    frame = 0;
+    hero.style.setProperty('--hero-x', `${nextX}px`);
+    hero.style.setProperty('--hero-y', `${nextY}px`);
+  };
+
+  const onMove = (event: PointerEvent): void => {
+    const rect = hero.getBoundingClientRect();
+    nextX = Math.round(event.clientX - rect.left);
+    nextY = Math.round(event.clientY - rect.top);
+    hero.classList.add('is-spotlight');
+    if (!frame) frame = window.requestAnimationFrame(apply);
+  };
+
+  const onLeave = (): void => {
+    hero.classList.remove('is-spotlight');
+    if (frame) {
+      window.cancelAnimationFrame(frame);
+      frame = 0;
+    }
+  };
+
+  hero.addEventListener('pointermove', onMove, { passive: true });
+  hero.addEventListener('pointerleave', onLeave, { passive: true });
+  hero.addEventListener('pointercancel', onLeave, { passive: true });
+}
+
+function initCardSpotlights(): void {
+  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+  const finePointer = window.matchMedia('(hover: hover) and (pointer: fine)');
+  if (reducedMotion.matches || !finePointer.matches) return;
+
+  const cards = document.querySelectorAll<HTMLElement>(
+    '.bento-card, .split-card, .safety-point',
+  );
+
+  cards.forEach((card) => {
+    let frame = 0;
+    let nextX = 0;
+    let nextY = 0;
+
+    const apply = (): void => {
+      frame = 0;
+      card.style.setProperty('--mx', `${nextX}px`);
+      card.style.setProperty('--my', `${nextY}px`);
+    };
+
+    card.addEventListener(
+      'pointermove',
+      (event: PointerEvent) => {
+        const rect = card.getBoundingClientRect();
+        nextX = Math.round(event.clientX - rect.left);
+        nextY = Math.round(event.clientY - rect.top);
+        if (!frame) frame = window.requestAnimationFrame(apply);
+      },
+      { passive: true },
+    );
+
+    card.addEventListener(
+      'pointerleave',
+      () => {
+        if (frame) {
+          window.cancelAnimationFrame(frame);
+          frame = 0;
+        }
+      },
+      { passive: true },
+    );
+  });
+}
+
 function initSite(): void {
   initThemeToggle();
+  initNavbarScroll();
+  initHeroSpotlight();
+  initCardSpotlights();
   initMobileMenu();
   initCopyButtons();
   initFooterYear();
