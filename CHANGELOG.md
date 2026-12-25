@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-25
+
+### Fixed
+
+- PostgreSQL and MSSQL: fall back to the username database when the default `"postgres"` database is restricted (`SQLSTATE 42501`), add actionable default-database hints for PostgreSQL and MSSQL, and display full word-wrapped `Test Connection` errors in the connection dialog instead of truncating them.
+- SQL Console: stop opening empty `Result` tabs for non-tabular statements (`BEGIN`, `COMMIT`, DDL, DML without `RETURNING`), automatically focus `Output` when a script produces no result sets, and report accurate affected row counts / `OK` in Console Output.
+- Themes: use muted elevated `accent.background` surfaces in Tokyo Night, Catppuccin Mocha, and Kestrel Midnight so matched characters in the selected SQL autocomplete row remain legible.
+- CI and Packaging: specify explicit `-fs HFS+ -size 256m` when packaging macOS `.dmg` archives.
+
 ## [0.1.0] - 2026-12-24
 
 ### Added
@@ -28,5 +37,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Multi-OS release builds for Windows (x86_64), macOS (Apple Silicon and Intel), and Linux (x86_64 and ARM64) with `SHA256SUMS.txt`.
 - Offline demo mode (`--demo` and `KESTREL_DEMO_VIEW`) with sample data for every supported service.
 
-[Unreleased]: https://github.com/sequester0/kestrel/compare/v0.1.0...main
+[Unreleased]: https://github.com/sequester0/kestrel/compare/v0.1.1...main
+[0.1.1]: https://github.com/sequester0/kestrel/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/sequester0/kestrel/releases/tag/v0.1.0

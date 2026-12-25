@@ -4936,7 +4936,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "gpui-kit",
@@ -4961,7 +4961,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-ai"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "directories",
@@ -4978,7 +4978,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes 0.8.4",
  "async-trait",
@@ -4999,7 +4999,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-provider-http"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "kestrel-core",
  "reqwest",
@@ -5009,7 +5009,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-provider-jenkins"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "kestrel-core",
@@ -5024,7 +5024,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-provider-kubernetes"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -5045,7 +5045,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-provider-minio"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "kestrel-core",
@@ -5058,7 +5058,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-provider-mongodb"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -5074,7 +5074,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-provider-mssql"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -5090,7 +5090,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-provider-postgres"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -5113,7 +5113,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-provider-rabbitmq"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "kestrel-core",
@@ -5127,7 +5127,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-provider-redis"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "kestrel-core",
@@ -5141,7 +5141,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-terminal"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "alacritty_terminal",
  "directories",
@@ -5155,7 +5155,7 @@ dependencies = [
 
 [[package]]
 name = "kestrel-ui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
