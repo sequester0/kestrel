@@ -239,10 +239,14 @@ impl SqlResultTab {
 /// Completion status shown for one executed SQL statement in the Output tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum OutputLogStatus {
-    /// Statement completed and returned a result set.
+    /// Statement completed successfully.
     Success {
-        /// Number of rows in the result.
+        /// Number of rows returned in the result set.
         rows: usize,
+        /// Number of rows affected reported by DML statements, when available.
+        rows_affected: Option<u64>,
+        /// Whether the statement returned tabular columns.
+        has_columns: bool,
         /// Wall-clock duration reported by the panel.
         duration_ms: u64,
     },
@@ -250,6 +254,85 @@ enum OutputLogStatus {
     Error(String),
     /// Statement was cancelled before completing.
     Cancelled,
+}
+
+/// Returns the first leading SQL keyword after skipping whitespace and comments.
+fn leading_sql_keyword(sql: &str) -> Option<String> {
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        break;
+    }
+    let start = i;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    (i > start).then(|| sql[start..i].to_ascii_uppercase())
+}
+
+fn is_transaction_or_ddl_command(sql: &str) -> bool {
+    matches!(
+        leading_sql_keyword(sql).as_deref(),
+        Some(
+            "BEGIN"
+                | "START"
+                | "COMMIT"
+                | "END"
+                | "ROLLBACK"
+                | "ABORT"
+                | "SAVEPOINT"
+                | "RELEASE"
+                | "SET"
+                | "RESET"
+                | "CREATE"
+                | "ALTER"
+                | "DROP"
+                | "TRUNCATE"
+                | "GRANT"
+                | "REVOKE"
+                | "VACUUM"
+                | "ANALYZE"
+                | "COMMENT"
+                | "USE"
+                | "CHECKPOINT"
+        )
+    )
+}
+
+fn format_output_success_summary(
+    sql: &str,
+    rows: usize,
+    rows_affected: Option<u64>,
+    has_columns: bool,
+    duration_ms: u64,
+) -> String {
+    if has_columns {
+        return format!("{rows} rows · {duration_ms} ms");
+    }
+    match rows_affected {
+        Some(0) | None if is_transaction_or_ddl_command(sql) => format!("OK · {duration_ms} ms"),
+        Some(1) => format!("1 row affected · {duration_ms} ms"),
+        Some(affected) => format!("{affected} rows affected · {duration_ms} ms"),
+        None => format!("OK · {duration_ms} ms"),
+    }
 }
 
 /// One console output log entry recorded when a SQL statement finishes.
@@ -2321,6 +2404,8 @@ impl SqlPanel {
                     sql,
                     OutputLogStatus::Success {
                         rows: result.row_count(),
+                        rows_affected: result.rows_affected,
+                        has_columns: !result.columns.is_empty(),
                         duration_ms: elapsed_ms,
                     },
                 ),
@@ -2350,6 +2435,8 @@ impl SqlPanel {
                     sql.clone(),
                     OutputLogStatus::Success {
                         rows: result.row_count(),
+                        rows_affected: result.rows_affected,
+                        has_columns: !result.columns.is_empty(),
                         duration_ms: elapsed_ms,
                     },
                 );
@@ -3280,18 +3367,21 @@ impl SqlPanel {
                 running_table.set_query_running(false, cx);
                 match outcome {
                     Ok(outcomes) => {
+                        let mut batch_opened_result_tab = false;
                         for (index, (statement_sql, elapsed_ms, result)) in
                             outcomes.into_iter().enumerate()
                         {
-                            this.apply_query_outcome_for_database(
+                            let opened = this.apply_query_outcome_for_database(
                                 result,
                                 result_database.clone(),
                                 statement_sql,
                                 Some(elapsed_ms),
                                 index == 0,
+                                !batch_opened_result_tab,
                                 window,
                                 cx,
                             );
+                            batch_opened_result_tab |= opened;
                         }
                     }
                     Err(err) => {
@@ -3300,6 +3390,7 @@ impl SqlPanel {
                             result_database,
                             fallback_sql,
                             Some(0),
+                            true,
                             true,
                             window,
                             cx,
@@ -3379,6 +3470,7 @@ impl SqlPanel {
             String::new(),
             None,
             true,
+            true,
             window,
             cx,
         );
@@ -3392,11 +3484,12 @@ impl SqlPanel {
         sql: String,
         elapsed_ms: Option<u64>,
         replace_unpinned: bool,
+        switch_to_output_if_non_tabular: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         self.result_generation = self.result_generation.wrapping_add(1);
-        match outcome {
+        let opened_result_tab = match outcome {
             Ok(result) => {
                 let elapsed_ms = elapsed_ms.unwrap_or_else(|| match self.status {
                     RunStatus::Running { started } => {
@@ -3405,11 +3498,14 @@ impl SqlPanel {
                     _ => 0,
                 });
                 let rows = result.row_count();
+                let has_columns = !result.columns.is_empty();
                 self.record_output(
                     result_database.clone(),
                     sql.clone(),
                     OutputLogStatus::Success {
                         rows,
+                        rows_affected: result.rows_affected,
+                        has_columns,
                         duration_ms: elapsed_ms,
                     },
                 );
@@ -3425,43 +3521,64 @@ impl SqlPanel {
                     rows_affected: result.rows_affected,
                 };
                 self.result_seq = self.result_seq.wrapping_add(1);
-                self.result_tab = ResultTab::Results;
                 if self.notice.take().is_some() {
                     self.notice_seq = self.notice_seq.wrapping_add(1);
                 }
                 self.profiles
                     .update(cx, |model, cx| model.clear_error_status(cx));
 
-                let id = self.next_result_tab_id;
-                self.next_result_tab_id = self.next_result_tab_id.wrapping_add(1);
-                let view = self.make_result_view(
-                    sql.clone(),
-                    String::new(),
-                    sql,
-                    result,
-                    elapsed_ms,
-                    result_database,
-                    id,
-                    window,
-                    cx,
-                );
-                let title = view.title.clone();
-                let tab = SqlResultTab {
-                    id,
-                    title,
-                    pinned: false,
-                    view,
-                    back: Vec::new(),
-                    forward: Vec::new(),
-                };
-                self.result_tabs.push(tab);
-                self.active_result_tab_id = Some(id);
-                self.enforce_result_tab_cap(cx);
-                self.select_result_tab(id, cx);
+                if !has_columns {
+                    // Statements that do not return a result set (BEGIN, COMMIT, DDL, DML
+                    // without RETURNING) belong in Console Output rather than spawning empty
+                    // Result tabs.
+                    let active_still_exists = self.active_result_tab_id.is_some_and(|active_id| {
+                        self.result_tabs.iter().any(|tab| tab.id == active_id)
+                    });
+                    if !active_still_exists {
+                        self.active_result_tab_id = self.result_tabs.last().map(|tab| tab.id);
+                        if self.active_result_tab_id.is_none() {
+                            self.last_result = None;
+                        }
+                    }
+                    if switch_to_output_if_non_tabular {
+                        self.result_tab = ResultTab::Output;
+                    }
+                    false
+                } else {
+                    self.result_tab = ResultTab::Results;
+                    let id = self.next_result_tab_id;
+                    self.next_result_tab_id = self.next_result_tab_id.wrapping_add(1);
+                    let view = self.make_result_view(
+                        sql.clone(),
+                        String::new(),
+                        sql,
+                        result,
+                        elapsed_ms,
+                        result_database,
+                        id,
+                        window,
+                        cx,
+                    );
+                    let title = view.title.clone();
+                    let tab = SqlResultTab {
+                        id,
+                        title,
+                        pinned: false,
+                        view,
+                        back: Vec::new(),
+                        forward: Vec::new(),
+                    };
+                    self.result_tabs.push(tab);
+                    self.active_result_tab_id = Some(id);
+                    self.enforce_result_tab_cap(cx);
+                    self.select_result_tab(id, cx);
+                    true
+                }
             }
             Err(CoreError::Cancelled) => {
                 self.record_output(result_database, sql, OutputLogStatus::Cancelled);
                 self.status = RunStatus::Cancelled;
+                false
             }
             Err(err) => {
                 let message = err.to_string();
@@ -3472,9 +3589,11 @@ impl SqlPanel {
                 );
                 self.status = RunStatus::Error(message);
                 self.error_seq = self.error_seq.wrapping_add(1);
+                false
             }
-        }
+        };
         cx.emit(SqlPanelEvent::SessionChanged);
+        opened_result_tab
     }
 
     fn export(&mut self, format: ExportFormat, _window: &mut Window, cx: &mut Context<Self>) {
@@ -5744,8 +5863,19 @@ impl SqlPanel {
                     OutputLogStatus::Cancelled => ("⊘", theme.muted_foreground),
                 };
                 let (summary, summary_color) = match &entry.status {
-                    OutputLogStatus::Success { rows, duration_ms } => (
-                        format!("{rows} rows · {duration_ms} ms"),
+                    OutputLogStatus::Success {
+                        rows,
+                        rows_affected,
+                        has_columns,
+                        duration_ms,
+                    } => (
+                        format_output_success_summary(
+                            &entry.sql,
+                            *rows,
+                            *rows_affected,
+                            *has_columns,
+                            *duration_ms,
+                        ),
                         theme.muted_foreground,
                     ),
                     OutputLogStatus::Error(message) => (message.clone(), theme.danger),
@@ -11868,6 +11998,115 @@ mod tests {
         assert!(vcx.debug_bounds("sql-output-entry-2").is_none());
         assert!(vcx.debug_bounds("sql-output-pane").is_some());
         assert!(button_disabled(vcx, "sql-output-clear"));
+    }
+
+    #[test]
+    fn output_success_summary_formats_dml_and_transaction_commands() {
+        assert_eq!(
+            super::format_output_success_summary("SELECT * FROM users", 12, None, true, 14),
+            "12 rows · 14 ms"
+        );
+        assert_eq!(
+            super::format_output_success_summary(
+                "INSERT INTO \"ADM_permissions\" VALUES (1)",
+                0,
+                Some(4),
+                false,
+                25,
+            ),
+            "4 rows affected · 25 ms"
+        );
+        assert_eq!(
+            super::format_output_success_summary(
+                "UPDATE users SET active = true WHERE id = 1",
+                0,
+                Some(1),
+                false,
+                9,
+            ),
+            "1 row affected · 9 ms"
+        );
+        assert_eq!(
+            super::format_output_success_summary("-- tx start\nBEGIN;", 0, Some(0), false, 78),
+            "OK · 78 ms"
+        );
+        assert_eq!(
+            super::format_output_success_summary("COMMIT", 0, Some(0), false, 20),
+            "OK · 20 ms"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn non_tabular_dml_script_does_not_open_empty_result_tabs_and_focuses_output(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel, vcx) = build_panel(cx);
+        settle(vcx, |vcx| {
+            panel.read_with(vcx, |panel, cx| {
+                panel.session_status(cx) == ConnectionStatus::Ready
+            })
+        });
+
+        let dml = |affected: u64| TabularResult {
+            columns: Vec::new(),
+            rows: Vec::new(),
+            rows_affected: Some(affected),
+            truncated: false,
+            editability: kestrel_core::Editability::Unknown,
+        };
+
+        vcx.update(|window, cx| {
+            panel.update(cx, |panel, cx| {
+                assert!(!panel.apply_query_outcome_for_database(
+                    Ok(dml(0)),
+                    Some("CP".into()),
+                    "BEGIN".into(),
+                    Some(10),
+                    true,
+                    true,
+                    window,
+                    cx,
+                ));
+                assert!(!panel.apply_query_outcome_for_database(
+                    Ok(dml(4)),
+                    Some("CP".into()),
+                    "INSERT INTO perms VALUES (1)".into(),
+                    Some(25),
+                    false,
+                    true,
+                    window,
+                    cx,
+                ));
+                assert!(!panel.apply_query_outcome_for_database(
+                    Ok(dml(0)),
+                    Some("CP".into()),
+                    "COMMIT".into(),
+                    Some(12),
+                    false,
+                    true,
+                    window,
+                    cx,
+                ));
+            });
+        });
+
+        panel.read_with(vcx, |panel, _| {
+            assert!(
+                panel.result_tabs.is_empty(),
+                "non-tabular statements must not spawn empty Result tabs"
+            );
+            assert_eq!(panel.result_tab, ResultTab::Output);
+            assert_eq!(panel.output_log.len(), 3);
+            assert_eq!(
+                panel.output_log[1].status,
+                OutputLogStatus::Success {
+                    rows: 0,
+                    rows_affected: Some(4),
+                    has_columns: false,
+                    duration_ms: 25,
+                }
+            );
+        });
     }
 
     #[gpui_kit::test]
