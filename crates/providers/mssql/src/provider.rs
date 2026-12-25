@@ -1421,9 +1421,41 @@ impl ProviderFactory for MssqlProviderFactory {
         profile: &ConnectionProfile,
         secrets: Arc<dyn SecretStore>,
     ) -> CoreResult<Arc<dyn ConnectionProvider>> {
+        let has_explicit_database = profile
+            .database
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|database| !database.is_empty());
         let config = build_config(profile, secrets.as_ref())?;
-        let provider = MssqlProvider::open(config, profile.id, profile.read_only).await?;
+        let provider = MssqlProvider::open(config, profile.id, profile.read_only)
+            .await
+            .map_err(|err| annotate_default_database_error(err, has_explicit_database))?;
         Ok(Arc::new(provider))
+    }
+}
+
+fn annotate_default_database_error(err: CoreError, has_explicit_database: bool) -> CoreError {
+    if has_explicit_database {
+        return err;
+    }
+    let is_db_access_error = match &err {
+        CoreError::Auth(message) | CoreError::Query(message) => {
+            message.contains("Cannot open database")
+                || message.contains("not able to access the database")
+        }
+        _ => false,
+    };
+    if !is_db_access_error {
+        return err;
+    }
+    match err {
+        CoreError::Auth(message) => CoreError::Auth(format!(
+            "{message} Specify a database name your account has access to in the Database field."
+        )),
+        CoreError::Query(message) => CoreError::Auth(format!(
+            "{message} Specify a database name your account has access to in the Database field."
+        )),
+        other => other,
     }
 }
 
@@ -2370,5 +2402,31 @@ mod tests {
             .await
             .expect_err("SHOWPLAN token must be rejected");
         assert!(matches!(showplan, CoreError::Query(_)), "{showplan:?}");
+    }
+
+    #[test]
+    fn default_database_open_error_appends_hint_only_when_database_is_omitted() {
+        let make_open_err = || {
+            CoreError::Auth(
+                "SQL Server authentication failed: Cannot open database \"master\" requested by the login."
+                    .to_string(),
+            )
+        };
+        let hinted = annotate_default_database_error(make_open_err(), false);
+        assert!(hinted.to_string().contains("Database field"), "{hinted}");
+
+        let explicit = annotate_default_database_error(make_open_err(), true);
+        assert!(
+            !explicit.to_string().contains("Database field"),
+            "{explicit}"
+        );
+
+        let bad_pass =
+            CoreError::Auth("SQL Server authentication failed: Login failed for user 'sa'.".into());
+        let unchanged = annotate_default_database_error(bad_pass, false);
+        assert!(
+            !unchanged.to_string().contains("Database field"),
+            "{unchanged}"
+        );
     }
 }

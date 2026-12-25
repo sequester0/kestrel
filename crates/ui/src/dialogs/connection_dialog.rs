@@ -1096,28 +1096,7 @@ fn test_status_pill(state: &TestState, cx: &App) -> Option<AnyElement> {
                 .child(div().min_w_0().truncate().child(message.clone()))
                 .into_any_element(),
         ),
-        TestState::Failed(message) => Some(
-            h_flex()
-                .min_w_0()
-                .max_w(px(220.))
-                .items_center()
-                .gap_1()
-                .px(px(8.))
-                .py(px(3.))
-                .rounded(px(12.))
-                .bg(theme.danger.opacity(0.1))
-                .border_1()
-                .border_color(theme.danger.opacity(0.35))
-                .text_xs()
-                .text_color(theme.danger)
-                .child(
-                    Icon::from(Lucide::TriangleAlert)
-                        .xsmall()
-                        .text_color(theme.danger),
-                )
-                .child(div().min_w_0().truncate().child(message.clone()))
-                .into_any_element(),
-        ),
+        TestState::Failed(_) => None,
     }
 }
 
@@ -1387,15 +1366,32 @@ impl Render for ConnectionDialogView {
                     )))
                     .into_any_element(),
             ),
-            ServiceKind::Postgres | ServiceKind::Mssql => server_children.push(
-                labeled(
-                    "Database (optional)",
-                    Input::new(&self.inputs.database).w_full(),
-                    None,
-                    cx,
-                )
-                .into_any_element(),
-            ),
+            ServiceKind::Postgres | ServiceKind::Mssql => {
+                let db_hint = if kind == ServiceKind::Postgres {
+                    "Defaults to \"postgres\". Specify a database if your role cannot connect to \"postgres\"."
+                } else {
+                    "Defaults to your login's default database. Specify a database if your account cannot open it."
+                };
+                server_children.push(
+                    v_flex()
+                        .gap_1()
+                        .w_full()
+                        .min_w_0()
+                        .child(labeled(
+                            "Database (optional)",
+                            Input::new(&self.inputs.database).w_full(),
+                            None,
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(db_hint),
+                        )
+                        .into_any_element(),
+                );
+            }
             _ => {}
         }
 
@@ -1685,19 +1681,55 @@ fn open_connection_dialog_inner(
                             }),
                     );
 
+            let test_error = match &test_state {
+                TestState::Failed(message) => Some(message.clone()),
+                _ => None,
+            };
+
+            let footer_row = h_flex()
+                .w_full()
+                .min_w_0()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .child(left)
+                .child(right);
+
             dialog
                 .title(dialog_heading(kind, is_edit, cx))
                 .w(px(580.))
                 .child(dialog_view.clone())
                 .footer(
-                    h_flex()
+                    v_flex()
                         .w_full()
                         .min_w_0()
-                        .justify_between()
-                        .items_center()
                         .gap_2()
-                        .child(left)
-                        .child(right),
+                        .when_some(test_error, |this, message| {
+                            this.child(
+                                h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .items_start()
+                                    .gap_2()
+                                    .px(px(10.))
+                                    .py(px(8.))
+                                    .rounded(px(8.))
+                                    .bg(theme.danger.opacity(0.1))
+                                    .border_1()
+                                    .border_color(theme.danger.opacity(0.35))
+                                    .text_xs()
+                                    .text_color(theme.danger)
+                                    .child(
+                                        div().pt(px(1.)).flex_none().child(
+                                            Icon::from(Lucide::TriangleAlert)
+                                                .xsmall()
+                                                .text_color(theme.danger),
+                                        ),
+                                    )
+                                    .child(div().flex_1().min_w_0().child(message)),
+                            )
+                        })
+                        .child(footer_row),
                 )
         });
 
