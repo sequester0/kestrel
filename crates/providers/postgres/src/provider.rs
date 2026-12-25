@@ -11,7 +11,7 @@ use std::error::Error;
 use std::future::Future;
 use std::pin::pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -75,6 +75,8 @@ struct ColumnProvenance {
 struct StatementOutcome {
     result: TabularResult,
     provenance: Option<Vec<ColumnProvenance>>,
+    /// Whether the statement ran inside a transaction already open on the connection.
+    in_transaction: bool,
 }
 
 /// TLS setup for the provider.
@@ -644,25 +646,34 @@ impl SqlProvider for PostgresProvider {
             && request.resolve_edit_target
             && !self.read_only
         {
-            let (editability, healthy) = match tokio::time::timeout(
-                EDIT_META_TIMEOUT,
-                resolve_editability(
-                    &connection.client,
-                    &request.sql,
-                    statement_outcome.provenance.as_deref(),
-                ),
-            )
-            .await
-            {
-                Ok(outcome) => outcome,
-                Err(_) => (
-                    Editability::Unavailable("edit metadata lookup timed out".to_string()),
-                    false,
-                ),
-            };
-            statement_outcome.result.editability = editability;
-            if !healthy {
-                keep_connection = false;
+            if statement_outcome.in_transaction {
+                // The editability lookup would run on the user's open transaction; a failed or
+                // timed-out lookup could leave it aborted, and inline edits run on a separate
+                // connection anyway, so they are not safe to apply to this result.
+                statement_outcome.result.editability = Editability::Unavailable(
+                    "Commit or roll back the open transaction to edit results".to_string(),
+                );
+            } else {
+                let (editability, healthy) = match tokio::time::timeout(
+                    EDIT_META_TIMEOUT,
+                    resolve_editability(
+                        &connection.client,
+                        &request.sql,
+                        statement_outcome.provenance.as_deref(),
+                    ),
+                )
+                .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(_) => (
+                        Editability::Unavailable("edit metadata lookup timed out".to_string()),
+                        false,
+                    ),
+                };
+                statement_outcome.result.editability = editability;
+                if !healthy {
+                    keep_connection = false;
+                }
             }
         }
         if keep_connection && !connection.client.is_closed() {
@@ -1202,6 +1213,7 @@ async fn run_statement(
             Ok(StatementOutcome {
                 result,
                 provenance: None,
+                in_transaction: false,
             })
         }
         Err(err) => Err(map_pg_error(err)),
@@ -1234,56 +1246,83 @@ async fn execute_prepared(
     let params: Vec<Param<'_>> = request.params.iter().map(Param).collect();
     let portal_rows = max_rows.saturating_add(1).min(i32::MAX as usize) as i32;
     let columns = statement_columns(statement);
+    let portal_eligible = can_use_portal_limit(&request.sql, max_rows);
+    let in_user_transaction = if !read_only
+        && (portal_eligible || (request.resolve_edit_target && !columns.is_empty()))
+    {
+        connection_in_transaction(client).await?
+    } else {
+        false
+    };
 
-    if read_only || can_use_portal_limit(&request.sql, max_rows) {
-        // Layer 2: a read-only session refuses writes inside this transaction even if the string
-        // guard was bypassed. On a writable connection the transaction still gives us a portal
-        // whose server-side `Execute(max_rows)` stops execution after `max_rows + 1` rows, then
-        // commits normally so side effects of a read query behave as before.
-        let transaction = client
-            .build_transaction()
-            .read_only(read_only)
-            .start()
-            .await
-            .map_err(map_pg_error)?;
-        if read_only && let Some(timeout) = request.timeout {
-            let milliseconds = statement_timeout_millis(timeout);
-            if let Err(err) = transaction
-                .batch_execute(&format!("SET LOCAL statement_timeout = {milliseconds}"))
-                .await
-            {
-                let _ = transaction.rollback().await;
-                return Err(map_pg_error(err));
+    if read_only || portal_eligible {
+        if read_only || !in_user_transaction {
+            // Layer 2: a read-only session refuses writes inside this transaction even if the
+            // string guard was bypassed. On a writable connection the transaction still gives us
+            // a portal whose server-side `Execute(max_rows)` stops execution after `max_rows + 1`
+            // rows, then commits normally so side effects of a read query behave as before. The
+            // transaction is left in the server's default read/write mode so
+            // `SET default_transaction_read_only = on` is respected.
+            let mut builder = client.build_transaction();
+            if read_only {
+                builder = builder.read_only(true);
             }
+            let transaction = builder.start().await.map_err(map_pg_error)?;
+            if read_only && let Some(timeout) = request.timeout {
+                let milliseconds = statement_timeout_millis(timeout);
+                if let Err(err) = transaction
+                    .batch_execute(&format!("SET LOCAL statement_timeout = {milliseconds}"))
+                    .await
+                {
+                    let _ = transaction.rollback().await;
+                    return Err(map_pg_error(err));
+                }
+            }
+
+            let portal = match transaction.bind_raw(statement, params.iter()).await {
+                Ok(portal) => portal,
+                Err(err) => {
+                    let _ = transaction.rollback().await;
+                    return Err(map_pg_error(err));
+                }
+            };
+
+            // `query_portal` is the collected form of `query_portal_raw`; the portal row limit
+            // keeps the server from streaming more than `max_rows + 1` rows.
+            let rows = match transaction.query_portal(&portal, portal_rows).await {
+                Ok(rows) => rows,
+                Err(err) => {
+                    let _ = transaction.rollback().await;
+                    return Err(map_pg_error(err));
+                }
+            };
+
+            if read_only {
+                transaction.rollback().await.map_err(map_pg_error)?;
+            } else {
+                transaction.commit().await.map_err(map_pg_error)?;
+            }
+            return Ok(StatementOutcome {
+                result: rows_to_result(&columns, rows, max_rows),
+                provenance: Some(provenance),
+                in_transaction: false,
+            });
         }
 
-        let portal = match transaction.bind_raw(statement, params.iter()).await {
-            Ok(portal) => portal,
-            Err(err) => {
-                let _ = transaction.rollback().await;
-                return Err(map_pg_error(err));
-            }
-        };
-
-        // `query_portal` is the collected form of `query_portal_raw`; the portal row limit keeps
-        // the server from streaming more than `max_rows + 1` rows.
-        let rows = match transaction.query_portal(&portal, portal_rows).await {
-            Ok(rows) => rows,
-            Err(err) => {
-                let _ = transaction.rollback().await;
-                return Err(map_pg_error(err));
-            }
-        };
-
-        if read_only {
-            transaction.rollback().await.map_err(map_pg_error)?;
-        } else {
-            transaction.commit().await.map_err(map_pg_error)?;
+        if can_use_cursor_in_transaction(&request.sql) {
+            return execute_cursor_in_transaction(
+                client,
+                request,
+                &params,
+                portal_rows,
+                &columns,
+                &provenance,
+                max_rows,
+            )
+            .await;
         }
-        return Ok(StatementOutcome {
-            result: rows_to_result(&columns, rows, max_rows),
-            provenance: Some(provenance),
-        });
+        // Statements PostgreSQL cannot DECLARE a cursor for (`SHOW`, `EXPLAIN`) fall through to
+        // the direct streaming path without ever issuing transaction control statements.
     }
 
     if statement.columns().is_empty() {
@@ -1300,6 +1339,7 @@ async fn execute_prepared(
                 editability: Editability::Unknown,
             },
             provenance: Some(provenance),
+            in_transaction: in_user_transaction,
         });
     }
 
@@ -1335,6 +1375,7 @@ async fn execute_prepared(
             editability: Editability::Unknown,
         },
         provenance: Some(provenance),
+        in_transaction: in_user_transaction,
     })
 }
 
@@ -1371,6 +1412,82 @@ async fn execute_multi(
     Ok(simple_messages_to_result(messages, max_rows))
 }
 
+static CURSOR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn next_cursor_name() -> String {
+    let counter = CURSOR_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("kestrel_cursor_{counter}")
+}
+
+/// Probes whether the connection is already inside a user-started transaction.
+///
+/// `now()` is fixed at transaction start while `statement_timestamp()` tracks the current
+/// statement, so they differ only inside an explicit transaction block (including
+/// `COMMIT AND CHAIN`). In autocommit mode each statement runs in its own implicit transaction and
+/// both timestamps describe the same statement.
+async fn connection_in_transaction(client: &mut Client) -> CoreResult<bool> {
+    let messages = client
+        .simple_query("SELECT pg_catalog.now() <> pg_catalog.statement_timestamp()")
+        .await
+        .map_err(map_pg_error)?;
+    for message in messages {
+        if let SimpleQueryMessage::Row(row) = message {
+            let value = row.try_get(0).map_err(map_pg_error)?;
+            return Ok(matches!(value, Some("t") | Some("true")));
+        }
+    }
+    Err(CoreError::Internal(
+        "transaction state probe returned no rows".to_string(),
+    ))
+}
+
+/// Runs a portal-eligible read inside an already-open user transaction through a cursor.
+///
+/// Never issues `START TRANSACTION`, `COMMIT`, or `ROLLBACK`, so the user's transaction state and
+/// `READ ONLY` mode are preserved.
+async fn execute_cursor_in_transaction(
+    client: &mut Client,
+    request: &QueryRequest,
+    params: &[Param<'_>],
+    portal_rows: i32,
+    columns: &[ColumnMeta],
+    provenance: &[ColumnProvenance],
+    max_rows: usize,
+) -> CoreResult<StatementOutcome> {
+    let cursor = next_cursor_name();
+    let declare_sql = format!("DECLARE \"{cursor}\" NO SCROLL CURSOR FOR\n{}", request.sql);
+    let declare = client.prepare(&declare_sql).await.map_err(map_pg_error)?;
+    client
+        .execute_raw(&declare, params.iter())
+        .await
+        .map_err(map_pg_error)?;
+
+    let fetch_sql = format!("FETCH FORWARD {portal_rows} FROM \"{cursor}\"");
+    let fetch_result = client.query(fetch_sql.as_str(), &[]).await;
+    let close_result = client.batch_execute(&format!("CLOSE \"{cursor}\"")).await;
+
+    let rows = match fetch_result {
+        Ok(rows) => {
+            close_result.map_err(map_pg_error)?;
+            rows
+        }
+        Err(err) => {
+            // A failed FETCH aborts the user's transaction, so CLOSE will fail as well; leave the
+            // transaction aborted for the user to roll back explicitly.
+            if let Err(close_err) = close_result {
+                tracing::debug!("failed to close cursor {cursor}: {close_err}");
+            }
+            return Err(map_pg_error(err));
+        }
+    };
+
+    Ok(StatementOutcome {
+        result: rows_to_result(columns, rows, max_rows),
+        provenance: Some(provenance.to_vec()),
+        in_transaction: true,
+    })
+}
+
 /// Whether a query can run through a row-limited portal.
 ///
 /// The portal limit only applies to one plain read-only statement. Multiple statements must use
@@ -1392,6 +1509,17 @@ fn can_use_portal_limit(sql: &str, max_rows: usize) -> bool {
     }
 
     sql_guard::ensure_read_only(sql).is_ok()
+}
+
+/// Whether PostgreSQL accepts `DECLARE ... CURSOR FOR <sql>` for this statement.
+///
+/// `SHOW` and `EXPLAIN` return result sets but are rejected by `DECLARE CURSOR`, so those fall
+/// back to direct streaming inside an open user transaction.
+fn can_use_cursor_in_transaction(sql: &str) -> bool {
+    let Some(keyword) = first_keyword(sql) else {
+        return false;
+    };
+    matches!(keyword.as_str(), "SELECT" | "WITH" | "TABLE" | "VALUES")
 }
 
 /// Whether `sql` contains exactly one non-empty statement.
@@ -2286,6 +2414,41 @@ mod tests {
         assert!(!can_use_portal_limit("SELECT 1 FOR UPDATE", 500));
         assert!(!can_use_portal_limit("-- only a comment", 500));
         assert!(!can_use_portal_limit("", 500));
+    }
+
+    #[test]
+    fn cursor_in_transaction_accepts_cursor_capable_queries() {
+        for sql in [
+            "SELECT 1",
+            "SELECT * FROM users",
+            "  -- leading comment\nSELECT 1",
+            "/* leading */ SELECT 1",
+            "WITH recent AS (SELECT 1) SELECT * FROM recent",
+            "TABLE users",
+            "VALUES (1), (2)",
+            "/* comment */ VALUES (1)",
+        ] {
+            assert!(can_use_cursor_in_transaction(sql), "{sql:?}");
+        }
+    }
+
+    #[test]
+    fn cursor_in_transaction_rejects_non_cursor_statements() {
+        for sql in [
+            "SHOW server_version",
+            "EXPLAIN SELECT 1",
+            "/* comment */ SHOW timezone",
+            "INSERT INTO users (name) VALUES ('a')",
+            "UPDATE users SET active = true",
+            "DELETE FROM users",
+            "BEGIN",
+            "COMMIT",
+            "ROLLBACK",
+            "",
+            "-- only a comment",
+        ] {
+            assert!(!can_use_cursor_in_transaction(sql), "{sql:?}");
+        }
     }
 
     #[test]
