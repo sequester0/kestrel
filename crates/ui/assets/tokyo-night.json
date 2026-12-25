@@ -2,8 +2,8 @@
   "name": "Tokyo Night",
   "mode": "dark",
   "colors": {
-    "accent.background": "#7AA2F7",
-    "accent.foreground": "#16161E",
+    "accent.background": "#2E3554",
+    "accent.foreground": "#E0E6FF",
     "accordion.background": "#1A1B26",
     "background": "#1A1B26",
     "border": "#292E42",

@@ -1099,7 +1099,9 @@ mod tests {
                         assert_eq!(config.colors.tab_bar.as_deref(), Some("#0D0D10"));
                         assert_eq!(config.colors.muted.as_deref(), Some("#18181C"));
                         assert_eq!(config.colors.muted_foreground.as_deref(), Some("#94A3B8"));
-                        assert_eq!(config.colors.accent.as_deref(), Some("#38BDF8"));
+                        assert_eq!(config.colors.accent.as_deref(), Some("#23262F"));
+                        assert_eq!(config.colors.accent_foreground.as_deref(), Some("#F4F4F5"));
+                        assert_ne!(config.colors.accent, config.colors.link);
                         assert_eq!(config.colors.link.as_deref(), Some("#38BDF8"));
                         assert_eq!(config.colors.ring.as_deref(), Some("#38BDF8"));
                         assert_eq!(config.colors.foreground.as_deref(), Some("#F4F4F5"));
@@ -1118,7 +1120,9 @@ mod tests {
                         assert_eq!(config.colors.tab_bar.as_deref(), Some("#16161E"));
                         assert_eq!(config.colors.muted.as_deref(), Some("#24283B"));
                         assert_eq!(config.colors.muted_foreground.as_deref(), Some("#787C99"));
-                        assert_eq!(config.colors.accent.as_deref(), Some("#7AA2F7"));
+                        assert_eq!(config.colors.accent.as_deref(), Some("#2E3554"));
+                        assert_eq!(config.colors.accent_foreground.as_deref(), Some("#E0E6FF"));
+                        assert_ne!(config.colors.accent, config.colors.link);
                         assert_eq!(config.colors.link.as_deref(), Some("#7AA2F7"));
                         assert_eq!(config.colors.ring.as_deref(), Some("#7AA2F7"));
                         assert_eq!(config.colors.foreground.as_deref(), Some("#C0CAF5"));
@@ -1133,7 +1137,9 @@ mod tests {
                         assert_eq!(config.colors.tab_bar.as_deref(), Some("#181825"));
                         assert_eq!(config.colors.muted.as_deref(), Some("#262637"));
                         assert_eq!(config.colors.muted_foreground.as_deref(), Some("#A6ADC8"));
-                        assert_eq!(config.colors.accent.as_deref(), Some("#89B4FA"));
+                        assert_eq!(config.colors.accent.as_deref(), Some("#36384F"));
+                        assert_eq!(config.colors.accent_foreground.as_deref(), Some("#E6ECFF"));
+                        assert_ne!(config.colors.accent, config.colors.link);
                         assert_eq!(config.colors.link.as_deref(), Some("#89B4FA"));
                         assert_eq!(config.colors.ring.as_deref(), Some("#89B4FA"));
                         assert_eq!(config.colors.foreground.as_deref(), Some("#CDD6F4"));
