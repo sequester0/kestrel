@@ -826,6 +826,434 @@ async fn explain_uses_dedicated_connection_and_preserves_open_transaction() {
         .expect("rollback transaction");
 }
 
+#[tokio::test]
+#[ignore = "requires KESTREL_TEST_POSTGRES_URL"]
+async fn user_transaction_rollback_and_commit_survive_selects() {
+    let Some(provider) = connect(false).await else {
+        eprintln!("skipping: KESTREL_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let table = format!("kestrel_tx_{}", unique_suffix());
+    provider
+        .execute(QueryRequest::new(format!(
+            "CREATE TABLE {table} (id int PRIMARY KEY, name text NOT NULL)"
+        )))
+        .await
+        .expect("create table");
+
+    provider
+        .execute(QueryRequest::new("BEGIN"))
+        .await
+        .expect("begin");
+    provider
+        .execute(QueryRequest::new(format!(
+            "INSERT INTO {table} VALUES (1, 'rolled-back')"
+        )))
+        .await
+        .expect("insert inside rollback transaction");
+    let visible = provider
+        .execute(QueryRequest::new(format!(
+            "SELECT name FROM {table} WHERE id = 1"
+        )))
+        .await
+        .expect("select inside rollback transaction");
+    assert_eq!(visible.rows[0][0], CellValue::text("rolled-back"));
+    provider
+        .execute(QueryRequest::new("ROLLBACK"))
+        .await
+        .expect("rollback");
+
+    let after_rollback = provider
+        .execute(QueryRequest::new(format!(
+            "SELECT id FROM {table} ORDER BY id"
+        )))
+        .await
+        .expect("select after rollback");
+    assert!(after_rollback.rows.is_empty(), "{:?}", after_rollback.rows);
+
+    provider
+        .execute(QueryRequest::new("BEGIN"))
+        .await
+        .expect("begin commit transaction");
+    provider
+        .execute(QueryRequest::new(format!(
+            "INSERT INTO {table} VALUES (2, 'committed')"
+        )))
+        .await
+        .expect("insert inside commit transaction");
+    let visible = provider
+        .execute(QueryRequest::new(format!(
+            "SELECT name FROM {table} WHERE id = 2"
+        )))
+        .await
+        .expect("select inside commit transaction");
+    assert_eq!(visible.rows[0][0], CellValue::text("committed"));
+    provider
+        .execute(QueryRequest::new("COMMIT"))
+        .await
+        .expect("commit");
+
+    let after_commit = provider
+        .execute(QueryRequest::new(format!(
+            "SELECT name FROM {table} WHERE id = 2"
+        )))
+        .await
+        .expect("select after commit");
+    assert_eq!(after_commit.rows[0][0], CellValue::text("committed"));
+
+    let _ = provider
+        .execute(QueryRequest::new(format!("DROP TABLE IF EXISTS {table}")))
+        .await;
+}
+
+#[tokio::test]
+#[ignore = "requires KESTREL_TEST_POSTGRES_URL"]
+async fn begin_read_only_stays_read_only_across_selects() {
+    let Some(provider) = connect(false).await else {
+        eprintln!("skipping: KESTREL_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let table = format!("kestrel_read_only_tx_{}", unique_suffix());
+    provider
+        .execute(QueryRequest::new(format!(
+            "CREATE TABLE {table} (id int PRIMARY KEY)"
+        )))
+        .await
+        .expect("create table");
+
+    provider
+        .execute(QueryRequest::new("BEGIN READ ONLY"))
+        .await
+        .expect("begin read-only transaction");
+    let before = provider
+        .execute(QueryRequest::new("SHOW transaction_read_only"))
+        .await
+        .expect("show before select");
+    assert_eq!(text(&before.rows[0][0]), "on");
+
+    let selected = provider
+        .execute(QueryRequest::new("SELECT generate_series(1, 5) AS n"))
+        .await
+        .expect("select inside read-only transaction");
+    assert_eq!(selected.row_count(), 5);
+
+    let after = provider
+        .execute(QueryRequest::new("SHOW transaction_read_only"))
+        .await
+        .expect("show after select");
+    assert_eq!(text(&after.rows[0][0]), "on");
+
+    let error = provider
+        .execute(QueryRequest::new(format!("INSERT INTO {table} VALUES (1)")))
+        .await
+        .expect_err("writes must still be rejected after selects");
+    assert!(
+        matches!(error, CoreError::ReadOnlyViolation(_)),
+        "{error:?}"
+    );
+
+    provider
+        .execute(QueryRequest::new("ROLLBACK"))
+        .await
+        .expect("rollback");
+    let _ = provider
+        .execute(QueryRequest::new(format!("DROP TABLE IF EXISTS {table}")))
+        .await;
+}
+
+#[tokio::test]
+#[ignore = "requires KESTREL_TEST_POSTGRES_URL"]
+async fn user_transaction_select_cursor_truncates_and_keeps_transaction_open() {
+    let Some(provider) = connect(false).await else {
+        eprintln!("skipping: KESTREL_TEST_POSTGRES_URL is not set");
+        return;
+    };
+
+    provider
+        .execute(QueryRequest::new("BEGIN"))
+        .await
+        .expect("begin");
+    provider
+        .execute(QueryRequest::new(
+            "SET LOCAL application_name = 'kestrel_cursor_tx'",
+        ))
+        .await
+        .expect("set transaction-local setting");
+
+    let result = provider
+        .execute(QueryRequest::new("SELECT generate_series(1, 100000) AS n").with_max_rows(10))
+        .await
+        .expect("limited select inside transaction");
+    assert_eq!(result.columns.len(), 1);
+    assert_eq!(result.columns[0].name, "n");
+    assert_eq!(result.row_count(), 10);
+    assert!(result.truncated);
+    assert_eq!(result.rows[0][0], CellValue::Int(1));
+    assert_eq!(result.rows[9][0], CellValue::Int(10));
+
+    let check = provider
+        .execute(QueryRequest::new(
+            "SELECT current_setting('application_name') AS app",
+        ))
+        .await
+        .expect("transaction must remain open after truncated select");
+    assert_eq!(text(&check.rows[0][0]), "kestrel_cursor_tx");
+
+    provider
+        .execute(QueryRequest::new("ROLLBACK"))
+        .await
+        .expect("rollback");
+}
+
+#[tokio::test]
+#[ignore = "requires KESTREL_TEST_POSTGRES_URL"]
+async fn user_transaction_supports_params_trailing_semicolon_show_and_explain() {
+    let Some(provider) = connect(false).await else {
+        eprintln!("skipping: KESTREL_TEST_POSTGRES_URL is not set");
+        return;
+    };
+
+    provider
+        .execute(QueryRequest::new("BEGIN"))
+        .await
+        .expect("begin");
+    provider
+        .execute(QueryRequest::new(
+            "SET LOCAL application_name = 'kestrel_tx_probe'",
+        ))
+        .await
+        .expect("set transaction-local setting");
+
+    let parameterized = provider
+        .execute(QueryRequest::new("SELECT $1::int + 1 AS n").with_params(vec![CellValue::Int(41)]))
+        .await
+        .expect("parameterized select inside transaction");
+    assert_eq!(parameterized.rows[0][0], CellValue::Int(42));
+
+    let trailing = provider
+        .execute(QueryRequest::new("SELECT 7 AS n; -- trailing comment"))
+        .await
+        .expect("trailing semicolon and comment inside transaction");
+    assert_eq!(trailing.rows[0][0], CellValue::Int(7));
+
+    let commented = provider
+        .execute(QueryRequest::new("SELECT 8 AS n; /* tail */"))
+        .await
+        .expect("trailing block comment inside transaction");
+    assert_eq!(commented.rows[0][0], CellValue::Int(8));
+
+    let show = provider
+        .execute(QueryRequest::new("SHOW server_version"))
+        .await
+        .expect("show inside transaction");
+    assert!(!show.columns.is_empty());
+    assert!(!show.rows.is_empty());
+
+    let explain = provider
+        .execute(QueryRequest::new("EXPLAIN SELECT 1"))
+        .await
+        .expect("explain inside transaction");
+    assert!(!explain.columns.is_empty());
+    assert!(!explain.rows.is_empty());
+
+    let check = provider
+        .execute(QueryRequest::new(
+            "SELECT current_setting('application_name') AS app",
+        ))
+        .await
+        .expect("transaction must remain open after show and explain");
+    assert_eq!(check.row_count(), 1);
+    assert_eq!(text(&check.rows[0][0]), "kestrel_tx_probe");
+
+    provider
+        .execute(QueryRequest::new("ROLLBACK"))
+        .await
+        .expect("rollback");
+}
+
+#[tokio::test]
+#[ignore = "requires KESTREL_TEST_POSTGRES_URL"]
+async fn failed_select_aborts_user_transaction_until_rollback() {
+    let Some(provider) = connect(false).await else {
+        eprintln!("skipping: KESTREL_TEST_POSTGRES_URL is not set");
+        return;
+    };
+
+    provider
+        .execute(QueryRequest::new("BEGIN"))
+        .await
+        .expect("begin");
+    let error = provider
+        .execute(QueryRequest::new(
+            "SELECT 1 / (n - 1) AS boom FROM generate_series(1, 2) AS n",
+        ))
+        .await
+        .expect_err("division by zero must fail");
+    assert!(matches!(error, CoreError::Query(_)), "{error:?}");
+
+    let aborted = provider
+        .execute(QueryRequest::new("SELECT 1 AS one"))
+        .await
+        .expect_err("aborted transaction must reject selects");
+    assert!(matches!(aborted, CoreError::Query(_)), "{aborted:?}");
+
+    provider
+        .execute(QueryRequest::new("ROLLBACK"))
+        .await
+        .expect("rollback");
+    let recovered = provider
+        .execute(QueryRequest::new("SELECT 1 AS one"))
+        .await
+        .expect("select after rollback");
+    assert_eq!(recovered.rows[0][0], CellValue::Int(1));
+}
+
+#[tokio::test]
+#[ignore = "requires KESTREL_TEST_POSTGRES_URL"]
+async fn autocommit_select_still_resolves_editability() {
+    let Some(provider) = connect(false).await else {
+        eprintln!("skipping: KESTREL_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let table = format!("kestrel_edit_auto_{}", unique_suffix());
+    provider
+        .execute(QueryRequest::new(format!(
+            "CREATE TABLE {table} (id int PRIMARY KEY, name text NOT NULL)"
+        )))
+        .await
+        .expect("create table");
+    provider
+        .execute(QueryRequest::new(format!(
+            "INSERT INTO {table} VALUES (1, 'alpha')"
+        )))
+        .await
+        .expect("insert row");
+
+    let result = provider
+        .execute(
+            QueryRequest::new(format!("SELECT id, name FROM {table} WHERE id = 1"))
+                .with_resolve_edit_target(true),
+        )
+        .await
+        .expect("autocommit select");
+    assert!(
+        matches!(result.editability, Editability::Editable(_)),
+        "autocommit select must remain editable: {:?}",
+        result.editability
+    );
+
+    provider
+        .execute(QueryRequest::new("BEGIN"))
+        .await
+        .expect("begin");
+    let in_transaction = provider
+        .execute(
+            QueryRequest::new(format!("SELECT id, name FROM {table} WHERE id = 1"))
+                .with_resolve_edit_target(true),
+        )
+        .await
+        .expect("select inside transaction");
+    match &in_transaction.editability {
+        Editability::Unavailable(message) => assert!(
+            message.contains("Commit or roll back"),
+            "unexpected message: {message}"
+        ),
+        other => panic!("expected unavailable editability inside transaction, got {other:?}"),
+    }
+    provider
+        .execute(QueryRequest::new("ROLLBACK"))
+        .await
+        .expect("rollback");
+
+    let _ = provider
+        .execute(QueryRequest::new(format!("DROP TABLE IF EXISTS {table}")))
+        .await;
+}
+
+#[tokio::test]
+#[ignore = "requires KESTREL_TEST_POSTGRES_URL"]
+async fn non_portal_select_inside_transaction_skips_editability_resolution() {
+    let Some(provider) = connect(false).await else {
+        eprintln!("skipping: KESTREL_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let table = format!("kestrel_edit_call_{}", unique_suffix());
+    provider
+        .execute(QueryRequest::new(format!(
+            "CREATE TABLE {table} (id int PRIMARY KEY, call text NOT NULL)"
+        )))
+        .await
+        .expect("create table");
+    provider
+        .execute(QueryRequest::new(format!(
+            "INSERT INTO {table} VALUES (1, 'alpha')"
+        )))
+        .await
+        .expect("insert row");
+
+    provider
+        .execute(QueryRequest::new("BEGIN"))
+        .await
+        .expect("begin");
+    let result = provider
+        .execute(
+            QueryRequest::new(format!("SELECT id, call FROM {table} WHERE id = 1"))
+                .with_resolve_edit_target(true),
+        )
+        .await
+        .expect("non-portal select inside transaction");
+    assert!(
+        matches!(result.editability, Editability::Unavailable(_)),
+        "select inside transaction must not resolve editability: {:?}",
+        result.editability
+    );
+    provider
+        .execute(QueryRequest::new("ROLLBACK"))
+        .await
+        .expect("rollback");
+
+    let _ = provider
+        .execute(QueryRequest::new(format!("DROP TABLE IF EXISTS {table}")))
+        .await;
+}
+
+#[tokio::test]
+#[ignore = "requires KESTREL_TEST_POSTGRES_URL"]
+async fn autocommit_portal_respects_default_transaction_read_only() {
+    let Some(provider) = connect(false).await else {
+        eprintln!("skipping: KESTREL_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let sequence = format!("kestrel_default_ro_seq_{}", unique_suffix());
+    provider
+        .execute(QueryRequest::new(format!("CREATE SEQUENCE {sequence}")))
+        .await
+        .expect("create sequence");
+    provider
+        .execute(QueryRequest::new("SET default_transaction_read_only = on"))
+        .await
+        .expect("enable default transaction read-only");
+
+    let outcome = provider
+        .execute(QueryRequest::new(format!("SELECT nextval('{sequence}')")))
+        .await;
+
+    provider
+        .execute(QueryRequest::new("SET default_transaction_read_only = off"))
+        .await
+        .expect("disable default transaction read-only");
+    let _ = provider
+        .execute(QueryRequest::new(format!(
+            "DROP SEQUENCE IF EXISTS {sequence}"
+        )))
+        .await;
+
+    assert!(
+        matches!(outcome, Err(CoreError::ReadOnlyViolation(_))),
+        "expected default_transaction_read_only to reject nextval, got {outcome:?}"
+    );
+}
+
 async fn create_object_inspection_schema(provider: &PostgresProvider, schema: &str) {
     provider
         .execute(QueryRequest::new(format!("CREATE SCHEMA {schema}")))
