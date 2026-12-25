@@ -2,8 +2,8 @@
   "name": "Catppuccin Mocha",
   "mode": "dark",
   "colors": {
-    "accent.background": "#89B4FA",
-    "accent.foreground": "#11111B",
+    "accent.background": "#36384F",
+    "accent.foreground": "#E6ECFF",
     "accordion.background": "#1E1E2E",
     "background": "#1E1E2E",
     "border": "#313244",

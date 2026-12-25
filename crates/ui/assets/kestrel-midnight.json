@@ -2,8 +2,8 @@
   "name": "Kestrel Midnight",
   "mode": "dark",
   "colors": {
-    "accent.background": "#38BDF8",
-    "accent.foreground": "#09090B",
+    "accent.background": "#23262F",
+    "accent.foreground": "#F4F4F5",
     "accordion.background": "#111114",
     "background": "#111114",
     "border": "#222228",
