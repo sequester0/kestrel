@@ -35,7 +35,7 @@ use tokio_postgres::config::Config;
 use tokio_postgres::{CancelToken, Client, NoTls, Row, SimpleQueryMessage, Statement};
 use uuid::Uuid;
 
-use crate::config::build_config;
+use crate::config::{DEFAULT_DATABASE, build_config};
 use crate::decode::{RawValue, decode};
 use crate::diagram;
 use crate::metadata;
@@ -1797,11 +1797,54 @@ impl ProviderFactory for PostgresProviderFactory {
             Some(key) => secrets.get(key)?,
             None => None,
         };
+        let has_explicit_database = profile
+            .database
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|database| !database.is_empty());
         let config = build_config(profile, password)?;
         let tls = TlsSetup::for_mode(profile.tls)?;
-        let provider = PostgresProvider::open(config, profile.id, profile.read_only, tls).await?;
-        Ok(Arc::new(provider))
+
+        match PostgresProvider::open(config.clone(), profile.id, profile.read_only, tls.clone())
+            .await
+        {
+            Ok(provider) => Ok(Arc::new(provider)),
+            Err(err) if !has_explicit_database && is_default_db_permission_error(&err) => {
+                // Mirror libpq/psql: when the default "postgres" maintenance database is
+                // restricted (e.g. REVOKE CONNECT FROM PUBLIC), try a database matching the
+                // username before failing with an actionable hint.
+                if let Some(username) = config
+                    .get_user()
+                    .map(str::trim)
+                    .filter(|user| !user.is_empty() && *user != DEFAULT_DATABASE)
+                    .map(str::to_string)
+                {
+                    let mut fallback = config;
+                    fallback.dbname(&username);
+                    if let Ok(provider) =
+                        PostgresProvider::open(fallback, profile.id, profile.read_only, tls).await
+                    {
+                        return Ok(Arc::new(provider));
+                    }
+                }
+                Err(default_db_permission_hint(err))
+            }
+            Err(err) => Err(err),
+        }
     }
+}
+
+fn is_default_db_permission_error(err: &CoreError) -> bool {
+    match err {
+        CoreError::Query(message) | CoreError::Auth(message) => message.contains("SQLSTATE 42501"),
+        _ => false,
+    }
+}
+
+fn default_db_permission_hint(err: CoreError) -> CoreError {
+    CoreError::Auth(format!(
+        "{err}. Specify a database name your account has access to in the Database field."
+    ))
 }
 
 #[derive(Debug, Clone)]
@@ -2523,5 +2566,22 @@ mod tests {
             .await
             .expect_err("cancelled explain request must not connect");
         assert!(matches!(err, CoreError::Cancelled), "{err:?}");
+    }
+
+    #[test]
+    fn default_database_permission_error_is_detected_and_annotated() {
+        let denied = CoreError::Query(
+            "permission denied for database \"postgres\" (SQLSTATE 42501)".to_string(),
+        );
+        assert!(is_default_db_permission_error(&denied));
+
+        let annotated = default_db_permission_hint(denied);
+        assert!(matches!(annotated, CoreError::Auth(_)));
+        let text = annotated.to_string();
+        assert!(text.contains("SQLSTATE 42501"), "{text}");
+        assert!(text.contains("Database field"), "{text}");
+
+        let other = CoreError::Query("database \"foo\" does not exist (SQLSTATE 3D000)".into());
+        assert!(!is_default_db_permission_error(&other));
     }
 }

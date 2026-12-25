@@ -85,7 +85,9 @@ pub fn map_tiberius_error(err: TiberiusError) -> CoreError {
                 18456 | 18452 | 4060 => {
                     CoreError::Auth(format!("SQL Server authentication failed: {message}"))
                 }
-                229 | 230 => CoreError::Auth(format!("SQL Server permission denied: {message}")),
+                229 | 230 | 916 => {
+                    CoreError::Auth(format!("SQL Server permission denied: {message}"))
+                }
                 code => CoreError::Query(format!("{message} (SQL Server error {code})")),
             }
         }
