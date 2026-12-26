@@ -40,9 +40,9 @@ use kestrel_core::{
     AgentFocus, AuthMethod, CancellationToken, CellValue, ConnectionProfile, CoreError, CoreResult,
     CsvOptions, Dialect, EditBatch, EditOutcome, EditTarget, Editability, Environment,
     ExecutionPlan, ExplainMode, ExplainRequest, ObjectDetails, QueryRequest, ServiceKind,
-    SingleTableQuery, SqlAssistMode, SqlAssistRequest, SqlAssistResponse, TableRef, TabularResult,
-    compose_filter, key_predicate, parse_single_table_query, quote_ident, quote_tsql_ident,
-    select_preview_dialect,
+    SingleTableQuery, SqlAssistMode, SqlAssistRequest, SqlAssistResponse, SqlProvider, TableRef,
+    TabularResult, compose_filter, key_predicate, parse_single_table_query, quote_ident,
+    quote_tsql_ident, select_preview_dialect,
 };
 use uuid::Uuid;
 
@@ -655,6 +655,12 @@ fn write_export(path: &Path, format: ExportFormat, result: &TabularResult) -> Co
     Ok(())
 }
 
+/// Per-tab execution session cached for one base SQL provider.
+struct ConsoleSession {
+    base: Arc<dyn SqlProvider>,
+    session: Arc<dyn SqlProvider>,
+}
+
 /// A dockable SQL console bound to one connection profile.
 pub struct SqlPanel {
     profile: ConnectionProfile,
@@ -672,6 +678,8 @@ pub struct SqlPanel {
     profiles: Entity<ProfilesModel>,
     /// Session owner shared with the object explorer; the panel never disconnects it.
     connections: Entity<ConnectionManager>,
+    /// Per-tab execution sessions keyed by the live base SQL provider.
+    console_sessions: Vec<ConsoleSession>,
     editor: Entity<EditorState>,
     /// Persistent vertical split between the SQL editor and the result pane.
     split_state: Entity<ResizableState>,
@@ -824,6 +832,7 @@ impl SqlPanel {
             focus_handle,
             profiles,
             connections: connections.clone(),
+            console_sessions: Vec::new(),
             editor,
             split_state,
             horizontal_split_state,
@@ -1019,6 +1028,7 @@ impl SqlPanel {
         if endpoint_changed {
             const REASON: &str = "Connection changed; re-run the query";
             self.cancel_query(cx);
+            self.console_sessions.clear();
             self.result_generation = self.result_generation.wrapping_add(1);
             self.clear_fk_cache();
             self.table.invalidate_editing(REASON, cx);
@@ -1222,6 +1232,47 @@ impl SqlPanel {
             Some(database) => manager.database_status(self.profile.id, database),
             None => manager.status(self.profile.id),
         }
+    }
+
+    /// Drops cached tab sessions whose base provider is no longer live in the connection
+    /// manager, so a disconnect or reconnect retires every stale session for this profile.
+    fn prune_stale_sessions(&mut self, cx: &App) {
+        let id = self.profile.id;
+        let manager = self.connections.read(cx);
+        self.console_sessions
+            .retain(|entry| manager.has_sql_provider(id, &entry.base));
+    }
+
+    /// Returns this tab's execution session for `database`.
+    ///
+    /// Each tab caches one independent session per base provider so session state such as
+    /// temporary tables, open transactions and `SET` options never leaks between tabs. When the
+    /// base provider changes after a reconnect, a fresh session is opened lazily.
+    fn execution_provider(
+        &mut self,
+        database: Option<&str>,
+        cx: &App,
+    ) -> Option<Arc<dyn SqlProvider>> {
+        let base = self
+            .connections
+            .read(cx)
+            .sql_for_database(self.profile.id, database)?;
+        // A base provider that is no longer held by the connection manager belongs to a closed
+        // or reconnected session; drop its cached tab session before adding the new one.
+        self.prune_stale_sessions(cx);
+        if let Some(entry) = self
+            .console_sessions
+            .iter()
+            .find(|entry| Arc::ptr_eq(&entry.base, &base))
+        {
+            return Some(entry.session.clone());
+        }
+        let session = base.clone().open_session().unwrap_or_else(|| base.clone());
+        self.console_sessions.push(ConsoleSession {
+            base,
+            session: session.clone(),
+        });
+        Some(session)
     }
 
     /// Opens the session of the active database unless it is already open or opening.
@@ -1878,6 +1929,7 @@ impl SqlPanel {
                     if *id != this.profile.id {
                         return;
                     }
+                    this.prune_stale_sessions(cx);
                     match this.session_status(cx) {
                         ConnectionStatus::Ready => {
                             this.ensure_active_tables(cx);
@@ -2285,11 +2337,7 @@ impl SqlPanel {
             }
         }
         let database = self.result_tabs[index].view.database.clone();
-        let Some(provider) = self
-            .connections
-            .read(cx)
-            .sql_for_database(self.profile.id, database.as_deref())
-        else {
+        let Some(provider) = self.execution_provider(database.as_deref(), cx) else {
             self.status = RunStatus::Error("Not connected".to_string());
             self.error_seq = self.error_seq.wrapping_add(1);
             cx.notify();
@@ -3288,11 +3336,8 @@ impl SqlPanel {
             );
             return;
         }
-        let Some(sql_provider) = self
-            .connections
-            .read(cx)
-            .sql_for_database(self.profile.id, self.active_database.as_deref())
-        else {
+        let database = self.active_database.clone();
+        let Some(sql_provider) = self.execution_provider(database.as_deref(), cx) else {
             self.status = RunStatus::Error("Not connected".to_string());
             cx.notify();
             cx.emit(SqlPanelEvent::SessionChanged);
@@ -6401,6 +6446,7 @@ impl BasePanel for SqlPanel {
 
     fn on_removed(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.stop_query();
+        self.console_sessions.clear();
         self.set_all_tables_query_running(false, cx);
         self.stop_ai();
         // Only the lease goes away: the session stays open for the explorer and for any other
@@ -6602,6 +6648,8 @@ mod tests {
     use crate::state::AppServices;
     use crate::test_support::TestAiAssistant;
 
+    const BASE_SESSION_ID: u64 = 0;
+
     /// One statement executed by the fake provider.
     #[derive(Clone)]
     struct ExecutedStatement {
@@ -6611,6 +6659,7 @@ mod tests {
         resolve_edit_target: bool,
         read_only: bool,
         cancel: Option<CancellationToken>,
+        session_id: u64,
     }
 
     #[derive(Clone)]
@@ -6681,9 +6730,38 @@ mod tests {
         describe_responses: std::sync::Mutex<Vec<(String, DescribeResponse)>>,
         describe_completions: AtomicUsize,
         wait_for_cancel: AtomicBool,
+        next_session_id: AtomicUsize,
+        dropped_sessions: std::sync::Mutex<Vec<u64>>,
+        sessions_disabled: AtomicBool,
     }
 
     impl Executed {
+        fn allocate_session_id(&self) -> u64 {
+            self.next_session_id.fetch_add(1, Ordering::SeqCst) as u64 + 1
+        }
+
+        fn record_session_drop(&self, session_id: u64) {
+            self.dropped_sessions
+                .lock()
+                .expect("dropped sessions lock")
+                .push(session_id);
+        }
+
+        fn dropped_sessions(&self) -> Vec<u64> {
+            self.dropped_sessions
+                .lock()
+                .expect("dropped sessions lock")
+                .clone()
+        }
+
+        fn set_sessions_enabled(&self, enabled: bool) {
+            self.sessions_disabled.store(!enabled, Ordering::SeqCst);
+        }
+
+        fn sessions_enabled(&self) -> bool {
+            !self.sessions_disabled.load(Ordering::SeqCst)
+        }
+
         fn set_wait_for_cancel(&self, wait: bool) {
             self.wait_for_cancel.store(wait, Ordering::SeqCst);
         }
@@ -6692,7 +6770,7 @@ mod tests {
             self.wait_for_cancel.load(Ordering::SeqCst)
         }
 
-        fn record(&self, profile: &ConnectionProfile, request: &QueryRequest) {
+        fn record(&self, profile: &ConnectionProfile, session_id: u64, request: &QueryRequest) {
             self.statements
                 .lock()
                 .expect("executed lock")
@@ -6703,6 +6781,7 @@ mod tests {
                     resolve_edit_target: request.resolve_edit_target,
                     read_only: request.read_only,
                     cancel: request.cancel.clone(),
+                    session_id,
                 });
         }
 
@@ -6916,6 +6995,15 @@ mod tests {
     struct LayoutSqlProvider {
         profile: ConnectionProfile,
         executed: Arc<Executed>,
+        session_id: u64,
+    }
+
+    impl Drop for LayoutSqlProvider {
+        fn drop(&mut self) {
+            if self.session_id != BASE_SESSION_ID {
+                self.executed.record_session_drop(self.session_id);
+            }
+        }
     }
 
     #[async_trait]
@@ -6947,6 +7035,17 @@ mod tests {
 
     #[async_trait]
     impl SqlProvider for LayoutSqlProvider {
+        fn open_session(self: Arc<Self>) -> Option<Arc<dyn SqlProvider>> {
+            if !self.executed.sessions_enabled() {
+                return None;
+            }
+            Some(Arc::new(Self {
+                profile: self.profile.clone(),
+                executed: self.executed.clone(),
+                session_id: self.executed.allocate_session_id(),
+            }))
+        }
+
         async fn list_databases(&self) -> CoreResult<Vec<String>> {
             Ok(vec!["postgres".to_string(), "score_rp".to_string()])
         }
@@ -6998,7 +7097,8 @@ mod tests {
         }
 
         async fn execute(&self, request: QueryRequest) -> CoreResult<TabularResult> {
-            self.executed.record(&self.profile, &request);
+            self.executed
+                .record(&self.profile, self.session_id, &request);
             if self.executed.wait_for_cancel() {
                 if let Some(token) = &request.cancel {
                     token.cancelled().await;
@@ -7292,6 +7392,7 @@ mod tests {
             Ok(Arc::new(LayoutSqlProvider {
                 profile: profile.clone(),
                 executed: self.executed.clone(),
+                session_id: BASE_SESSION_ID,
             }))
         }
     }
@@ -13029,5 +13130,372 @@ mod tests {
             "closing the RowPreview dialog must cancel the in-flight preview query"
         );
         assert!(!vcx.update(|window, cx| window.has_active_dialog(cx)));
+    }
+
+    type PanelPairCapture = Rc<RefCell<(Option<Entity<SqlPanel>>, Option<Entity<SqlPanel>>)>>;
+
+    struct SqlPanelsHost {
+        panels: Vec<Entity<SqlPanel>>,
+    }
+
+    impl Render for SqlPanelsHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().children(self.panels.iter().cloned())
+        }
+    }
+
+    fn build_two_ready_panels(
+        cx: &mut TestAppContext,
+        executed: Arc<Executed>,
+    ) -> (Entity<SqlPanel>, Entity<SqlPanel>, &mut VisualTestContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::init(cx);
+            install_services(cx, executed);
+        });
+        let captured: PanelPairCapture = Rc::default();
+        let capture = captured.clone();
+        let (_, vcx) = cx.add_window_view(move |window, cx| {
+            let profile = layout_profile();
+            let profiles = cx.new(|_| ProfilesModel::new(vec![profile.clone()], None));
+            let connections = cx.new(|_| ConnectionManager::new(profiles.clone()));
+            let first = cx.new(|cx| {
+                SqlPanel::new(
+                    profile.clone(),
+                    profiles.clone(),
+                    connections.clone(),
+                    window,
+                    cx,
+                )
+            });
+            let second = cx.new(|cx| SqlPanel::new(profile, profiles, connections, window, cx));
+            *capture.borrow_mut() = (Some(first.clone()), Some(second.clone()));
+            let host = cx.new(|_| SqlPanelsHost {
+                panels: vec![first, second],
+            });
+            gpui_kit::component::Root::new(host, window, cx)
+        });
+        let (first, second) = {
+            let mut guard = captured.borrow_mut();
+            (guard.0.take(), guard.1.take())
+        };
+        let first = first.expect("first SQL panel");
+        let second = second.expect("second SQL panel");
+        settle(vcx, |vcx| {
+            first.read_with(vcx, |panel, cx| {
+                panel.session_status(cx) == ConnectionStatus::Ready
+            }) && second.read_with(vcx, |panel, cx| {
+                panel.session_status(cx) == ConnectionStatus::Ready
+            })
+        });
+        (first, second, vcx)
+    }
+
+    fn run_sql_statement(
+        panel: &Entity<SqlPanel>,
+        vcx: &mut VisualTestContext,
+        executed: &Executed,
+        sql: &str,
+    ) -> ExecutedStatement {
+        let before = executed.statements().len();
+        vcx.update(|window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.run_sql(sql.to_string(), window, cx);
+            });
+        });
+        settle(vcx, |vcx| {
+            executed.statements().len() > before
+                && panel.read_with(vcx, |panel, _| panel.running.is_none())
+        });
+        executed
+            .statements()
+            .last()
+            .expect("a statement was recorded")
+            .clone()
+    }
+
+    #[gpui_kit::test]
+    fn tabs_on_the_same_connection_reuse_their_own_execution_sessions(cx: &mut TestAppContext) {
+        let executed = Arc::new(Executed::default());
+        let (first, second, vcx) = build_two_ready_panels(cx, executed.clone());
+
+        let first_query = run_sql_statement(&first, vcx, &executed, "SELECT 1");
+        assert_ne!(first_query.session_id, BASE_SESSION_ID);
+        let first_again = run_sql_statement(&first, vcx, &executed, "SELECT 2");
+        assert_eq!(
+            first_query.session_id, first_again.session_id,
+            "one tab must reuse its own session across queries"
+        );
+
+        let second_query = run_sql_statement(&second, vcx, &executed, "SELECT 3");
+        assert_ne!(second_query.session_id, BASE_SESSION_ID);
+        assert_ne!(
+            second_query.session_id, first_query.session_id,
+            "two tabs on the same profile and database must use different sessions"
+        );
+        let first_after_second = run_sql_statement(&first, vcx, &executed, "SELECT 4");
+        assert_eq!(first_after_second.session_id, first_query.session_id);
+    }
+
+    #[gpui_kit::test]
+    fn closing_one_tab_drops_only_its_session(cx: &mut TestAppContext) {
+        let executed = Arc::new(Executed::default());
+        let (first, second, vcx) = build_two_ready_panels(cx, executed.clone());
+        let first_session = run_sql_statement(&first, vcx, &executed, "SELECT 1").session_id;
+        let second_session = run_sql_statement(&second, vcx, &executed, "SELECT 2").session_id;
+        assert_ne!(first_session, second_session);
+
+        vcx.update(|window, cx| {
+            first.update(cx, |panel, cx| panel.on_removed(window, cx));
+        });
+        settle(vcx, |_| {
+            executed.dropped_sessions().contains(&first_session)
+        });
+        assert!(
+            !executed.dropped_sessions().contains(&second_session),
+            "closing one tab must leave the other tab's session alive"
+        );
+        let after_close = run_sql_statement(&second, vcx, &executed, "SELECT 3");
+        assert_eq!(after_close.session_id, second_session);
+    }
+
+    #[gpui_kit::test]
+    fn reconnecting_opens_a_fresh_tab_session(cx: &mut TestAppContext) {
+        let executed = Arc::new(Executed::default());
+        let (panel, vcx) = ready_panel(cx, executed.clone());
+        let id = panel.read_with(vcx, |panel, _| panel.profile.id);
+        let connections = panel.read_with(vcx, |panel, _| panel.connections.clone());
+
+        let before = run_sql_statement(&panel, vcx, &executed, "SELECT 1").session_id;
+        assert_ne!(before, BASE_SESSION_ID);
+
+        connections.update(vcx, |manager, cx| manager.disconnect(id, cx));
+        settle(vcx, |vcx| {
+            connections.read_with(vcx, |manager, _| {
+                manager.status(id) == ConnectionStatus::Idle
+            })
+        });
+        connections.update(vcx, |manager, cx| manager.ensure_connected(id, cx));
+        settle(vcx, |vcx| {
+            panel.read_with(vcx, |panel, cx| {
+                panel.session_status(cx) == ConnectionStatus::Ready
+            })
+        });
+
+        let after = run_sql_statement(&panel, vcx, &executed, "SELECT 2").session_id;
+        assert_ne!(
+            after, before,
+            "reconnecting must open a fresh execution session"
+        );
+        assert_ne!(after, BASE_SESSION_ID);
+        settle(vcx, |_| executed.dropped_sessions().contains(&before));
+        assert!(
+            executed.dropped_sessions().contains(&before),
+            "the old execution session must be dropped after reconnect"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn reconnecting_drops_stale_sessions_from_both_tabs(cx: &mut TestAppContext) {
+        let executed = Arc::new(Executed::default());
+        let (first, second, vcx) = build_two_ready_panels(cx, executed.clone());
+        let id = first.read_with(vcx, |panel, _| panel.profile.id);
+        let connections = first.read_with(vcx, |panel, _| panel.connections.clone());
+
+        let first_before = run_sql_statement(&first, vcx, &executed, "SELECT 1").session_id;
+        let second_before = run_sql_statement(&second, vcx, &executed, "SELECT 2").session_id;
+        assert_ne!(first_before, BASE_SESSION_ID);
+        assert_ne!(second_before, BASE_SESSION_ID);
+        assert_ne!(first_before, second_before);
+
+        connections.update(vcx, |manager, cx| manager.disconnect(id, cx));
+        settle(vcx, |vcx| {
+            connections.read_with(vcx, |manager, _| {
+                manager.status(id) == ConnectionStatus::Idle
+            })
+        });
+        connections.update(vcx, |manager, cx| manager.ensure_connected(id, cx));
+        settle(vcx, |vcx| {
+            first.read_with(vcx, |panel, cx| {
+                panel.session_status(cx) == ConnectionStatus::Ready
+            }) && second.read_with(vcx, |panel, cx| {
+                panel.session_status(cx) == ConnectionStatus::Ready
+            })
+        });
+
+        let first_after = run_sql_statement(&first, vcx, &executed, "SELECT 3").session_id;
+        let second_after = run_sql_statement(&second, vcx, &executed, "SELECT 4").session_id;
+        assert_ne!(first_after, first_before);
+        assert_ne!(second_after, second_before);
+        settle(vcx, |_| {
+            let dropped = executed.dropped_sessions();
+            dropped.contains(&first_before) && dropped.contains(&second_before)
+        });
+        let dropped = executed.dropped_sessions();
+        assert!(
+            dropped.contains(&first_before) && dropped.contains(&second_before),
+            "reconnecting must prune and drop the old session of every tab"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn reconnecting_prunes_stale_none_fallback_sessions(cx: &mut TestAppContext) {
+        let executed = Arc::new(Executed::default());
+        executed.set_sessions_enabled(false);
+        let (panel, vcx) = ready_panel(cx, executed.clone());
+        let id = panel.read_with(vcx, |panel, _| panel.profile.id);
+        let connections = panel.read_with(vcx, |panel, _| panel.connections.clone());
+
+        let before = run_sql_statement(&panel, vcx, &executed, "SELECT 1").session_id;
+        assert_eq!(before, BASE_SESSION_ID);
+        assert_eq!(
+            panel.read_with(vcx, |panel, _| panel.console_sessions.len()),
+            1
+        );
+
+        connections.update(vcx, |manager, cx| manager.disconnect(id, cx));
+        settle(vcx, |vcx| {
+            connections.read_with(vcx, |manager, _| {
+                manager.status(id) == ConnectionStatus::Idle
+            })
+        });
+        connections.update(vcx, |manager, cx| manager.ensure_connected(id, cx));
+        settle(vcx, |vcx| {
+            panel.read_with(vcx, |panel, cx| {
+                panel.session_status(cx) == ConnectionStatus::Ready
+            })
+        });
+
+        let after = run_sql_statement(&panel, vcx, &executed, "SELECT 2").session_id;
+        assert_eq!(after, BASE_SESSION_ID);
+        assert_eq!(
+            panel.read_with(vcx, |panel, _| panel.console_sessions.len()),
+            1,
+            "the stale fallback session must be pruned when its base provider is replaced"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn switching_database_away_and_back_reuses_each_databases_tab_session(cx: &mut TestAppContext) {
+        let executed = Arc::new(Executed::default());
+        let (panel, vcx) = ready_panel(cx, executed.clone());
+
+        let primary_before = run_sql_statement(&panel, vcx, &executed, "SELECT 1").session_id;
+        assert_ne!(primary_before, BASE_SESSION_ID);
+
+        panel.update(vcx, |panel, cx| {
+            panel.set_active_database(Some("score_rp".to_string()), cx);
+        });
+        settle(vcx, |vcx| {
+            panel.read_with(vcx, |panel, cx| {
+                panel.active_database() == Some("score_rp")
+                    && panel.session_status(cx) == ConnectionStatus::Ready
+            })
+        });
+        let score_before = run_sql_statement(&panel, vcx, &executed, "SELECT 2").session_id;
+        assert_ne!(score_before, BASE_SESSION_ID);
+        assert_ne!(score_before, primary_before);
+
+        panel.update(vcx, |panel, cx| panel.set_active_database(None, cx));
+        settle(vcx, |vcx| {
+            panel.read_with(vcx, |panel, cx| {
+                panel.active_database().is_none()
+                    && panel.session_status(cx) == ConnectionStatus::Ready
+            })
+        });
+        let primary_again = run_sql_statement(&panel, vcx, &executed, "SELECT 3").session_id;
+        assert_eq!(
+            primary_again, primary_before,
+            "the primary database's session must be reused"
+        );
+
+        panel.update(vcx, |panel, cx| {
+            panel.set_active_database(Some("score_rp".to_string()), cx);
+        });
+        settle(vcx, |vcx| {
+            panel.read_with(vcx, |panel, cx| {
+                panel.active_database() == Some("score_rp")
+                    && panel.session_status(cx) == ConnectionStatus::Ready
+            })
+        });
+        let score_again = run_sql_statement(&panel, vcx, &executed, "SELECT 4").session_id;
+        assert_eq!(
+            score_again, score_before,
+            "the secondary database's session must be reused"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn fk_preview_uses_base_provider_while_fk_navigation_uses_tab_session(cx: &mut TestAppContext) {
+        let executed = Arc::new(Executed::default());
+        executed.set_query_result(fk_order_result());
+        let (panel, vcx) = ready_panel(cx, executed.clone());
+        let base_sql = "SELECT * FROM \"dbo\".\"OBOP_ORDER\"";
+        vcx.update(|window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.run_sql(base_sql.to_string(), window, cx);
+            });
+        });
+        settle(vcx, |vcx| {
+            panel.read_with(vcx, |panel, cx| {
+                panel.running.is_none()
+                    && panel.result_tabs.len() == 1
+                    && panel.table.fk_links(cx).len() == 1
+                    && executed.statements().len() == 1
+            })
+        });
+        let tab_session = executed.statements()[0].session_id;
+        assert_ne!(tab_session, BASE_SESSION_ID);
+
+        executed.set_query_result(TabularResult::new(
+            vec![ColumnMeta::new("ID"), ColumnMeta::new("NAME")],
+            vec![vec![CellValue::Int(7), CellValue::text("Org Seven")]],
+        ));
+        vcx.update(|window, cx| {
+            panel.update(cx, |panel, cx| {
+                let tab_id = panel.active_result_tab_id.expect("active tab");
+                panel.handle_fk_action(tab_id, FkAction::Preview, 0, 0, window, cx);
+            });
+        });
+        settle(vcx, |_| executed.statements().len() == 2);
+        let preview = executed.statements()[1].clone();
+        assert_eq!(
+            preview.session_id, BASE_SESSION_ID,
+            "FK row preview must run on the shared base provider"
+        );
+
+        vcx.update(|window, cx| {
+            panel.update(cx, |panel, cx| {
+                let tab_id = panel.active_result_tab_id.expect("active tab");
+                panel.handle_fk_action(tab_id, FkAction::GoTo, 0, 0, window, cx);
+            });
+        });
+        settle(vcx, |vcx| {
+            executed.statements().len() == 3
+                && panel.read_with(vcx, |panel, _| panel.running.is_none())
+        });
+        assert_eq!(
+            executed.statements()[2].session_id,
+            tab_session,
+            "FK navigation must run on the tab's session"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn missing_open_session_falls_back_to_the_base_provider(cx: &mut TestAppContext) {
+        let executed = Arc::new(Executed::default());
+        executed.set_sessions_enabled(false);
+        let (panel, vcx) = ready_panel(cx, executed.clone());
+
+        let statement = run_sql_statement(&panel, vcx, &executed, "SELECT 1");
+        assert_eq!(statement.session_id, BASE_SESSION_ID);
+        assert_eq!(
+            panel.read_with(vcx, |panel, _| panel.result_tabs.len()),
+            1,
+            "fallback queries must still produce normal results"
+        );
+        let again = run_sql_statement(&panel, vcx, &executed, "SELECT 2");
+        assert_eq!(again.session_id, BASE_SESSION_ID);
     }
 }

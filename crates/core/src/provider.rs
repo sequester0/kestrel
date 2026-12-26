@@ -544,6 +544,13 @@ pub trait SqlProvider: Send + Sync + 'static {
     /// Lists databases/catalogs visible to the connection.
     async fn list_databases(&self) -> CoreResult<Vec<String>>;
 
+    /// Opens an independent execution session that shares this provider's catalog connection.
+    ///
+    /// Performs no I/O. `None` means the provider has no per-session execution state.
+    fn open_session(self: Arc<Self>) -> Option<Arc<dyn SqlProvider>> {
+        None
+    }
+
     /// Lists tables/views, optionally limited to one schema.
     async fn list_tables(&self, schema: Option<&str>) -> CoreResult<Vec<TableRef>>;
 
@@ -1314,6 +1321,17 @@ mod tests {
         assert!(provider.clone().as_queue().is_none());
         assert!(provider.clone().as_cicd().is_none());
         assert!(provider.as_document().is_none());
+    }
+
+    #[test]
+    fn sql_provider_default_open_session_returns_none() {
+        let provider = Arc::new(MockProvider {
+            id: Uuid::new_v4(),
+            kind: ServiceKind::Postgres,
+            read_only: false,
+        });
+        let sql = provider.as_sql().expect("sql capability");
+        assert!(sql.open_session().is_none());
     }
 
     #[test]

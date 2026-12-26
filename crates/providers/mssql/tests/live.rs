@@ -789,3 +789,187 @@ async fn explain_multi_statement_script_leaves_table_intact() {
         .execute(QueryRequest::new(format!("DROP TABLE dbo.{table}")))
         .await;
 }
+
+#[tokio::test]
+#[ignore = "requires KESTREL_MSSQL_URL"]
+async fn sessions_isolate_set_temp_tables_and_open_transactions() {
+    let Some(provider) = connect(false).await else {
+        eprintln!("skipping: KESTREL_MSSQL_URL is not set");
+        return;
+    };
+    let provider = Arc::new(provider);
+    let session_a = provider
+        .clone()
+        .open_session()
+        .expect("mssql exposes per-tab sessions");
+    let session_b = provider
+        .clone()
+        .open_session()
+        .expect("mssql exposes per-tab sessions");
+
+    session_a
+        .execute(QueryRequest::new("SET NOCOUNT ON"))
+        .await
+        .expect("enable NOCOUNT on session a");
+    session_b
+        .execute(QueryRequest::new("SET NOCOUNT OFF"))
+        .await
+        .expect("disable NOCOUNT on session b");
+    let a_flag = session_a
+        .execute(QueryRequest::new("SELECT (@@OPTIONS & 512) AS flag"))
+        .await
+        .expect("read @@OPTIONS on session a");
+    let b_flag = session_b
+        .execute(QueryRequest::new("SELECT (@@OPTIONS & 512) AS flag"))
+        .await
+        .expect("read @@OPTIONS on session b");
+    assert_eq!(a_flag.rows[0][0], CellValue::Int(512));
+    assert_eq!(b_flag.rows[0][0], CellValue::Int(0));
+
+    session_a
+        .execute(QueryRequest::new(
+            "CREATE TABLE #kestrel_session_only (id int)",
+        ))
+        .await
+        .expect("create temp table on session a");
+    session_a
+        .execute(QueryRequest::new(
+            "INSERT INTO #kestrel_session_only VALUES (1)",
+        ))
+        .await
+        .expect("insert into temp table on session a");
+    let b_oid = session_b
+        .execute(QueryRequest::new(
+            "SELECT OBJECT_ID('tempdb..#kestrel_session_only') AS oid",
+        ))
+        .await
+        .expect("look up temp table on session b");
+    assert_eq!(
+        b_oid.rows[0][0],
+        CellValue::Null,
+        "session a's temp table must not be visible to session b"
+    );
+
+    session_b
+        .execute(QueryRequest::new(
+            "CREATE TABLE #kestrel_session_only (id int)",
+        ))
+        .await
+        .expect("create same-named temp table on session b");
+    session_b
+        .execute(QueryRequest::new(
+            "INSERT INTO #kestrel_session_only VALUES (99)",
+        ))
+        .await
+        .expect("insert into temp table on session b");
+
+    session_a
+        .execute(QueryRequest::new("BEGIN TRAN"))
+        .await
+        .expect("begin transaction on session a");
+    session_a
+        .execute(QueryRequest::new(
+            "INSERT INTO #kestrel_session_only VALUES (2)",
+        ))
+        .await
+        .expect("insert inside session a transaction");
+
+    let a_trancount = session_a
+        .execute(QueryRequest::new("SELECT @@TRANCOUNT AS n"))
+        .await
+        .expect("read @@TRANCOUNT on session a");
+    let b_trancount = session_b
+        .execute(QueryRequest::new("SELECT @@TRANCOUNT AS n"))
+        .await
+        .expect("read @@TRANCOUNT on session b");
+    assert_eq!(a_trancount.rows[0][0], CellValue::Int(1));
+    assert_eq!(b_trancount.rows[0][0], CellValue::Int(0));
+
+    let a_count = session_a
+        .execute(QueryRequest::new(
+            "SELECT COUNT(*) AS n FROM #kestrel_session_only",
+        ))
+        .await
+        .expect("count on session a");
+    let b_count = session_b
+        .execute(QueryRequest::new(
+            "SELECT COUNT(*) AS n FROM #kestrel_session_only",
+        ))
+        .await
+        .expect("count on session b");
+    assert_eq!(a_count.rows[0][0], CellValue::Int(2));
+    assert_eq!(b_count.rows[0][0], CellValue::Int(1));
+
+    session_a
+        .execute(QueryRequest::new("ROLLBACK TRAN"))
+        .await
+        .expect("rollback transaction on session a");
+    let a_after = session_a
+        .execute(QueryRequest::new(
+            "SELECT COUNT(*) AS n FROM #kestrel_session_only",
+        ))
+        .await
+        .expect("count after rollback on session a");
+    assert_eq!(a_after.rows[0][0], CellValue::Int(1));
+
+    let _ = session_a
+        .execute(QueryRequest::new("DROP TABLE #kestrel_session_only"))
+        .await;
+    let _ = session_b
+        .execute(QueryRequest::new("DROP TABLE #kestrel_session_only"))
+        .await;
+    drop(session_a);
+    drop(session_b);
+    provider.disconnect().await.expect("disconnect");
+}
+
+#[tokio::test]
+#[ignore = "requires KESTREL_MSSQL_URL"]
+async fn disconnect_closes_all_sessions() {
+    let Some(provider) = connect(false).await else {
+        eprintln!("skipping: KESTREL_MSSQL_URL is not set");
+        return;
+    };
+    let provider = Arc::new(provider);
+    let session_a = provider
+        .clone()
+        .open_session()
+        .expect("mssql exposes per-tab sessions");
+    let session_b = provider
+        .clone()
+        .open_session()
+        .expect("mssql exposes per-tab sessions");
+    session_a
+        .execute(QueryRequest::new("SELECT 1"))
+        .await
+        .expect("query on session a");
+    session_b
+        .execute(QueryRequest::new("SELECT 1"))
+        .await
+        .expect("query on session b");
+
+    provider.disconnect().await.expect("disconnect");
+
+    for session in [&session_a, &session_b] {
+        assert!(matches!(
+            session.execute(QueryRequest::new("SELECT 1")).await,
+            Err(CoreError::Connection(_))
+        ));
+    }
+    assert!(matches!(
+        provider.execute(QueryRequest::new("SELECT 1")).await,
+        Err(CoreError::Connection(_))
+    ));
+    assert!(matches!(
+        provider.test_connection().await,
+        Err(CoreError::Connection(_))
+    ));
+    let late = provider
+        .clone()
+        .open_session()
+        .expect("opening a session stays lazy");
+    assert!(matches!(
+        late.execute(QueryRequest::new("SELECT 1")).await,
+        Err(CoreError::Connection(_))
+    ));
+}
