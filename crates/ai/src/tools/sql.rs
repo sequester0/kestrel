@@ -190,6 +190,15 @@ pub(crate) async fn list_tables(
     })
 }
 
+/// `schema.name`, or just `name` for engines without schemas such as MySQL.
+fn qualified_name(schema: &str, name: &str) -> String {
+    if schema.is_empty() {
+        name.to_string()
+    } else {
+        format!("{schema}.{name}")
+    }
+}
+
 fn escape_like_literal(term: &str, dialect: Dialect) -> String {
     let mut escaped = String::new();
     for ch in term.to_lowercase().chars() {
@@ -199,6 +208,8 @@ fn escape_like_literal(term: &str, dialect: Dialect) -> String {
             '_' => escaped.push_str("!_"),
             '[' if dialect == Dialect::TSql => escaped.push_str("!["),
             '\'' => escaped.push_str("''"),
+            // Whether a backslash escapes depends on the SQL mode, so match any character instead.
+            '\\' if dialect == Dialect::MySql => escaped.push('_'),
             other => escaped.push(other),
         }
     }
@@ -211,7 +222,7 @@ fn column_search_sql(dialect: Dialect, terms: &[String]) -> String {
         .map(|term| {
             let literal = escape_like_literal(term, dialect);
             match dialect {
-                Dialect::Postgres => format!(
+                Dialect::Postgres | Dialect::MySql => format!(
                     "(lower(table_name) LIKE '%{literal}%' ESCAPE '!' OR \
                      lower(column_name) LIKE '%{literal}%' ESCAPE '!')"
                 ),
@@ -230,6 +241,13 @@ fn column_search_sql(dialect: Dialect, terms: &[String]) -> String {
              WHERE lower(table_schema) NOT IN ('pg_catalog', 'information_schema', 'sys') \
              AND ({conditions}) \
              ORDER BY table_schema, table_name, ordinal_position LIMIT 200"
+        ),
+        Dialect::MySql => format!(
+            "SELECT '' AS table_schema, table_name, column_name, data_type \
+             FROM information_schema.columns \
+             WHERE table_schema = DATABASE() \
+             AND ({conditions}) \
+             ORDER BY table_name, ordinal_position LIMIT 200"
         ),
         Dialect::TSql => format!(
             "SELECT TOP (200) TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, DATA_TYPE \
@@ -292,9 +310,8 @@ pub(crate) async fn search_schema(
             .any(|term| name_lower.contains(term) || full_lower.contains(term))
         {
             matching_tables.push(format!(
-                "{}.{} ({})",
-                table.schema.as_deref().unwrap_or(""),
-                table.name,
+                "{} ({})",
+                qualified_name(table.schema.as_deref().unwrap_or(""), &table.name),
                 table.kind
             ));
         }
@@ -345,7 +362,8 @@ pub(crate) async fn search_schema(
                     .map(cell_to_string)
                     .unwrap_or_else(|| "?".to_string());
                 lines.push(format!(
-                    "{table_schema}.{table_name}.{column_name} {data_type}"
+                    "{}.{column_name} {data_type}",
+                    qualified_name(&table_schema, &table_name)
                 ));
             }
             if !lines.is_empty() {
@@ -622,6 +640,13 @@ fn safe_activity_sql(dialect: Dialect) -> &'static str {
              WHERE r.session_id <> @@SPID \
              ORDER BY r.start_time"
         }
+        Dialect::MySql => {
+            "SELECT id AS session_id, command AS status, state, time AS query_age \
+             FROM information_schema.processlist \
+             WHERE id <> CONNECTION_ID() AND command NOT IN ('Sleep', 'Daemon') \
+             ORDER BY time DESC \
+             LIMIT 50"
+        }
     }
 }
 
@@ -648,6 +673,14 @@ fn activity_sql(dialect: Dialect, include_query_text: bool) -> &'static str {
              OUTER APPLY sys.dm_exec_sql_text(r.sql_handle) AS t \
              WHERE r.session_id <> @@SPID \
              ORDER BY r.start_time"
+        }
+        Dialect::MySql => {
+            "SELECT id AS session_id, user AS login_name, db AS database_name, \
+             command AS status, state, time AS query_age, LEFT(info, 300) AS query_text \
+             FROM information_schema.processlist \
+             WHERE id <> CONNECTION_ID() AND command NOT IN ('Sleep', 'Daemon') \
+             ORDER BY time DESC \
+             LIMIT 50"
         }
     }
 }
@@ -848,7 +881,7 @@ mod tests {
     #[test]
     fn column_search_sql_is_read_only_and_escapes_like_wildcards() {
         let terms = vec!["Player_Name%!".to_string(), "a[b]".to_string()];
-        for dialect in [Dialect::Postgres, Dialect::TSql] {
+        for dialect in [Dialect::Postgres, Dialect::TSql, Dialect::MySql] {
             let sql = column_search_sql(dialect, &terms);
             ensure_read_only_dialect(&sql, dialect)
                 .unwrap_or_else(|err| panic!("{dialect:?} search SQL rejected: {err}\n{sql}"));
@@ -874,5 +907,24 @@ mod tests {
         assert!(tsql.contains("DATA_TYPE"), "{tsql}");
         assert!(tsql.contains("N'%"), "{tsql}");
         assert!(tsql.contains("a![b]"), "{tsql}");
+
+        let hostile = ["\\' OR 1=1 -- ".to_string()];
+        let mysql = column_search_sql(Dialect::MySql, &hostile);
+        ensure_read_only_dialect(&mysql, Dialect::MySql).unwrap();
+        assert!(!mysql.contains('\\'), "{mysql}");
+        assert!(mysql.contains("'%_'' or 1=1 -- %'"), "{mysql}");
+    }
+
+    #[test]
+    fn mysql_activity_is_read_only_and_hides_users_and_query_text() {
+        for include_query_text in [false, true] {
+            ensure_read_only_dialect(
+                activity_sql(Dialect::MySql, include_query_text),
+                Dialect::MySql,
+            )
+            .unwrap();
+        }
+        let safe = safe_activity_sql(Dialect::MySql);
+        assert!(!safe.contains("info,") && !safe.contains("user"), "{safe}");
     }
 }

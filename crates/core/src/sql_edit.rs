@@ -8,9 +8,10 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::error::{CoreError, CoreResult};
+use crate::mysql_lex::{MySqlSpanKind, scan_mysql_span};
 use crate::provider::CellValue;
 use crate::sql_guard::{Dialect, ensure_read_only_dialect};
-use crate::sql_util::{quote_ident, quote_tsql_ident};
+use crate::sql_util::{quote_ident, quote_mysql_ident, quote_tsql_ident};
 
 /// Coarse value classification used to choose safe SQL rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,7 +196,42 @@ fn tokenize_gate_sql(sql: &str, dialect: Dialect) -> Result<Vec<SpannedToken>, S
             continue;
         }
 
-        if current == '-' && chars.get(index + 1) == Some(&'-') {
+        if dialect == Dialect::MySql
+            && let Some(span) = scan_mysql_span(sql.as_bytes(), offsets[index])
+        {
+            let start = offsets[index];
+            if span.kind == MySqlSpanKind::ExecutableComment {
+                return Err("executable comments are not supported".to_string());
+            }
+            if !span.closed {
+                return Err(match span.kind {
+                    MySqlSpanKind::String => "unterminated string literal".to_string(),
+                    MySqlSpanKind::QuotedIdent => "unterminated quoted identifier".to_string(),
+                    _ => "unterminated block comment".to_string(),
+                });
+            }
+            if span.ambiguous {
+                return Err("backslash-escaped quotes are not supported".to_string());
+            }
+            let token = match span.kind {
+                MySqlSpanKind::String => Some(Token::Literal),
+                MySqlSpanKind::QuotedIdent => Some(Token::QuotedIdent(
+                    sql[start + 1..span.end - 1].replace("``", "`"),
+                )),
+                _ => None,
+            };
+            if let Some(token) = token {
+                tokens.push(SpannedToken {
+                    token,
+                    span: start..span.end,
+                });
+            }
+            index = offsets.partition_point(|offset| *offset < span.end);
+            continue;
+        }
+
+        // MySQL comments were handled above; a remaining `--` is two minus signs.
+        if dialect != Dialect::MySql && current == '-' && chars.get(index + 1) == Some(&'-') {
             index += 2;
             while index < chars.len() && chars[index] != '\n' && chars[index] != '\r' {
                 index += 1;
@@ -865,7 +901,7 @@ pub fn key_predicate(
                         "'false'".to_string()
                     }
                 }
-                Dialect::TSql => {
+                Dialect::TSql | Dialect::MySql => {
                     if *value {
                         "1".to_string()
                     } else {
@@ -895,6 +931,7 @@ pub fn key_predicate(
                             literal
                         }
                     }
+                    Dialect::MySql => mysql_literal(text),
                 }
             }
             CellValue::Null => return Err("NULL key values are not supported".to_string()),
@@ -1166,6 +1203,9 @@ pub fn build_update(target: &EditTarget, row: &RowEdit) -> CoreResult<UpdateStat
             }
             _ => vec![target.schema.clone(), target.table.clone()],
         },
+        // A MySQL schema is the database itself; without one the current database applies.
+        Dialect::MySql if target.schema.is_empty() => vec![target.table.clone()],
+        Dialect::MySql => vec![target.schema.clone(), target.table.clone()],
     };
 
     Ok(UpdateStatement {
@@ -1189,12 +1229,14 @@ impl Renderer<'_> {
                 CellValue::Text(text) | CellValue::Other(text) => match dialect {
                     Dialect::Postgres => pg_literal(text),
                     Dialect::TSql => tsql_literal(text),
+                    Dialect::MySql => mysql_literal(text),
                 },
                 other => {
                     let text = other.to_string();
                     match dialect {
                         Dialect::Postgres => pg_literal(&text),
                         Dialect::TSql => tsql_literal(&text),
+                        Dialect::MySql => mysql_literal(&text),
                     }
                 }
             },
@@ -1204,6 +1246,7 @@ impl Renderer<'_> {
                 match dialect {
                     Dialect::Postgres => format!("${index}"),
                     Dialect::TSql => format!("@P{index}"),
+                    Dialect::MySql => "?".to_string(),
                 }
             }
         }
@@ -1241,6 +1284,11 @@ pub(crate) fn pg_literal(value: &str) -> String {
     } else {
         format!("'{escaped}'")
     }
+}
+
+/// Renders a MySQL string literal, assuming the default backslash-escaping SQL mode.
+fn mysql_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
 }
 
 fn tsql_literal(value: &str) -> String {
@@ -1351,6 +1399,7 @@ fn quote_identifier(dialect: Dialect, identifier: &str) -> String {
     match dialect {
         Dialect::Postgres => quote_ident(identifier),
         Dialect::TSql => quote_tsql_ident(identifier),
+        Dialect::MySql => quote_mysql_ident(identifier),
     }
 }
 
@@ -2318,5 +2367,64 @@ mod tests {
                 "expected rejection for {value:?}"
             );
         }
+    }
+
+    #[test]
+    fn mysql_single_table_queries_use_backticks_and_string_double_quotes() {
+        let parsed = single_table_select(
+            "SELECT * FROM `shop`.`or``der` -- all\nWHERE `a` = \"x\" # done\nLIMIT 5, 10",
+            Dialect::MySql,
+        )
+        .unwrap();
+        assert_eq!(parsed.schema.as_deref(), Some("shop"));
+        assert_eq!(parsed.table, "or`der");
+
+        // Table names are case-sensitive on most servers, so they are not folded.
+        let bare = single_table_select("SELECT a--1 FROM Users", Dialect::MySql).unwrap();
+        assert_eq!(bare.table, "Users");
+
+        for sql in [
+            "SELECT * FROM \"users\"",
+            "SELECT * FROM users /*! WHERE 1 */",
+            r"SELECT * FROM users WHERE a = 'x\'y'",
+            "SELECT * FROM `users",
+        ] {
+            assert!(single_table_select(sql, Dialect::MySql).is_err(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn mysql_filters_are_composed_and_stay_read_only() {
+        let sql = compose_filter(
+            "SELECT * FROM `müşteri` WHERE id > 1 LIMIT 10",
+            "name LIKE 'a%' # note",
+            Dialect::MySql,
+        )
+        .unwrap();
+        assert_eq!(
+            sql,
+            "SELECT * FROM `müşteri` WHERE (\nid > 1\n) AND (\nname LIKE 'a%' # note\n) LIMIT 10"
+        );
+        for filter in ["1; DELETE FROM t", "1 /*! OR 1 */", "'open"] {
+            assert!(
+                compose_filter("SELECT * FROM t", filter, Dialect::MySql).is_err(),
+                "{filter}"
+            );
+        }
+    }
+
+    #[test]
+    fn mysql_key_predicates_and_literals_are_quoted() {
+        let text = CellValue::text("it's");
+        let flag = CellValue::Bool(true);
+        assert_eq!(
+            key_predicate(
+                &[("co`de", "varchar(5)", &text), ("on", "tinyint(1)", &flag)],
+                Dialect::MySql
+            )
+            .unwrap(),
+            "`co``de` = 'it''s' AND `on` = 1"
+        );
+        assert_eq!(mysql_literal(r"a\'b"), r"'a\\''b'");
     }
 }

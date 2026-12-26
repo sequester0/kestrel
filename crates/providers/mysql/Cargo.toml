@@ -1,0 +1,21 @@
+[package]
+name = "kestrel-provider-mysql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kestrel-core.workspace = true
+tokio = { workspace = true, features = ["net", "rt", "time", "sync", "macros"] }
+async-trait.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+
+# rustls with the ring backend only. Never enable native-tls or aws-lc here;
+# `scripts/check-tls-deps.sh` enforces that.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+mysql_async = { version = "0.37.1", default-features = false, features = ["default-rustls-ring"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

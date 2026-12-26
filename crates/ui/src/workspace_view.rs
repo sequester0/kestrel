@@ -202,7 +202,10 @@ async fn wait_until(work: impl Future<Output = ()>, deadline: gpui_kit::Task<()>
 
 /// Whether a service kind is served by the SQL console rather than the generic summary panel.
 pub fn is_sql_kind(kind: ServiceKind) -> bool {
-    matches!(kind, ServiceKind::Postgres | ServiceKind::Mssql)
+    matches!(
+        kind,
+        ServiceKind::Postgres | ServiceKind::Mssql | ServiceKind::MySql
+    )
 }
 
 /// Which panel flavor serves one service kind when its provider is registered.
@@ -233,7 +236,7 @@ pub(crate) fn panel_flavor_for(kind: ServiceKind, provider_registered: bool) -> 
         return PanelFlavor::Generic;
     }
     match kind {
-        ServiceKind::Postgres | ServiceKind::Mssql => PanelFlavor::Sql,
+        ServiceKind::Postgres | ServiceKind::Mssql | ServiceKind::MySql => PanelFlavor::Sql,
         ServiceKind::Redis => PanelFlavor::Kv,
         ServiceKind::RabbitMq => PanelFlavor::Queue,
         ServiceKind::Minio => PanelFlavor::Bucket,
@@ -1403,9 +1406,10 @@ impl WorkspaceView {
             ("Completions", "Ctrl+Space"),
             ("Toggle theme", "Ctrl+Shift+T"),
         ];
-        const BRAND_STRIP: [ServiceKind; 8] = [
+        const BRAND_STRIP: [ServiceKind; 9] = [
             ServiceKind::Postgres,
             ServiceKind::Mssql,
+            ServiceKind::MySql,
             ServiceKind::MongoDb,
             ServiceKind::Redis,
             ServiceKind::RabbitMq,
@@ -5458,6 +5462,7 @@ mod tests {
     fn only_sql_server_kinds_use_the_sql_panel() {
         assert!(is_sql_kind(ServiceKind::Postgres));
         assert!(is_sql_kind(ServiceKind::Mssql));
+        assert!(is_sql_kind(ServiceKind::MySql));
         assert!(!is_sql_kind(ServiceKind::Kubernetes));
         assert!(!is_sql_kind(ServiceKind::Redis));
         assert!(!is_sql_kind(ServiceKind::RabbitMq));
@@ -5473,6 +5478,7 @@ mod tests {
             PanelFlavor::Sql
         );
         assert_eq!(panel_flavor_for(ServiceKind::Mssql, true), PanelFlavor::Sql);
+        assert_eq!(panel_flavor_for(ServiceKind::MySql, true), PanelFlavor::Sql);
         assert_eq!(panel_flavor_for(ServiceKind::Redis, true), PanelFlavor::Kv);
         assert_eq!(
             panel_flavor_for(ServiceKind::RabbitMq, true),

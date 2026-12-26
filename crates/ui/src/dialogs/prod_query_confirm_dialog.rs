@@ -15,6 +15,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use kestrel_core::mysql_lex::{MySqlSpanKind, scan_mysql_span};
 use kestrel_core::{Dialect, Environment};
 
 use crate::env_style;
@@ -100,7 +101,41 @@ pub fn detect_high_risk_warning(sql: &str, dialect: Dialect) -> Option<&'static 
     has_unfiltered_write.then_some(MISSING_WHERE_WARNING)
 }
 
+/// MySQL counterpart of [`tokenize_statements`]. The body of an executable comment is code.
+fn tokenize_mysql_statements(sql: &str) -> Vec<Vec<String>> {
+    let mut statements = Vec::new();
+    let mut current = String::new();
+    let mut index = 0;
+    while let Some(character) = sql[index..].chars().next() {
+        match scan_mysql_span(sql.as_bytes(), index) {
+            Some(span) if span.kind == MySqlSpanKind::ExecutableComment => {
+                current.push(' ');
+                index += "/*!".len();
+            }
+            Some(span) => {
+                current.push(' ');
+                index = span.end;
+            }
+            None => {
+                if character == ';' {
+                    push_statement(&mut statements, &current);
+                    current.clear();
+                } else {
+                    current.push(character);
+                }
+                index += character.len_utf8();
+            }
+        }
+    }
+    push_statement(&mut statements, &current);
+    statements
+}
+
 fn tokenize_statements(sql: &str, dialect: Dialect) -> Vec<Vec<String>> {
+    if dialect == Dialect::MySql {
+        return tokenize_mysql_statements(sql);
+    }
+
     let chars: Vec<char> = sql.chars().collect();
     let mut statements = Vec::new();
     let mut current = String::new();
@@ -697,6 +732,17 @@ mod tests {
             detect_high_risk_warning("INSERT INTO users (id) VALUES (1)", Dialect::Postgres),
             None
         );
+    }
+
+    #[test]
+    fn mysql_warnings_follow_mysql_lexical_rules() {
+        let warning = |sql: &str| detect_high_risk_warning(sql, Dialect::MySql);
+        assert!(warning("DELETE FROM `users`").is_some());
+        assert!(warning("/*!50000 DROP TABLE users */").is_some());
+        assert!(warning("SELECT 'a\\'; DROP TABLE users; -- '").is_none());
+        assert!(warning("SELECT 1 # DROP TABLE users").is_none());
+        assert!(warning("DELETE FROM users # WHERE id = 1").is_some());
+        assert!(warning("SELECT \"DROP TABLE users\"").is_none());
     }
 
     #[test]

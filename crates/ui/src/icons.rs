@@ -79,7 +79,7 @@ pub mod brand {
     pub const LOGO_SVG: &[u8] = include_bytes!("../assets/kestrel-logo.svg");
 }
 
-/// Full-colour brand marks for the eight infrastructure services.
+/// Full-colour brand marks for the nine infrastructure services.
 ///
 /// Like [`brand`], these are rasterised in colour with [`img`](gpui_kit::img), never through
 /// [`svg`](gpui_kit::svg), which would tint the artwork as a monochrome mask.
@@ -88,6 +88,8 @@ pub mod services {
     pub const POSTGRES_PATH: &str = "icons/services/postgres.svg";
     /// Asset path of the Microsoft SQL Server database cylinder.
     pub const MSSQL_PATH: &str = "icons/services/mssql.svg";
+    /// Asset path of the MySQL and MariaDB cylinder, original artwork rather than a vendor logo.
+    pub const MYSQL_PATH: &str = "icons/services/mysql.svg";
     /// Asset path of the Redis stacked layers.
     pub const REDIS_PATH: &str = "icons/services/redis.svg";
     /// Asset path of the RabbitMQ rabbit badge.
@@ -105,6 +107,8 @@ pub mod services {
     pub const POSTGRES_SVG: &[u8] = include_bytes!("../assets/services/postgres.svg");
     /// Raw bytes of the Microsoft SQL Server mark.
     pub const MSSQL_SVG: &[u8] = include_bytes!("../assets/services/mssql.svg");
+    /// Raw bytes of the MySQL and MariaDB mark.
+    pub const MYSQL_SVG: &[u8] = include_bytes!("../assets/services/mysql.svg");
     /// Raw bytes of the Redis mark.
     pub const REDIS_SVG: &[u8] = include_bytes!("../assets/services/redis.svg");
     /// Raw bytes of the RabbitMQ mark.
@@ -119,9 +123,10 @@ pub mod services {
     pub const MONGODB_SVG: &[u8] = include_bytes!("../assets/services/mongodb.svg");
 
     /// Every service brand asset paired with its path, in [`ServiceKind::ALL`] order.
-    pub const ALL: [(&str, &[u8]); 8] = [
+    pub const ALL: [(&str, &[u8]); 9] = [
         (POSTGRES_PATH, POSTGRES_SVG),
         (MSSQL_PATH, MSSQL_SVG),
+        (MYSQL_PATH, MYSQL_SVG),
         (KUBERNETES_PATH, KUBERNETES_SVG),
         (REDIS_PATH, REDIS_SVG),
         (RABBITMQ_PATH, RABBITMQ_SVG),
@@ -171,7 +176,9 @@ pub use gpui_kit::assets::IconName as Lucide;
 /// Surfaces that can paint full-colour artwork should use [`service_brand_icon`] instead.
 pub fn service_icon(kind: ServiceKind) -> Lucide {
     match kind {
-        ServiceKind::Postgres | ServiceKind::Mssql | ServiceKind::MongoDb => Lucide::Database,
+        ServiceKind::Postgres | ServiceKind::Mssql | ServiceKind::MySql | ServiceKind::MongoDb => {
+            Lucide::Database
+        }
         ServiceKind::Kubernetes => Lucide::Server,
         ServiceKind::Redis => Lucide::Zap,
         ServiceKind::RabbitMq => Lucide::Network,
@@ -185,6 +192,7 @@ pub fn service_icon_path(kind: ServiceKind) -> &'static str {
     match kind {
         ServiceKind::Postgres => services::POSTGRES_PATH,
         ServiceKind::Mssql => services::MSSQL_PATH,
+        ServiceKind::MySql => services::MYSQL_PATH,
         ServiceKind::Redis => services::REDIS_PATH,
         ServiceKind::RabbitMq => services::RABBITMQ_PATH,
         ServiceKind::Kubernetes => services::KUBERNETES_PATH,

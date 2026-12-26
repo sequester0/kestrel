@@ -386,9 +386,10 @@ impl ConnectionFormData {
 
         let database = match self.kind {
             // SQL and document services store the database to open on.
-            ServiceKind::Postgres | ServiceKind::Mssql | ServiceKind::MongoDb => {
-                non_empty(&self.database)
-            }
+            ServiceKind::Postgres
+            | ServiceKind::Mssql
+            | ServiceKind::MySql
+            | ServiceKind::MongoDb => non_empty(&self.database),
             // Kubernetes reuses the field as the default namespace.
             ServiceKind::Kubernetes => non_empty(&self.database),
             _ => None,
@@ -1025,6 +1026,7 @@ fn service_subtitle(kind: ServiceKind) -> &'static str {
     match kind {
         ServiceKind::Postgres => "PostgreSQL · Relational Database",
         ServiceKind::Mssql => "MSSQL · Relational Database",
+        ServiceKind::MySql => "MySQL / MariaDB · Relational Database",
         ServiceKind::MongoDb => "MongoDB · Document Store",
         ServiceKind::Redis => "Redis · Key-Value Store",
         ServiceKind::RabbitMq => "RabbitMQ · Message Broker",
@@ -1366,11 +1368,15 @@ impl Render for ConnectionDialogView {
                     )))
                     .into_any_element(),
             ),
-            ServiceKind::Postgres | ServiceKind::Mssql => {
-                let db_hint = if kind == ServiceKind::Postgres {
-                    "Defaults to \"postgres\". Specify a database if your role cannot connect to \"postgres\"."
-                } else {
-                    "Defaults to your login's default database. Specify a database if your account cannot open it."
+            ServiceKind::Postgres | ServiceKind::Mssql | ServiceKind::MySql => {
+                let db_hint = match kind {
+                    ServiceKind::Postgres => {
+                        "Defaults to \"postgres\". Specify a database if your role cannot connect to \"postgres\"."
+                    }
+                    ServiceKind::MySql => "Defaults to the first database your account can access.",
+                    _ => {
+                        "Defaults to your login's default database. Specify a database if your account cannot open it."
+                    }
                 };
                 server_children.push(
                     v_flex()
@@ -1787,6 +1793,7 @@ mod tests {
             let expected_auth = match kind {
                 ServiceKind::Postgres
                 | ServiceKind::Mssql
+                | ServiceKind::MySql
                 | ServiceKind::Redis
                 | ServiceKind::RabbitMq
                 | ServiceKind::Minio

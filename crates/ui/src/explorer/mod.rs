@@ -315,7 +315,7 @@ impl ObjectExplorer {
             .read(cx)
             .profile(connection_id)
             .map(|profile| profile.kind)?;
-        if !matches!(kind, ServiceKind::Postgres | ServiceKind::Mssql) {
+        if !crate::workspace_view::is_sql_kind(kind) {
             return None;
         }
         AppServices::global(cx)

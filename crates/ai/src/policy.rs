@@ -1,5 +1,6 @@
 //! Agent-scope resolution, read-only SQL validation, function allowlist and policy helpers.
 
+use kestrel_core::mysql_lex::{MySqlSpanKind, scan_mysql_span};
 use kestrel_core::{
     AgentPolicy, AgentScope, Dialect, Environment, ScopedConnection, ServiceKind,
     ensure_read_only_dialect, split_batches,
@@ -47,6 +48,7 @@ pub(crate) fn dialect_for_kind(kind: ServiceKind) -> Option<Dialect> {
     match kind {
         ServiceKind::Postgres => Some(Dialect::Postgres),
         ServiceKind::Mssql => Some(Dialect::TSql),
+        ServiceKind::MySql => Some(Dialect::MySql),
         _ => None,
     }
 }
@@ -97,6 +99,7 @@ pub(crate) fn is_permission_denied_error(message: &str) -> bool {
     lower.contains("permission")
         || lower.contains("not authorized")
         || lower.contains("access denied")
+        || lower.contains("command denied")
         || lower.contains("insufficient privilege")
         || lower.contains("must be owner")
         || lower.contains("showplan")
@@ -160,7 +163,10 @@ pub(crate) fn validate_probe_sql(sql: &str, dialect: Dialect) -> Result<(), Stri
     ensure_read_only_dialect(sql, dialect)
         .map_err(|err| format!("SQL is not allowed in read-only probes: {err}"))?;
     validate_qualified_names(&tokens)?;
-    validate_functions(&tokens)?;
+    if dialect == Dialect::MySql {
+        validate_mysql_table_names(&tokens)?;
+    }
+    validate_functions(&tokens, dialect)?;
     Ok(())
 }
 
@@ -197,6 +203,103 @@ fn validate_qualified_names(tokens: &[Token]) -> Result<(), String> {
     Ok(())
 }
 
+/// Rejects `database.table` references in MySQL probes.
+///
+/// MySQL has no schema level, so a two-part table name already leaves the active database, which
+/// is what the three-part rule prevents for the other dialects. Two-part column names such as
+/// `orders.id` stay allowed, and so is the metadata in `information_schema`.
+fn validate_mysql_table_names(tokens: &[Token]) -> Result<(), String> {
+    /// Parsing state of one parenthesis level.
+    #[derive(Clone, Copy, Default)]
+    struct Level {
+        in_select: bool,
+        in_from: bool,
+        expects_table: bool,
+    }
+
+    let mut outer = Vec::new();
+    let mut level = Level::default();
+    let mut index = 0usize;
+    while let Some(token) = tokens.get(index) {
+        index += 1;
+        match token.kind {
+            TokenKind::LParen => {
+                outer.push(level);
+                level = Level {
+                    in_select: false,
+                    in_from: level.expects_table,
+                    expects_table: level.expects_table,
+                };
+                continue;
+            }
+            TokenKind::RParen => {
+                level = outer.pop().unwrap_or_default();
+                level.expects_table = false;
+                continue;
+            }
+            TokenKind::Comma => {
+                level.expects_table = level.in_from;
+                continue;
+            }
+            // The ODBC form `{ OJ database.table ... }` hides a table reference.
+            TokenKind::Other if token.text == "{" => {
+                return Err("`{ ... }` escapes are not allowed in read-only SQL probes".to_string());
+            }
+            _ => {}
+        }
+
+        if token.kind == TokenKind::Ident && !token.quoted {
+            match token.text.to_ascii_uppercase().as_str() {
+                "SELECT" => {
+                    level = Level {
+                        in_select: true,
+                        ..Level::default()
+                    };
+                    continue;
+                }
+                // `FROM` also appears inside calls such as `EXTRACT(YEAR FROM created_at)`.
+                "FROM" if !level.in_select => continue,
+                "FROM" | "JOIN" | "STRAIGHT_JOIN" | "TABLE" => {
+                    level.in_from = true;
+                    level.expects_table = true;
+                    continue;
+                }
+                "WHERE" | "GROUP" | "HAVING" | "ORDER" | "LIMIT" => {
+                    level.in_from = false;
+                    level.expects_table = false;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
+        // Unquoted names may start with a digit, which the tokenizer reads as a number.
+        let starts_with_digit = token.text.starts_with(|ch: char| ch.is_ascii_digit());
+        if !level.expects_table || (token.kind != TokenKind::Ident && !starts_with_digit) {
+            continue;
+        }
+        level.expects_table = false;
+        while tokens
+            .get(index)
+            .is_some_and(|next| next.kind == TokenKind::Other && !next.text.is_ascii())
+        {
+            index += 1;
+        }
+        let qualified = (starts_with_digit && !token.quoted && token.text.contains('.'))
+            || tokens
+                .get(index)
+                .is_some_and(|next| next.kind == TokenKind::Dot);
+        if qualified && !token.text.eq_ignore_ascii_case("information_schema") {
+            return Err(format!(
+                "`{}` names another database; use unqualified table names and pass the \
+                 `database` argument to query a different database",
+                token.text
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TokenKind {
     Ident,
@@ -217,6 +320,7 @@ struct Token {
 
 fn tokenize(sql: &str, dialect: Dialect) -> Vec<Token> {
     let chars: Vec<char> = sql.chars().collect();
+    let offsets: Vec<usize> = sql.char_indices().map(|(offset, _)| offset).collect();
     let mut tokens = Vec::new();
     let mut index = 0usize;
 
@@ -224,6 +328,25 @@ fn tokenize(sql: &str, dialect: Dialect) -> Vec<Token> {
         let current = chars[index];
         if current.is_whitespace() {
             index += 1;
+            continue;
+        }
+        if dialect == Dialect::MySql
+            && let Some(span) = scan_mysql_span(sql.as_bytes(), offsets[index])
+        {
+            if span.kind == MySqlSpanKind::ExecutableComment {
+                // The server runs the body, so it is tokenized as code.
+                index += "/*!".len();
+                continue;
+            }
+            if span.kind == MySqlSpanKind::QuotedIdent {
+                let end = span.end - usize::from(span.closed);
+                tokens.push(Token {
+                    kind: TokenKind::Ident,
+                    text: sql[offsets[index] + 1..end].replace("``", "`"),
+                    quoted: true,
+                });
+            }
+            index = offsets.partition_point(|offset| *offset < span.end);
             continue;
         }
         if current == '-' && chars.get(index + 1) == Some(&'-') {
@@ -491,7 +614,7 @@ fn dollar_quote_delimiter_len(rest: &[char]) -> Option<usize> {
     }
 }
 
-fn validate_functions(tokens: &[Token]) -> Result<(), String> {
+fn validate_functions(tokens: &[Token], dialect: Dialect) -> Result<(), String> {
     let cte_lists = cte_column_lists(tokens);
     for (index, token) in tokens.iter().enumerate() {
         if token.kind != TokenKind::LParen || index == 0 || cte_lists.contains(&index) {
@@ -531,7 +654,9 @@ fn validate_functions(tokens: &[Token]) -> Result<(), String> {
             continue;
         }
 
-        let allowed_function = ALLOWED_FUNCTIONS.contains(&function_upper.as_str());
+        let allowed_function = ALLOWED_FUNCTIONS.contains(&function_upper.as_str())
+            || (dialect == Dialect::MySql
+                && MYSQL_ALLOWED_FUNCTIONS.contains(&function_upper.as_str()));
         let safe_qualifier = chain.len() == 1
             || chain[..chain.len() - 1].iter().all(|part| {
                 SAFE_FUNCTION_SCHEMAS.contains(&part.text.to_ascii_uppercase().as_str())
@@ -922,6 +1047,84 @@ const ALLOWED_FUNCTIONS: &[&str] = &[
     "GEN_RANDOM_UUID",
 ];
 
+/// Read-only built-ins that only exist in MySQL and MariaDB.
+///
+/// `SLEEP`, `BENCHMARK`, `GET_LOCK`, `LOAD_FILE` and similar functions are left out on purpose.
+const MYSQL_ALLOWED_FUNCTIONS: &[&str] = &[
+    "GROUP_CONCAT",
+    "ANY_VALUE",
+    "LCASE",
+    "UCASE",
+    "MID",
+    "LPAD",
+    "RPAD",
+    "INSTR",
+    "LOCATE",
+    "SUBSTRING_INDEX",
+    "FIND_IN_SET",
+    "FIELD",
+    "ELT",
+    "HEX",
+    "UNHEX",
+    "BIN_TO_UUID",
+    "UUID_TO_BIN",
+    "REGEXP_LIKE",
+    "REGEXP_REPLACE",
+    "REGEXP_SUBSTR",
+    "REGEXP_INSTR",
+    "CURDATE",
+    "CURTIME",
+    "UTC_DATE",
+    "UTC_TIME",
+    "UTC_TIMESTAMP",
+    "SYSDATE",
+    "DATE_ADD",
+    "DATE_SUB",
+    "ADDDATE",
+    "SUBDATE",
+    "TIMESTAMPADD",
+    "TIMESTAMPDIFF",
+    "TIMEDIFF",
+    "DATE_FORMAT",
+    "TIME_FORMAT",
+    "STR_TO_DATE",
+    "UNIX_TIMESTAMP",
+    "FROM_UNIXTIME",
+    "CONVERT_TZ",
+    "YEAR",
+    "QUARTER",
+    "MONTH",
+    "MONTHNAME",
+    "WEEK",
+    "WEEKDAY",
+    "YEARWEEK",
+    "DAY",
+    "DAYNAME",
+    "DAYOFMONTH",
+    "DAYOFWEEK",
+    "DAYOFYEAR",
+    "LAST_DAY",
+    "HOUR",
+    "MINUTE",
+    "SECOND",
+    "MICROSECOND",
+    "SEC_TO_TIME",
+    "TIME_TO_SEC",
+    "TO_DAYS",
+    "TRUNCATE",
+    "CRC32",
+    "JSON_UNQUOTE",
+    "JSON_CONTAINS",
+    "JSON_CONTAINS_PATH",
+    "JSON_KEYS",
+    "JSON_LENGTH",
+    "JSON_SEARCH",
+    "JSON_TYPE",
+    "DATABASE",
+    "SCHEMA",
+    "CONNECTION_ID",
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1093,6 +1296,56 @@ mod tests {
             Dialect::Postgres,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn mysql_probes_follow_mysql_rules() {
+        let check = |sql: &str| validate_probe_sql(sql, Dialect::MySql);
+        for sql in [
+            "SELECT o.id, `o`.`total` FROM `order lines` AS o JOIN users u ON u.id = o.user_id",
+            "SELECT GROUP_CONCAT(name), DATE_FORMAT(created_at, '%Y') FROM users GROUP BY id",
+            "SELECT EXTRACT(YEAR FROM u.created_at) FROM users u WHERE u.name = \"it's\"",
+            "SELECT * FROM a, (SELECT b.id FROM b) c WHERE a.id IN (a.x, c.id) ORDER BY a.id, c.id",
+            "SELECT TABLE_NAME FROM information_schema.tables WHERE table_schema = DATABASE()",
+            "SELECT 1 # SLEEP(1)",
+        ] {
+            check(sql).unwrap_or_else(|err| panic!("{sql}: {err}"));
+        }
+        for sql in [
+            "SELECT SLEEP(1)",
+            "SELECT `SLEEP`(1)",
+            "SELECT BENCHMARK(1000000, MD5('x'))",
+            "SELECT GET_LOCK('x', 1)",
+            "SELECT LOAD_FILE('/etc/passwd')",
+            "SELECT 1 /*! , SLEEP(1) */",
+            "SELECT '\\'' , SLEEP(1) -- '",
+            "SELECT 1; SELECT 2",
+            "SHOW TABLES",
+            "SELECT * FROM users INTO OUTFILE '/tmp/x'",
+            // Two-part table names leave the active database.
+            "SELECT * FROM other.users",
+            "SELECT * FROM `other` . `users` AS other",
+            "SELECT * FROM a JOIN other.users u ON u.id = a.id",
+            "SELECT * FROM a JOIN b ON a.id = b.id, other.users",
+            "SELECT * FROM (a, other.users)",
+            "SELECT * FROM a WHERE id IN (SELECT id FROM other.users)",
+            "SELECT 1 UNION TABLE other.users",
+            "SELECT * FROM 1db.users",
+            "SELECT * FROM db€.users",
+            "SELECT * FROM { OJ other.users u LEFT JOIN a ON a.id = u.id }",
+        ] {
+            assert!(check(sql).is_err(), "{sql}");
+        }
+        // MySQL-only names stay unknown to the other dialects.
+        assert!(validate_probe_sql("SELECT GROUP_CONCAT(name) FROM t", Dialect::Postgres).is_err());
+
+        validate_single_statement("SELECT 'a\\'; b' # ; c", Dialect::MySql).unwrap();
+        assert!(
+            validate_single_statement("SELECT 1 /*! ; DROP TABLE t */", Dialect::MySql).is_err()
+        );
+        assert!(is_permission_denied_error(
+            "SELECT command denied to user 'app'@'%' for table 'users'"
+        ));
     }
 
     #[test]

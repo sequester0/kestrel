@@ -4,9 +4,9 @@
 //! string literals, splits the input into statements, verifies that every statement starts with a
 //! read-only keyword and that no write/DDL/transaction keyword appears as a standalone token.
 //!
-//! Two dialects are supported: PostgreSQL and T-SQL. The T-SQL path additionally splits scripts
-//! on `GO` batch separators and restricts `SET` to session options that cannot weaken read-only
-//! execution.
+//! Three dialects are supported: PostgreSQL, T-SQL and MySQL. The T-SQL path additionally splits
+//! scripts on `GO` batch separators and restricts `SET` to session options that cannot weaken
+//! read-only execution. The MySQL path follows the lexical rules in [`crate::mysql_lex`].
 //!
 //! Providers must still enforce read-only mode at the protocol level (for example by opening
 //! read-only transactions), because every string based guard can be bypassed by creative SQL.
@@ -14,6 +14,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, CoreResult};
+use crate::mysql_lex::{MySqlSpanKind, scan_mysql_span};
 use crate::plan::ExplainMode;
 use crate::provider::QueryRequest;
 
@@ -26,6 +27,9 @@ pub enum Dialect {
     Postgres,
     /// Microsoft SQL Server (T-SQL).
     TSql,
+    /// MySQL and MariaDB.
+    #[serde(rename = "mysql")]
+    MySql,
 }
 
 /// Keywords that may start a read-only PostgreSQL statement.
@@ -40,6 +44,37 @@ const POSTGRES_ALLOWED_PREFIXES: &[&str] = &[
 ///
 /// `SET` is accepted only for the session options listed in [`TSQL_SAFE_SET_OPTIONS`].
 const TSQL_ALLOWED_PREFIXES: &[&str] = &["SELECT", "WITH", "DECLARE", "SET", "PRINT"];
+
+/// Keywords that may start a read-only MySQL statement.
+const MYSQL_ALLOWED_PREFIXES: &[&str] = &[
+    "SELECT", "WITH", "SHOW", "EXPLAIN", "DESCRIBE", "DESC", "VALUES", "TABLE",
+];
+
+/// Keywords that must never appear as standalone tokens in a read-only MySQL statement.
+///
+/// MySQL needs a `;` between statements, so every statement is also checked for its first keyword.
+/// That is why `REPLACE` and `TRUNCATE` are absent: past the first token they can only be the
+/// built-in functions of the same name. `INTO` rejects `SELECT ... INTO OUTFILE`, `LOCK` rejects
+/// `LOCK IN SHARE MODE`, and `NEXTVAL`/`SETVAL` advance MariaDB sequences.
+const MYSQL_FORBIDDEN_KEYWORDS: &[&str] = &[
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "DROP",
+    "ALTER",
+    "CREATE",
+    "GRANT",
+    "REVOKE",
+    "CALL",
+    "EXECUTE",
+    "INTO",
+    "LOCK",
+    "COMMIT",
+    "ROLLBACK",
+    "SAVEPOINT",
+    "NEXTVAL",
+    "SETVAL",
+];
 
 /// Keywords that must never appear as standalone tokens in a read-only PostgreSQL statement.
 const POSTGRES_FORBIDDEN_KEYWORDS: &[&str] = &[
@@ -234,7 +269,7 @@ pub fn is_read_only_dialect(sql: &str, dialect: Dialect) -> bool {
 pub fn ensure_read_only_dialect(sql: &str, dialect: Dialect) -> CoreResult<()> {
     let cleaned = strip_literals_and_comments(sql, dialect, true)?;
     match dialect {
-        Dialect::Postgres => check_script(&cleaned, dialect),
+        Dialect::Postgres | Dialect::MySql => check_script(&cleaned, dialect),
         Dialect::TSql => split_batches(&cleaned)
             .into_iter()
             .try_for_each(|batch| check_script(batch, dialect)),
@@ -269,7 +304,7 @@ pub fn ensure_explainable(
     }
 
     match dialect {
-        Dialect::Postgres => Ok(()),
+        Dialect::Postgres | Dialect::MySql => Ok(()),
         Dialect::TSql => {
             if has_go_separator_line(sql) {
                 return Err(CoreError::Query(
@@ -435,6 +470,7 @@ fn check_script(cleaned: &str, dialect: Dialect) -> CoreResult<()> {
         let allowed = match dialect {
             Dialect::Postgres => POSTGRES_ALLOWED_PREFIXES,
             Dialect::TSql => TSQL_ALLOWED_PREFIXES,
+            Dialect::MySql => MYSQL_ALLOWED_PREFIXES,
         };
         if !allowed.contains(&first.as_str()) {
             return Err(CoreError::ReadOnlyViolation(
@@ -445,6 +481,7 @@ fn check_script(cleaned: &str, dialect: Dialect) -> CoreResult<()> {
         match dialect {
             Dialect::Postgres => check_postgres_statement(&tokens)?,
             Dialect::TSql => check_tsql_statement(&tokens)?,
+            Dialect::MySql => check_mysql_statement(&tokens)?,
         }
     }
 
@@ -480,6 +517,36 @@ fn check_postgres_statement(tokens: &[String]) -> CoreResult<()> {
     if tokens
         .iter()
         .any(|token| POSTGRES_FORBIDDEN_KEYWORDS.contains(&token.as_str()))
+    {
+        return Err(CoreError::ReadOnlyViolation(
+            "statement is not read-only".into(),
+        ));
+    }
+
+    Ok(())
+}
+
+/// Applies the MySQL-specific token rules.
+fn check_mysql_statement(tokens: &[String]) -> CoreResult<()> {
+    let first = tokens.first().map(String::as_str);
+    // `SHOW` never writes, and `SHOW CREATE TABLE` must not trip over the keyword list.
+    if first == Some("SHOW") {
+        return Ok(());
+    }
+
+    // `EXPLAIN ANALYZE` runs the statement; `DESCRIBE` and `DESC` are synonyms of `EXPLAIN`.
+    let explain_analyze = matches!(first, Some("EXPLAIN" | "DESCRIBE" | "DESC"))
+        && tokens.iter().any(|token| token == "ANALYZE");
+    let next_value = tokens
+        .windows(3)
+        .any(|window| window[0] == "NEXT" && window[1] == "VALUE" && window[2] == "FOR");
+
+    if explain_analyze
+        || next_value
+        || has_row_lock(tokens)
+        || tokens
+            .iter()
+            .any(|token| MYSQL_FORBIDDEN_KEYWORDS.contains(&token.as_str()))
     {
         return Err(CoreError::ReadOnlyViolation(
             "statement is not read-only".into(),
@@ -671,6 +738,10 @@ fn push_batch<'a>(batches: &mut Vec<&'a str>, batch: &'a str) {
 /// dialects (backslash escapes, `#` comments, backtick identifiers) are rejected instead of being
 /// guessed at, so two different servers can never disagree about where a literal ends.
 fn strip_literals_and_comments(sql: &str, dialect: Dialect, strict: bool) -> CoreResult<String> {
+    if dialect == Dialect::MySql {
+        return strip_mysql_literals_and_comments(sql);
+    }
+
     let chars: Vec<char> = sql.chars().collect();
     let mut cleaned = String::with_capacity(sql.len());
     let mut i = 0;
@@ -827,6 +898,35 @@ fn strip_literals_and_comments(sql: &str, dialect: Dialect, strict: bool) -> Cor
     Ok(cleaned)
 }
 
+/// MySQL counterpart of [`strip_literals_and_comments`].
+///
+/// Executable comments, unterminated regions and strings whose end depends on the session's SQL
+/// mode are rejected. Backslashes elsewhere in a string, such as `LIKE '%\_%'`, are accepted.
+fn strip_mysql_literals_and_comments(sql: &str) -> CoreResult<String> {
+    let mut cleaned = String::with_capacity(sql.len());
+    let mut index = 0;
+
+    while let Some(current) = sql[index..].chars().next() {
+        let Some(span) = scan_mysql_span(sql.as_bytes(), index) else {
+            cleaned.push(current);
+            index += current.len_utf8();
+            continue;
+        };
+        if span.kind == MySqlSpanKind::ExecutableComment || !span.closed || span.ambiguous {
+            return Err(CoreError::ReadOnlyViolation(
+                "statement is not read-only".into(),
+            ));
+        }
+        cleaned.push_str(match span.kind {
+            MySqlSpanKind::QuotedIdent => " __QIDENT__ ",
+            _ => " ",
+        });
+        index = span.end;
+    }
+
+    Ok(cleaned)
+}
+
 /// Returns the length (in `char`s) of a Postgres dollar-quote opening delimiter at the start of
 /// `rest`, if there is one.
 ///
@@ -893,6 +993,108 @@ mod tests {
             ),
             "expected `{sql}` to be rejected"
         );
+    }
+
+    fn allowed_mysql(sql: &str) {
+        ensure_read_only_dialect(sql, Dialect::MySql)
+            .unwrap_or_else(|err| panic!("expected `{sql}` to be allowed, got {err:?}"));
+    }
+
+    fn blocked_mysql(sql: &str) {
+        assert!(
+            matches!(
+                ensure_read_only_dialect(sql, Dialect::MySql),
+                Err(CoreError::ReadOnlyViolation(_))
+            ),
+            "expected `{sql}` to be rejected"
+        );
+    }
+
+    #[test]
+    fn mysql_allows_reads() {
+        allowed_mysql("");
+        allowed_mysql("# only a comment");
+        allowed_mysql("SELECT * FROM `order` LIMIT 5, 10;");
+        allowed_mysql("SELECT `update`, `a``b` FROM `delete`");
+        allowed_mysql("WITH x AS (SELECT 1) SELECT * FROM x");
+        allowed_mysql("TABLE users");
+        allowed_mysql("SHOW TABLES");
+        allowed_mysql("SHOW CREATE TABLE users");
+        allowed_mysql("DESCRIBE users");
+        allowed_mysql("EXPLAIN FORMAT=JSON SELECT 1");
+        allowed_mysql("SELECT REPLACE(name, 'a', 'b'), TRUNCATE(1.23, 1) FROM users");
+        allowed_mysql("SELECT 5--1");
+        allowed_mysql("SELECT /*+ MAX_EXECUTION_TIME(1000) */ 1");
+    }
+
+    #[test]
+    fn mysql_ignores_write_keywords_in_literals_and_comments() {
+        allowed_mysql("SELECT 'DELETE FROM t; DROP TABLE t'");
+        allowed_mysql("SELECT \"DROP TABLE t\"");
+        allowed_mysql("SELECT 1 # DELETE FROM t");
+        allowed_mysql("SELECT 1 -- DELETE FROM t\n");
+        allowed_mysql("SELECT 1 /* DELETE FROM t */");
+        allowed_mysql(r"SELECT * FROM t WHERE name LIKE '%\_x%'");
+        allowed_mysql(r"SELECT 'C:\\temp'");
+    }
+
+    #[test]
+    fn mysql_blocks_writes() {
+        for sql in [
+            "INSERT INTO t VALUES (1)",
+            "REPLACE INTO t VALUES (1)",
+            "UPDATE t SET a = 1",
+            "DELETE FROM t",
+            "TRUNCATE t",
+            "DROP TABLE t",
+            "CREATE TABLE t (id int)",
+            "SET SESSION TRANSACTION READ WRITE",
+            "START TRANSACTION",
+            "CALL p()",
+            "DO SLEEP(1)",
+            "HANDLER t OPEN",
+            "LOAD DATA INFILE 'x' INTO TABLE t",
+            "PREPARE s FROM 'DELETE FROM t'",
+            "BEGIN NOT ATOMIC DELETE FROM t; END",
+            "WITH x AS (SELECT 1) DELETE FROM t",
+            "SELECT 1; DELETE FROM t",
+            "SELECT * FROM t INTO OUTFILE '/tmp/x'",
+            "SELECT * FROM t FOR UPDATE",
+            "SELECT * FROM t LOCK IN SHARE MODE",
+            "SELECT NEXTVAL(s)",
+            "SELECT NEXT VALUE FOR s",
+            "SELECT SETVAL(s, 5)",
+            "EXPLAIN ANALYZE SELECT 1",
+            "DESC ANALYZE SELECT 1",
+            "ANALYZE SELECT 1",
+            "`p`()",
+        ] {
+            blocked_mysql(sql);
+        }
+    }
+
+    #[test]
+    fn mysql_blocks_statements_hidden_by_other_dialects_rules() {
+        // `--1` is arithmetic, so the rest of the line is code.
+        blocked_mysql("SELECT 5--1; DELETE FROM t");
+        // Block comments do not nest, so the first `*/` closes the comment.
+        blocked_mysql("SELECT 1 /* /* */; DELETE FROM t /* */ */");
+        // Executable comments run.
+        blocked_mysql("SELECT 1 /*!; DELETE FROM t */");
+        blocked_mysql("/*!50000 DELETE FROM t */");
+        blocked_mysql("SELECT 1 /*M!100100 ; DELETE FROM t */");
+        // A carriage return does not end a line comment, so the quote after it is not a string.
+        blocked_mysql("SELECT 1 -- \r '\n; DELETE FROM t; -- '");
+    }
+
+    #[test]
+    fn mysql_blocks_ambiguous_or_unterminated_text() {
+        blocked_mysql(r"SELECT '\'; DELETE FROM t; -- '");
+        blocked_mysql(r"SELECT 'a\\'; DELETE FROM t");
+        blocked_mysql(r#"SELECT "\"; DELETE FROM t; -- ""#);
+        blocked_mysql("SELECT 'open");
+        blocked_mysql("SELECT `open");
+        blocked_mysql("SELECT 1 /* open");
     }
 
     #[test]

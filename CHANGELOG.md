@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- MySQL and MariaDB support: connect with TLS, browse databases, tables and views, run queries and scripts with per-tab sessions, cancel running queries, and enforce read-only connections. Copilot works with both within its existing read-only policy.
+
 ## [0.1.2] - 2026-12-26
 
 ### Changed

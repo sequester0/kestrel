@@ -42,7 +42,7 @@ use kestrel_core::{
     ExecutionPlan, ExplainMode, ExplainRequest, ObjectDetails, QueryRequest, ServiceKind,
     SingleTableQuery, SqlAssistMode, SqlAssistRequest, SqlAssistResponse, SqlProvider, TableRef,
     TabularResult, compose_filter, key_predicate, parse_single_table_query, quote_ident,
-    quote_tsql_ident, select_preview_dialect,
+    quote_mysql_ident, quote_tsql_ident, select_preview_dialect,
 };
 use uuid::Uuid;
 
@@ -478,6 +478,7 @@ pub(crate) fn quote_object_parts(schema: &str, name: &str, dialect: Dialect) -> 
     let quote = |part: &str| match dialect {
         Dialect::Postgres => quote_ident(part),
         Dialect::TSql => quote_tsql_ident(part),
+        Dialect::MySql => quote_mysql_ident(part),
     };
     let schema = schema.trim();
     if schema.is_empty() {
@@ -3706,6 +3707,7 @@ impl SqlPanel {
     fn dialect(&self) -> Dialect {
         match self.profile.kind {
             ServiceKind::Mssql => Dialect::TSql,
+            ServiceKind::MySql => Dialect::MySql,
             _ => Dialect::Postgres,
         }
     }

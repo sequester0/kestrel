@@ -13,6 +13,7 @@ pub mod export;
 pub mod import;
 pub mod log_level;
 pub mod mongo_uri;
+pub mod mysql_lex;
 pub mod object_info;
 pub mod plan;
 pub mod profile;
@@ -99,7 +100,7 @@ pub use sql_guard::{
     ensure_read_only_dialect, is_read_only_dialect, split_batches,
 };
 pub use sql_util::{
-    identifier_at, parse_object_name, quote_ident, quote_tsql_ident, select_preview,
-    select_preview_dialect,
+    identifier_at, parse_object_name, quote_ident, quote_mysql_ident, quote_tsql_ident,
+    select_preview, select_preview_dialect,
 };
 pub use storage::{InMemoryProfileStore, JsonProfileStore, ProfileService, ProfileStore};

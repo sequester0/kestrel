@@ -92,6 +92,8 @@ pub enum ServiceKind {
     Postgres,
     /// Microsoft SQL Server.
     Mssql,
+    /// MySQL, MariaDB and other servers speaking the MySQL protocol.
+    MySql,
     /// Kubernetes / Rancher cluster.
     Kubernetes,
     /// Redis.
@@ -108,9 +110,10 @@ pub enum ServiceKind {
 
 impl ServiceKind {
     /// Every supported service kind.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Postgres,
         Self::Mssql,
+        Self::MySql,
         Self::Kubernetes,
         Self::Redis,
         Self::RabbitMq,
@@ -124,6 +127,7 @@ impl ServiceKind {
         match self {
             Self::Postgres => "PostgreSQL",
             Self::Mssql => "MSSQL",
+            Self::MySql => "MySQL / MariaDB",
             Self::Kubernetes => "Kubernetes",
             Self::Redis => "Redis",
             Self::RabbitMq => "RabbitMQ",
@@ -138,6 +142,7 @@ impl ServiceKind {
         match self {
             Self::Postgres => Some(5432),
             Self::Mssql => Some(1433),
+            Self::MySql => Some(3306),
             Self::Kubernetes => None,
             Self::Redis => Some(6379),
             Self::RabbitMq => Some(15672),
@@ -152,7 +157,10 @@ impl ServiceKind {
     /// The other services either speak plaintext by design (Redis, RabbitMQ, MinIO) or use their
     /// own transport (Kubernetes, Jenkins), so the field is ignored for them.
     pub fn supports_tls_mode(&self) -> bool {
-        matches!(*self, Self::Postgres | Self::Mssql | Self::MongoDb)
+        matches!(
+            *self,
+            Self::Postgres | Self::Mssql | Self::MySql | Self::MongoDb
+        )
     }
 
     /// Whether a credentials profile may omit the username.
@@ -168,6 +176,7 @@ impl ServiceKind {
         match self {
             Self::Postgres => &[AuthKind::Credentials],
             Self::Mssql => &[AuthKind::WindowsAuth, AuthKind::Credentials],
+            Self::MySql => &[AuthKind::Credentials],
             Self::Kubernetes => &[AuthKind::Kubeconfig, AuthKind::ApiToken],
             Self::Redis => &[AuthKind::Credentials],
             Self::RabbitMq => &[AuthKind::Credentials],
@@ -564,9 +573,14 @@ mod tests {
 
     #[test]
     fn service_kinds_expose_ports_and_auth() {
-        assert_eq!(ServiceKind::ALL.len(), 8);
+        assert_eq!(ServiceKind::ALL.len(), 9);
         assert_eq!(ServiceKind::Postgres.default_port(), Some(5432));
         assert_eq!(ServiceKind::Mssql.default_port(), Some(1433));
+        assert_eq!(ServiceKind::MySql.default_port(), Some(3306));
+        assert_eq!(
+            ServiceKind::MySql.supported_auth(),
+            &[AuthKind::Credentials]
+        );
         assert_eq!(ServiceKind::Kubernetes.default_port(), None);
         assert_eq!(ServiceKind::Redis.default_port(), Some(6379));
         assert_eq!(ServiceKind::RabbitMq.default_port(), Some(15672));
@@ -574,6 +588,7 @@ mod tests {
         assert_eq!(ServiceKind::Jenkins.default_port(), Some(8080));
         assert_eq!(ServiceKind::MongoDb.default_port(), Some(27017));
         assert_eq!(ServiceKind::MongoDb.label(), "MongoDB");
+        assert_eq!(ServiceKind::MySql.label(), "MySQL / MariaDB");
 
         assert_eq!(
             ServiceKind::Postgres.supported_auth(),
@@ -915,6 +930,7 @@ mod tests {
     fn tls_support_is_limited_to_database_kinds() {
         assert!(ServiceKind::Postgres.supports_tls_mode());
         assert!(ServiceKind::Mssql.supports_tls_mode());
+        assert!(ServiceKind::MySql.supports_tls_mode());
         assert!(ServiceKind::MongoDb.supports_tls_mode());
         assert!(!ServiceKind::Kubernetes.supports_tls_mode());
         assert!(!ServiceKind::Redis.supports_tls_mode());

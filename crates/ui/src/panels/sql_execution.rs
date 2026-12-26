@@ -6,6 +6,7 @@
 
 use std::ops::Range;
 
+use kestrel_core::mysql_lex::{MySqlSpanKind, scan_mysql_span};
 use serde::{Deserialize, Serialize};
 
 use super::sql_snippets::SqlDialect;
@@ -286,6 +287,9 @@ fn skip_non_code(bytes: &[u8], index: usize, end: usize, dialect: SqlDialect) ->
     if index >= end {
         return None;
     }
+    if dialect == SqlDialect::MySql {
+        return scan_mysql_span(&bytes[..end], index).map(|span| span.end);
+    }
     match bytes[index] {
         b'\'' => Some(skip_quoted(bytes, index, end, b'\'')),
         b'"' => Some(skip_quoted(bytes, index, end, b'"')),
@@ -302,12 +306,22 @@ fn skip_non_code(bytes: &[u8], index: usize, end: usize, dialect: SqlDialect) ->
 }
 
 /// Skips whitespace and leading comments, returning the first code byte offset.
-fn skip_ws_and_comments(bytes: &[u8], start: usize, end: usize) -> usize {
+fn skip_ws_and_comments(bytes: &[u8], start: usize, end: usize, dialect: SqlDialect) -> usize {
     let mut index = start;
     while index < end {
         if bytes[index].is_ascii_whitespace() {
             index += 1;
             continue;
+        }
+        if dialect == SqlDialect::MySql {
+            // Executable comments such as `/*!40101 SET ... */` are statements.
+            match scan_mysql_span(&bytes[..end], index) {
+                Some(span) if span.kind == MySqlSpanKind::Comment => {
+                    index = span.end;
+                    continue;
+                }
+                _ => break,
+            }
         }
         if index + 1 < end && bytes[index] == b'-' && bytes[index + 1] == b'-' {
             index = skip_line_comment(bytes, index, end);
@@ -326,6 +340,7 @@ fn push_statement(
     full_sql: &str,
     chunk_start: usize,
     chunk_end: usize,
+    dialect: SqlDialect,
     statements: &mut Vec<Statement>,
 ) {
     if chunk_start >= chunk_end {
@@ -343,7 +358,7 @@ fn push_statement(
     if sql_end <= raw_start {
         return;
     }
-    let sql_start = skip_ws_and_comments(bytes, raw_start, sql_end);
+    let sql_start = skip_ws_and_comments(bytes, raw_start, sql_end, dialect);
     if sql_start >= sql_end {
         // Comment-only segment.
         return;
@@ -374,7 +389,7 @@ fn split_statements(full_sql: &str, dialect: SqlDialect) -> Vec<Statement> {
                 .position(|&byte| byte == b'\n')
                 .map_or(len, |offset| index + offset);
             if full_sql[index..line_end].trim().eq_ignore_ascii_case("GO") {
-                push_statement(full_sql, chunk_start, index, &mut statements);
+                push_statement(full_sql, chunk_start, index, dialect, &mut statements);
                 let next = if line_end < len { line_end + 1 } else { len };
                 chunk_start = next;
                 index = next;
@@ -397,7 +412,7 @@ fn split_statements(full_sql: &str, dialect: SqlDialect) -> Vec<Statement> {
                 index += 1;
             }
             b';' if paren_depth == 0 => {
-                push_statement(full_sql, chunk_start, index + 1, &mut statements);
+                push_statement(full_sql, chunk_start, index + 1, dialect, &mut statements);
                 chunk_start = index + 1;
                 index += 1;
             }
@@ -414,7 +429,7 @@ fn split_statements(full_sql: &str, dialect: SqlDialect) -> Vec<Statement> {
                     && lookahead < len
                     && starts_with_keyword(full_sql, lookahead, len, STATEMENT_KEYWORDS)
                 {
-                    push_statement(full_sql, chunk_start, index, &mut statements);
+                    push_statement(full_sql, chunk_start, index, dialect, &mut statements);
                     chunk_start = lookahead;
                     index = lookahead;
                 } else {
@@ -426,7 +441,7 @@ fn split_statements(full_sql: &str, dialect: SqlDialect) -> Vec<Statement> {
     }
 
     if chunk_start < len {
-        push_statement(full_sql, chunk_start, len, &mut statements);
+        push_statement(full_sql, chunk_start, len, dialect, &mut statements);
     }
     statements
 }
@@ -488,7 +503,7 @@ fn innermost_query_subquery(
             if trim_start >= trim_end {
                 continue;
             }
-            let keyword_start = skip_ws_and_comments(bytes, trim_start, trim_end);
+            let keyword_start = skip_ws_and_comments(bytes, trim_start, trim_end, dialect);
             if starts_with_keyword(full_sql, keyword_start, trim_end, QUERY_KEYWORDS) {
                 return Some(ExecutionTarget {
                     sql: full_sql[trim_start..trim_end].to_string(),
@@ -503,6 +518,26 @@ fn innermost_query_subquery(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mysql_scripts_split_by_mysql_rules() {
+        let split = |sql: &str| split_execution_statements(sql, SqlDialect::MySql);
+        assert_eq!(
+            split("SELECT 'a\\'; b'; # x; y\nSELECT `;` FROM t; -- done"),
+            ["SELECT 'a\\'; b'", "SELECT `;` FROM t"]
+        );
+        // `--1` is arithmetic and block comments do not nest.
+        assert_eq!(split("SELECT 5--1; SELECT 2"), ["SELECT 5--1", "SELECT 2"]);
+        assert_eq!(
+            split("SELECT /* /* */ 1; SELECT 2"),
+            ["SELECT /* /* */ 1", "SELECT 2"]
+        );
+        // Dump files wrap statements in executable comments.
+        assert_eq!(
+            split("/* note */ /*!40101 SET NAMES utf8mb4 */;\nSELECT 1;"),
+            ["/*!40101 SET NAMES utf8mb4 */", "SELECT 1"]
+        );
+    }
 
     fn resolve(
         sql: &str,
