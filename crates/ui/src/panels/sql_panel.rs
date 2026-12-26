@@ -4652,7 +4652,10 @@ impl SqlPanel {
             .gap_1p5()
             .items_center()
             .child(run_control)
-            .child(self.render_explain_menu(can_run, cx))
+            // The MySQL provider has no execution plans yet.
+            .children(
+                (self.dialect() != Dialect::MySql).then(|| self.render_explain_menu(can_run, cx)),
+            )
             .child(self.render_execution_mode_menu(cx))
             .child(toolbar_divider(theme.border))
             .child(
@@ -8673,6 +8676,18 @@ mod tests {
             explain.right() <= toolbar.right() + px(1.),
             "the Explain dropdown must stay inside the toolbar"
         );
+    }
+
+    #[gpui_kit::test]
+    fn toolbar_hides_explain_for_mysql(cx: &mut TestAppContext) {
+        let (_panel, vcx) = ready_panel_with_profile(
+            cx,
+            layout_profile_for(ServiceKind::MySql),
+            Arc::new(Executed::default()),
+        );
+        vcx.update(|window, cx| window.render_frame(cx));
+        assert!(vcx.debug_bounds("sql-execution-mode").is_some());
+        assert!(vcx.debug_bounds("sql-explain").is_none());
     }
 
     #[gpui_kit::test]

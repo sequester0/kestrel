@@ -14,7 +14,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, CoreResult};
-use crate::mysql_lex::{MySqlSpanKind, scan_mysql_span};
+use crate::mysql_lex::{MySqlSpanKind, MySqlWordKind, scan_mysql_span, scan_mysql_word};
 use crate::plan::ExplainMode;
 use crate::provider::QueryRequest;
 
@@ -55,7 +55,8 @@ const MYSQL_ALLOWED_PREFIXES: &[&str] = &[
 /// MySQL needs a `;` between statements, so every statement is also checked for its first keyword.
 /// That is why `REPLACE` and `TRUNCATE` are absent: past the first token they can only be the
 /// built-in functions of the same name. `INTO` rejects `SELECT ... INTO OUTFILE`, `LOCK` rejects
-/// `LOCK IN SHARE MODE`, and `NEXTVAL`/`SETVAL` advance MariaDB sequences.
+/// `LOCK IN SHARE MODE`, and `NEXTVAL`/`SETVAL` advance MariaDB sequences. `GET_LOCK` takes a lock
+/// other sessions wait for, and `LOAD_FILE` reads files of the server.
 const MYSQL_FORBIDDEN_KEYWORDS: &[&str] = &[
     "INSERT",
     "UPDATE",
@@ -74,6 +75,8 @@ const MYSQL_FORBIDDEN_KEYWORDS: &[&str] = &[
     "SAVEPOINT",
     "NEXTVAL",
     "SETVAL",
+    "GET_LOCK",
+    "LOAD_FILE",
 ];
 
 /// Keywords that must never appear as standalone tokens in a read-only PostgreSQL statement.
@@ -901,15 +904,29 @@ fn strip_literals_and_comments(sql: &str, dialect: Dialect, strict: bool) -> Cor
 /// MySQL counterpart of [`strip_literals_and_comments`].
 ///
 /// Executable comments, unterminated regions and strings whose end depends on the session's SQL
-/// mode are rejected. Backslashes elsewhere in a string, such as `LIKE '%\_%'`, are accepted.
+/// mode are rejected. Backslashes elsewhere in a string, such as `LIKE '%\_%'`, are accepted. A
+/// space is added after every number, because the server may start a new word there.
 fn strip_mysql_literals_and_comments(sql: &str) -> CoreResult<String> {
     let mut cleaned = String::with_capacity(sql.len());
     let mut index = 0;
 
     while let Some(current) = sql[index..].chars().next() {
         let Some(span) = scan_mysql_span(sql.as_bytes(), index) else {
-            cleaned.push(current);
-            index += current.len_utf8();
+            let Some((kind, end)) = scan_mysql_word(sql.as_bytes(), index) else {
+                cleaned.push(current);
+                index += current.len_utf8();
+                continue;
+            };
+            if kind == MySqlWordKind::BrokenNumber {
+                return Err(CoreError::ReadOnlyViolation(
+                    "statement is not read-only".into(),
+                ));
+            }
+            cleaned.push_str(&sql[index..end]);
+            if kind == MySqlWordKind::Number {
+                cleaned.push(' ');
+            }
+            index = end;
             continue;
         };
         if span.kind == MySqlSpanKind::ExecutableComment || !span.closed || span.ambiguous {
@@ -917,10 +934,21 @@ fn strip_mysql_literals_and_comments(sql: &str) -> CoreResult<String> {
                 "statement is not read-only".into(),
             ));
         }
-        cleaned.push_str(match span.kind {
-            MySqlSpanKind::QuotedIdent => " __QIDENT__ ",
-            _ => " ",
-        });
+        match span.kind {
+            // Built-in functions can be called by their quoted name.
+            MySqlSpanKind::QuotedIdent
+                if matches!(
+                    sql[index + 1..span.end - 1].to_ascii_uppercase().as_str(),
+                    "GET_LOCK" | "LOAD_FILE"
+                ) =>
+            {
+                cleaned.push(' ');
+                cleaned.push_str(&sql[index + 1..span.end - 1]);
+                cleaned.push(' ');
+            }
+            MySqlSpanKind::QuotedIdent => cleaned.push_str(" __QIDENT__ "),
+            _ => cleaned.push(' '),
+        }
         index = span.end;
     }
 
@@ -1085,6 +1113,32 @@ mod tests {
         blocked_mysql("SELECT 1 /*M!100100 ; DELETE FROM t */");
         // A carriage return does not end a line comment, so the quote after it is not a string.
         blocked_mysql("SELECT 1 -- \r '\n; DELETE FROM t; -- '");
+    }
+
+    #[test]
+    fn mysql_splits_numbers_from_the_words_that_follow() {
+        for number in ["1.0", ".5", "1.", "1e1", "1E+1", "1.e1", "1.5e-1", "\\N"] {
+            blocked_mysql(&format!("SELECT {number}INTO OUTFILE '/tmp/x'"));
+            blocked_mysql(&format!("SELECT * FROM t WHERE a = {number}FOR UPDATE"));
+            blocked_mysql(&format!("SELECT * FROM t WHERE a = {number}FOR SHARE"));
+            blocked_mysql(&format!("SELECT * FROM t LIMIT {number}LOCK IN SHARE MODE"));
+            allowed_mysql(&format!("SELECT {number}FROM t"));
+        }
+        // MySQL drops an exponent without digits before `.` and `(`, which hides names.
+        blocked_mysql("SELECT * FROM other 1.e.users");
+        blocked_mysql("SELECT f 1.e(5)");
+        // These are names or plain arithmetic.
+        allowed_mysql("SELECT t1.e, 1into, t.5for FROM t1");
+        allowed_mysql("SELECT 0x41, 1.5, 2e3 + 1, 1.5e-3 FROM 1db.t");
+    }
+
+    #[test]
+    fn mysql_blocks_functions_that_lock_or_read_files() {
+        blocked_mysql("SELECT GET_LOCK('x', 1)");
+        blocked_mysql("SELECT load_file ('/etc/passwd')");
+        blocked_mysql("SELECT`load_file`('/etc/passwd')");
+        blocked_mysql("SELECT `Get_Lock`('x', 1)");
+        allowed_mysql("SELECT 'GET_LOCK', IS_FREE_LOCK('x')");
     }
 
     #[test]

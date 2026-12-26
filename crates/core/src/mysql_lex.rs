@@ -9,7 +9,9 @@
 //! - block comments do not nest;
 //! - `/*! ... */` and MariaDB's `/*M! ... */` look like comments but are executed;
 //! - `#` starts a line comment;
-//! - backslash escapes apply to strings unless the session enables `NO_BACKSLASH_ESCAPES`.
+//! - backslash escapes apply to strings unless the session enables `NO_BACKSLASH_ESCAPES`;
+//! - a decimal or exponent number ends at its last digit, so `1.0FROM t` is `1.0 FROM t`, while
+//!   `1FROM` is a name.
 //!
 //! Every delimiter is ASCII, so scanning bytes never splits a UTF-8 character.
 
@@ -60,6 +62,80 @@ pub fn scan_mysql_span(bytes: &[u8], start: usize) -> Option<MySqlSpan> {
         b'`' => Some(quoted_ident(bytes, start)),
         _ => None,
     }
+}
+
+/// Kind of a word found by [`scan_mysql_word`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MySqlWordKind {
+    /// An unquoted name or keyword, including the names directly attached to it by dots.
+    ///
+    /// After a name, `.5x` is the name `5x` and not the number `.5`.
+    Name,
+    /// A number, or the `\N` spelling of `NULL`. The next byte may start a new word.
+    Number,
+    /// A decimal number followed by an exponent without digits, such as `1.e`.
+    ///
+    /// Some MySQL versions drop it in front of punctuation, so `db 1.e.t` reads `db.t`.
+    BrokenNumber,
+}
+
+/// Returns the kind of the unquoted word starting at byte `start` and the offset just past it, or
+/// `None` when no word starts there.
+///
+/// `start` must be a token boundary.
+pub fn scan_mysql_word(bytes: &[u8], start: usize) -> Option<(MySqlWordKind, usize)> {
+    let at = |index: usize| bytes.get(index).copied().unwrap_or_default();
+    let skip = |mut index: usize, accepts: fn(u8) -> bool| {
+        while bytes.get(index).is_some_and(|byte| accepts(*byte)) {
+            index += 1;
+        }
+        index
+    };
+    let is_digit = |byte: u8| byte.is_ascii_digit();
+    // Offset past the digits of the exponent whose `e` is at `index`.
+    let exponent = |index: usize| {
+        let digits = index + 1 + usize::from(matches!(at(index + 1), b'+' | b'-'));
+        at(digits).is_ascii_digit().then(|| skip(digits, is_digit))
+    };
+
+    let first = at(start);
+    if first == b'\\' && at(start + 1) == b'N' {
+        return Some((MySqlWordKind::Number, start + 2));
+    }
+    if first.is_ascii_digit() || (first == b'.' && at(start + 1).is_ascii_digit()) {
+        let digits = skip(start, is_digit);
+        if at(digits) == b'.' {
+            let fraction = skip(digits + 1, is_digit);
+            return Some(if !matches!(at(fraction), b'e' | b'E') {
+                (MySqlWordKind::Number, fraction)
+            } else if let Some(end) = exponent(fraction) {
+                (MySqlWordKind::Number, end)
+            } else {
+                (MySqlWordKind::BrokenNumber, fraction + 1)
+            });
+        }
+        if !is_name_byte(at(digits)) {
+            return Some((MySqlWordKind::Number, digits));
+        }
+        if matches!(at(digits), b'e' | b'E')
+            && let Some(end) = exponent(digits)
+        {
+            return Some((MySqlWordKind::Number, end));
+        }
+    } else if !is_name_byte(first) {
+        return None;
+    }
+
+    let mut end = skip(start, is_name_byte);
+    while at(end) == b'.' && is_name_byte(at(end + 1)) {
+        end = skip(end + 1, is_name_byte);
+    }
+    Some((MySqlWordKind::Name, end))
+}
+
+/// Whether `byte` may appear in an unquoted name. Every non-ASCII character may.
+fn is_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') || !byte.is_ascii()
 }
 
 fn line_comment(bytes: &[u8], body: usize) -> MySqlSpan {
@@ -166,6 +242,41 @@ mod tests {
 
     fn scan(sql: &str) -> Option<(MySqlSpanKind, &str)> {
         scan_mysql_span(sql.as_bytes(), 0).map(|span| (span.kind, &sql[..span.end]))
+    }
+
+    #[test]
+    fn words_end_where_the_server_ends_them() {
+        use MySqlWordKind::{BrokenNumber, Name, Number};
+        for (sql, kind, word) in [
+            ("1.0FROM", Number, "1.0"),
+            (".5FROM", Number, ".5"),
+            ("1.FROM", Number, "1."),
+            ("1e1FROM", Number, "1e1"),
+            ("1E+1FROM", Number, "1E+1"),
+            ("1.e1FROM", Number, "1.e1"),
+            ("1.5e-10FROM", Number, "1.5e-10"),
+            ("1.0.0FROM", Number, "1.0"),
+            ("\\NFROM", Number, "\\N"),
+            ("12", Number, "12"),
+            ("12-1", Number, "12"),
+            ("1FROM", Name, "1FROM"),
+            ("1e+x", Name, "1e"),
+            ("0x41FROM", Name, "0x41FROM"),
+            ("5db.t x", Name, "5db.t"),
+            ("t.5x.1.e(", Name, "t.5x.1.e"),
+            ("db€.t", Name, "db€.t"),
+            ("a.*", Name, "a"),
+            ("a#b", Name, "a"),
+            ("1.e.t", BrokenNumber, "1.e"),
+            (".5e(", BrokenNumber, ".5e"),
+            ("1.0e+x", BrokenNumber, "1.0e"),
+        ] {
+            let end = scan_mysql_word(sql.as_bytes(), 0).map(|(kind, end)| (kind, &sql[..end]));
+            assert_eq!(end, Some((kind, word)), "{sql}");
+        }
+        for sql in ["", ".", ".a", "\\n", "(", "@a", "'a'", "-1", " a"] {
+            assert_eq!(scan_mysql_word(sql.as_bytes(), 0), None, "{sql}");
+        }
     }
 
     #[test]

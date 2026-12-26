@@ -1,6 +1,6 @@
 //! Agent-scope resolution, read-only SQL validation, function allowlist and policy helpers.
 
-use kestrel_core::mysql_lex::{MySqlSpanKind, scan_mysql_span};
+use kestrel_core::mysql_lex::{MySqlSpanKind, MySqlWordKind, scan_mysql_span, scan_mysql_word};
 use kestrel_core::{
     AgentPolicy, AgentScope, Dialect, Environment, ScopedConnection, ServiceKind,
     ensure_read_only_dialect, split_batches,
@@ -248,7 +248,10 @@ fn validate_mysql_table_names(tokens: &[Token]) -> Result<(), String> {
             _ => {}
         }
 
-        if token.kind == TokenKind::Ident && !token.quoted {
+        let previous = index.checked_sub(2).map(|before| &tokens[before]);
+        // After a dot every word is a name, as in `orders.limit`.
+        let is_member = previous.is_some_and(|token| token.kind == TokenKind::Dot);
+        if token.kind == TokenKind::Ident && !token.quoted && !is_member {
             match token.text.to_ascii_uppercase().as_str() {
                 "SELECT" => {
                     level = Level {
@@ -264,6 +267,14 @@ fn validate_mysql_table_names(tokens: &[Token]) -> Result<(), String> {
                     level.expects_table = true;
                     continue;
                 }
+                // The index hint `USE INDEX FOR ORDER BY (...)` does not end the table list.
+                "GROUP" | "ORDER"
+                    if previous.is_some_and(|token| {
+                        !token.quoted && token.text.eq_ignore_ascii_case("for")
+                    }) =>
+                {
+                    continue;
+                }
                 "WHERE" | "GROUP" | "HAVING" | "ORDER" | "LIMIT" => {
                     level.in_from = false;
                     level.expects_table = false;
@@ -273,22 +284,13 @@ fn validate_mysql_table_names(tokens: &[Token]) -> Result<(), String> {
             }
         }
 
-        // Unquoted names may start with a digit, which the tokenizer reads as a number.
-        let starts_with_digit = token.text.starts_with(|ch: char| ch.is_ascii_digit());
-        if !level.expects_table || (token.kind != TokenKind::Ident && !starts_with_digit) {
+        if !level.expects_table || token.kind != TokenKind::Ident {
             continue;
         }
         level.expects_table = false;
-        while tokens
+        let qualified = tokens
             .get(index)
-            .is_some_and(|next| next.kind == TokenKind::Other && !next.text.is_ascii())
-        {
-            index += 1;
-        }
-        let qualified = (starts_with_digit && !token.quoted && token.text.contains('.'))
-            || tokens
-                .get(index)
-                .is_some_and(|next| next.kind == TokenKind::Dot);
+            .is_some_and(|next| next.kind == TokenKind::Dot);
         if qualified && !token.text.eq_ignore_ascii_case("information_schema") {
             return Err(format!(
                 "`{}` names another database; use unqualified table names and pass the \
@@ -326,6 +328,36 @@ fn tokenize(sql: &str, dialect: Dialect) -> Vec<Token> {
 
     while index < chars.len() {
         let current = chars[index];
+        if dialect == Dialect::MySql
+            && let Some((kind, end)) = scan_mysql_word(sql.as_bytes(), offsets[index])
+        {
+            let word = &sql[offsets[index]..end];
+            if kind == MySqlWordKind::Name {
+                for (position, name) in word.split('.').enumerate() {
+                    if position > 0 {
+                        tokens.push(Token {
+                            kind: TokenKind::Dot,
+                            text: ".".to_string(),
+                            quoted: false,
+                        });
+                    }
+                    tokens.push(Token {
+                        kind: TokenKind::Ident,
+                        text: name.to_string(),
+                        quoted: false,
+                    });
+                }
+            } else {
+                // The read-only guard rejects broken numbers.
+                tokens.push(Token {
+                    kind: TokenKind::Other,
+                    text: word.to_string(),
+                    quoted: false,
+                });
+            }
+            index = offsets.partition_point(|offset| *offset < end);
+            continue;
+        }
         if current.is_whitespace() {
             index += 1;
             continue;
@@ -456,8 +488,11 @@ fn tokenize(sql: &str, dialect: Dialect) -> Vec<Token> {
         if current.is_alphabetic() || matches!(current, '_' | '@' | '#' | '$') {
             let start = index;
             index += 1;
+            // In MySQL only variables such as `@limit` get here, and `#` starts a comment.
             while index < chars.len()
-                && (chars[index].is_alphanumeric() || matches!(chars[index], '_' | '$' | '@' | '#'))
+                && (chars[index].is_alphanumeric()
+                    || matches!(chars[index], '_' | '$' | '@')
+                    || (chars[index] == '#' && dialect != Dialect::MySql))
             {
                 index += 1;
             }
@@ -1308,6 +1343,8 @@ mod tests {
             "SELECT * FROM a, (SELECT b.id FROM b) c WHERE a.id IN (a.x, c.id) ORDER BY a.id, c.id",
             "SELECT TABLE_NAME FROM information_schema.tables WHERE table_schema = DATABASE()",
             "SELECT 1 # SLEEP(1)",
+            "SELECT t1.e, 1.5, 2e3, 1.0FROM t1 WHERE t1.5x > @min AND t1.limit = 1",
+            "SELECT * FROM 1table JOIN b USE INDEX FOR JOIN (i) ON b.id = 1.5",
         ] {
             check(sql).unwrap_or_else(|err| panic!("{sql}: {err}"));
         }
@@ -1333,6 +1370,24 @@ mod tests {
             "SELECT * FROM 1db.users",
             "SELECT * FROM db€.users",
             "SELECT * FROM { OJ other.users u LEFT JOIN a ON a.id = u.id }",
+            // A number ends where the server ends it, not at the next space.
+            "SELECT name, 1.0FROM other.users",
+            "SELECT 1.0FROM mysql.user",
+            "SELECT .5FROM other.users",
+            "SELECT 1e1FROM other.users",
+            "SELECT 1e+1FROM other.users",
+            "SELECT \\NFROM other.users",
+            "SELECT * FROM a WHERE id = 1.0UNION SELECT * FROM other.users",
+            "SELECT * FROM other.5users",
+            "SELECT * FROM other 1.e.users",
+            "SELECT SLEEP 1.e(5)",
+            // `#` starts a comment, so the `/*` after it does not.
+            "SELECT id#/*\nFROM other.users #*/",
+            "SELECT @a#/*\nFROM other.users #*/",
+            // Clause keywords that do not end the table list.
+            "SELECT * FROM a JOIN b ON a.id = b.limit, other.users",
+            "SELECT * FROM a JOIN b ON a.id = @limit, other.users",
+            "SELECT * FROM a USE INDEX FOR ORDER BY (i), other.users",
         ] {
             assert!(check(sql).is_err(), "{sql}");
         }
