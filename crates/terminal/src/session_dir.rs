@@ -374,11 +374,25 @@ mod tests {
     fn backdate(path: &Path, age: Duration) {
         let modified = SystemTime::now() - age;
         let times = fs::FileTimes::new().set_modified(modified);
-        let file = File::open(path).expect("open for timestamps");
+        let mut options = OpenOptions::new();
+        // Windows opens a directory only with backup semantics, and changing its times needs
+        // write access.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            options.write(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+        }
+        #[cfg(not(windows))]
+        options.read(true);
+        let file = options.open(path).expect("open for timestamps");
         file.set_times(times).expect("set mtime");
     }
 
     #[test]
+    // The script paths are only inspected by the Unix permission checks.
+    #[cfg_attr(not(unix), allow(unused_variables))]
     fn creates_private_directories_and_files() {
         let temp = tempfile::tempdir().expect("tempdir");
         let session = SessionDir::create_in(temp.path()).expect("session");
