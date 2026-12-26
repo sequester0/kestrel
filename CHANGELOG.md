@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-26
+
+### Changed
+
+- SQL Console: isolate execution sessions per console tab for PostgreSQL and SQL Server while keeping catalog metadata shared, preventing `SET`, temporary tables, open transactions, and slow queries from bleeding across tabs.
+
+### Fixed
+
+- PostgreSQL: preserve open user transactions (`BEGIN` / `COMMIT AND CHAIN` / `BEGIN READ ONLY`) during writable `SELECT` execution using `NO SCROLL CURSOR` + `FETCH` instead of wrapping in an implicit `START TRANSACTION ... COMMIT`, and respect `default_transaction_read_only`.
+
 ## [0.1.1] - 2026-12-25
 
 ### Fixed
@@ -37,6 +47,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Multi-OS release builds for Windows (x86_64), macOS (Apple Silicon and Intel), and Linux (x86_64 and ARM64) with `SHA256SUMS.txt`.
 - Offline demo mode (`--demo` and `KESTREL_DEMO_VIEW`) with sample data for every supported service.
 
-[Unreleased]: https://github.com/sequester0/kestrel/compare/v0.1.1...main
+[Unreleased]: https://github.com/sequester0/kestrel/compare/v0.1.2...main
+[0.1.2]: https://github.com/sequester0/kestrel/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/sequester0/kestrel/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/sequester0/kestrel/releases/tag/v0.1.0
