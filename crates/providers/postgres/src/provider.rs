@@ -1,17 +1,18 @@
 //! `tokio-postgres` backed [`SqlProvider`] implementation.
 //!
-//! The provider keeps two connections. `meta` is opened eagerly and serves `test_connection` and
-//! catalog queries with a short timeout. `exec` is opened lazily on the first query and is
-//! serialized behind a mutex; when it dies it is transparently reconnected. Read-only mode is
-//! enforced twice: the string guard runs before any I/O and, when active, the query itself runs in
-//! a `READ ONLY` transaction.
+//! The provider keeps a catalog connection (`meta`) plus one lazily opened execution connection
+//! per session (`exec`). `meta` is opened eagerly and serves `test_connection` and catalog queries
+//! with a short timeout; each session's `exec` is serialized behind its own mutex, reconnects
+//! transparently when it dies, and is closed by `disconnect` or when its session is dropped.
+//! Read-only mode is enforced twice: the string guard runs before any I/O and, when active, the
+//! query itself runs in a `READ ONLY` transaction.
 
 use std::collections::HashMap;
 use std::error::Error;
 use std::future::Future;
 use std::pin::pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -159,28 +160,66 @@ impl Drop for PgConn {
     }
 }
 
-/// PostgreSQL connection provider.
-pub struct PostgresProvider {
+/// State shared by the base provider and every per-tab execution session it opens.
+struct Shared {
     id: Uuid,
     read_only: bool,
     closed: AtomicBool,
     config: Config,
     tls: TlsSetup,
     meta: Mutex<Option<PgConn>>,
-    exec: Mutex<Option<PgConn>>,
+    sessions: std::sync::Mutex<Vec<Weak<Mutex<Option<PgConn>>>>>,
+}
+
+impl Shared {
+    fn register_session(&self, slot: &Arc<Mutex<Option<PgConn>>>) {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sessions.retain(|session| session.strong_count() > 0);
+        sessions.push(Arc::downgrade(slot));
+    }
+
+    fn live_sessions(&self) -> Vec<Arc<Mutex<Option<PgConn>>>> {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sessions.retain(|session| session.strong_count() > 0);
+        sessions.iter().filter_map(Weak::upgrade).collect()
+    }
+}
+
+/// PostgreSQL connection provider.
+pub struct PostgresProvider {
+    shared: Arc<Shared>,
+    exec: Arc<Mutex<Option<PgConn>>>,
 }
 
 impl PostgresProvider {
     async fn open(config: Config, id: Uuid, read_only: bool, tls: TlsSetup) -> CoreResult<Self> {
         let meta = PgConn::connect(&config, &tls).await?;
-        Ok(Self {
+        let shared = Arc::new(Shared {
             id,
             read_only,
             closed: AtomicBool::new(false),
             config,
             tls,
             meta: Mutex::new(Some(meta)),
-            exec: Mutex::new(None),
+            sessions: std::sync::Mutex::new(Vec::new()),
+        });
+        let exec = Arc::new(Mutex::new(None));
+        shared.register_session(&exec);
+        Ok(Self { shared, exec })
+    }
+
+    fn new_session(self: &Arc<Self>) -> Arc<Self> {
+        let exec = Arc::new(Mutex::new(None));
+        self.shared.register_session(&exec);
+        Arc::new(Self {
+            shared: Arc::clone(&self.shared),
+            exec,
         })
     }
 
@@ -205,7 +244,7 @@ impl PostgresProvider {
     }
 
     fn ensure_open(&self) -> CoreResult<()> {
-        if self.closed.load(Ordering::SeqCst) {
+        if self.shared.closed.load(Ordering::SeqCst) {
             return Err(CoreError::Connection("disconnected".to_string()));
         }
         Ok(())
@@ -217,7 +256,7 @@ impl PostgresProvider {
             .is_some_and(|connection| !connection.client.is_closed());
         if !alive {
             *slot = None;
-            *slot = Some(PgConn::connect(&self.config, &self.tls).await?);
+            *slot = Some(PgConn::connect(&self.shared.config, &self.shared.tls).await?);
         }
         slot.as_ref()
             .ok_or_else(|| CoreError::Internal("missing meta connection".to_string()))
@@ -225,7 +264,8 @@ impl PostgresProvider {
 
     async fn meta_query(&self, sql: &str, params: &[&(dyn ToSql + Sync)]) -> CoreResult<Vec<Row>> {
         self.ensure_open()?;
-        let mut guard = self.meta.lock().await;
+        let mut guard = self.shared.meta.lock().await;
+        self.ensure_open()?;
         let connection = self.ensure_meta(&mut guard).await?;
         tokio::time::timeout(META_TIMEOUT, connection.client.query(sql, params))
             .await
@@ -234,9 +274,22 @@ impl PostgresProvider {
     }
 
     async fn disconnect_inner(&self) {
-        self.closed.store(true, Ordering::SeqCst);
-        *self.exec.lock().await = None;
-        *self.meta.lock().await = None;
+        self.shared.closed.store(true, Ordering::SeqCst);
+        let sessions = self.shared.live_sessions();
+        let mut busy = Vec::new();
+        for slot in sessions {
+            match slot.try_lock() {
+                Ok(mut guard) => {
+                    guard.take();
+                }
+                Err(_) => busy.push(Arc::clone(&slot)),
+            };
+        }
+        *self.shared.meta.lock().await = None;
+        for slot in busy {
+            let mut guard = slot.lock().await;
+            guard.take();
+        }
     }
 
     async fn load_diagram_tables(
@@ -323,7 +376,7 @@ impl PostgresProvider {
 #[async_trait]
 impl ConnectionProvider for PostgresProvider {
     fn id(&self) -> Uuid {
-        self.id
+        self.shared.id
     }
 
     fn kind(&self) -> ServiceKind {
@@ -331,12 +384,13 @@ impl ConnectionProvider for PostgresProvider {
     }
 
     fn read_only(&self) -> bool {
-        self.read_only
+        self.shared.read_only
     }
 
     async fn test_connection(&self) -> CoreResult<()> {
         self.ensure_open()?;
-        let mut guard = self.meta.lock().await;
+        let mut guard = self.shared.meta.lock().await;
+        self.ensure_open()?;
         let connection = self.ensure_meta(&mut guard).await?;
         tokio::time::timeout(META_TIMEOUT, connection.client.simple_query("SELECT 1"))
             .await
@@ -564,6 +618,10 @@ impl SqlProvider for PostgresProvider {
         }
     }
 
+    fn open_session(self: Arc<Self>) -> Option<Arc<dyn SqlProvider>> {
+        Some(self.new_session())
+    }
+
     async fn execute(&self, request: QueryRequest) -> CoreResult<TabularResult> {
         self.ensure_open()?;
         // A token cancelled before the query started means the caller already gave up; running
@@ -576,7 +634,7 @@ impl SqlProvider for PostgresProvider {
             return Err(CoreError::Cancelled);
         }
         // Layer 1: reject write SQL before opening a connection or touching the network.
-        let read_only = sql_guard::enforce(&request, self.read_only)?;
+        let read_only = sql_guard::enforce(&request, self.shared.read_only)?;
         let max_rows = request
             .max_rows
             .unwrap_or(DEFAULT_MAX_ROWS)
@@ -590,7 +648,7 @@ impl SqlProvider for PostgresProvider {
             .as_ref()
             .is_some_and(|connection| !connection.client.is_closed());
         if !alive {
-            *guard = Some(PgConn::connect(&self.config, &self.tls).await?);
+            *guard = Some(PgConn::connect(&self.shared.config, &self.shared.tls).await?);
         }
         // Take the connection out of the slot so the query future can borrow the client mutably
         // (transactions need `&mut Client`) while cancellation still works through a copied token.
@@ -598,7 +656,7 @@ impl SqlProvider for PostgresProvider {
             .take()
             .ok_or_else(|| CoreError::Internal("missing exec connection".to_string()))?;
         let cancel_token = connection.cancel.clone();
-        let tls = self.tls.clone();
+        let tls = self.shared.tls.clone();
 
         let cancel_wait = async {
             match &request.cancel {
@@ -644,7 +702,7 @@ impl SqlProvider for PostgresProvider {
         let mut outcome = outcome;
         if let Ok(statement_outcome) = &mut outcome
             && request.resolve_edit_target
-            && !self.read_only
+            && !self.shared.read_only
         {
             if statement_outcome.in_transaction {
                 // The editability lookup would run on the user's open transaction; a failed or
@@ -692,7 +750,7 @@ impl SqlProvider for PostgresProvider {
         {
             return Err(CoreError::Cancelled);
         }
-        let effective_read_only = req.effective_read_only(self.read_only);
+        let effective_read_only = req.effective_read_only(self.shared.read_only);
         // Reject non-explainable SQL before opening a connection or touching the network.
         ensure_explainable(&req.sql, req.mode, effective_read_only, Dialect::Postgres)?;
 
@@ -700,7 +758,7 @@ impl SqlProvider for PostgresProvider {
 
         // The explain session is dedicated to this request: reusing the console connection would
         // roll back any transaction the user has open.
-        let connect = PgConn::connect(&self.config, &self.tls);
+        let connect = PgConn::connect(&self.shared.config, &self.shared.tls);
         let cancel_wait = async {
             match &req.cancel {
                 Some(token) => token.cancelled().await,
@@ -714,7 +772,7 @@ impl SqlProvider for PostgresProvider {
         };
 
         let cancel_token = connection.cancel.clone();
-        let tls = self.tls.clone();
+        let tls = self.shared.tls.clone();
         let explain_result = {
             let work = explain_with_connection(&mut connection.client, &req, effective_read_only);
             tokio::pin!(work);
@@ -747,15 +805,17 @@ impl SqlProvider for PostgresProvider {
     }
 
     async fn apply_edits(&self, batch: EditBatch) -> CoreResult<EditOutcome> {
-        ensure_writable(self.read_only || batch.read_only)?;
+        ensure_writable(self.shared.read_only || batch.read_only)?;
         validate_batch(&batch)?;
         self.ensure_open()?;
 
         let deadline = tokio::time::Instant::now() + EDIT_TIMEOUT;
-        let mut connection =
-            tokio::time::timeout_at(deadline, PgConn::connect(&self.config, &self.tls))
-                .await
-                .map_err(|_| CoreError::Timeout)??;
+        let mut connection = tokio::time::timeout_at(
+            deadline,
+            PgConn::connect(&self.shared.config, &self.shared.tls),
+        )
+        .await
+        .map_err(|_| CoreError::Timeout)??;
 
         let tx = tokio::time::timeout_at(deadline, connection.client.transaction())
             .await
@@ -905,15 +965,17 @@ impl SqlAdminProvider for PostgresProvider {
     }
 
     async fn apply_role_change(&self, change: RoleChange) -> CoreResult<()> {
-        ensure_writable(self.read_only)?;
+        ensure_writable(self.shared.read_only)?;
         validate_role_change(&change).map_err(validation_error)?;
         self.ensure_open()?;
 
         let deadline = tokio::time::Instant::now() + EDIT_TIMEOUT;
-        let mut connection =
-            tokio::time::timeout_at(deadline, PgConn::connect(&self.config, &self.tls))
-                .await
-                .map_err(|_| CoreError::Timeout)??;
+        let mut connection = tokio::time::timeout_at(
+            deadline,
+            PgConn::connect(&self.shared.config, &self.shared.tls),
+        )
+        .await
+        .map_err(|_| CoreError::Timeout)??;
 
         let tx = tokio::time::timeout_at(deadline, connection.client.transaction())
             .await
@@ -2569,15 +2631,142 @@ mod tests {
         };
         let profile = profile(auth, read_only);
         let config = crate::config::build_config(&profile, None).expect("config must build");
-        PostgresProvider {
+        let shared = Arc::new(Shared {
             id: profile.id,
             read_only,
             closed: AtomicBool::new(false),
             config,
             tls: TlsSetup::None,
             meta: Mutex::new(None),
-            exec: Mutex::new(None),
+            sessions: std::sync::Mutex::new(Vec::new()),
+        });
+        let exec = Arc::new(Mutex::new(None));
+        shared.register_session(&exec);
+        PostgresProvider { shared, exec }
+    }
+
+    #[test]
+    fn open_session_shares_shared_state_with_distinct_exec_slot() {
+        let provider = Arc::new(offline(false));
+        let session = provider.new_session();
+
+        assert!(
+            Arc::ptr_eq(&provider.shared, &session.shared),
+            "sessions must share catalog, settings and shutdown state"
+        );
+        assert!(
+            !Arc::ptr_eq(&provider.exec, &session.exec),
+            "each session must own its execution connection slot"
+        );
+        let slots: Vec<_> = provider.shared.live_sessions();
+        assert_eq!(slots.len(), 2);
+        assert_eq!(
+            slots
+                .iter()
+                .filter(|slot| Arc::ptr_eq(slot, &provider.exec))
+                .count(),
+            1
+        );
+        assert!(slots.iter().any(|slot| Arc::ptr_eq(slot, &session.exec)));
+    }
+
+    #[tokio::test]
+    async fn read_only_sessions_reject_writes() {
+        let provider = Arc::new(offline(true));
+        let session = provider.clone().open_session().expect("postgres sessions");
+        let err = session
+            .execute(QueryRequest::new("DELETE FROM users"))
+            .await
+            .expect_err("read-only sessions must reject writes");
+        assert!(matches!(err, CoreError::ReadOnlyViolation(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn disconnect_closes_existing_sessions_and_blocks_new_ones() {
+        let provider = Arc::new(offline(false));
+        let existing = provider.clone().open_session().expect("postgres sessions");
+        provider.disconnect().await.expect("disconnect");
+
+        assert!(matches!(
+            existing.execute(QueryRequest::new("SELECT 1")).await,
+            Err(CoreError::Connection(_))
+        ));
+        let late = provider
+            .clone()
+            .open_session()
+            .expect("postgres sessions still answer lazily");
+        assert!(matches!(
+            late.execute(QueryRequest::new("SELECT 1")).await,
+            Err(CoreError::Connection(_))
+        ));
+        assert!(matches!(
+            provider.test_connection().await,
+            Err(CoreError::Connection(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn disconnect_clears_idle_siblings_while_waiting_for_busy_sessions() {
+        let provider = Arc::new(offline(false));
+        let busy = provider.new_session();
+        let idle = provider.new_session();
+        let busy_guard = busy.exec.lock().await;
+
+        let mut disconnect = {
+            let provider = Arc::clone(&provider);
+            tokio::spawn(async move { provider.disconnect().await })
+        };
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(
+            !disconnect.is_finished(),
+            "disconnect must wait for the busy session"
+        );
+        let idle_guard = idle
+            .exec
+            .try_lock()
+            .expect("idle sibling slot must not be held while waiting");
+        assert!(
+            idle_guard.is_none(),
+            "idle sibling session must be cleared before waiting for busy sessions"
+        );
+        drop(idle_guard);
+
+        drop(busy_guard);
+        tokio::time::timeout(Duration::from_secs(1), &mut disconnect)
+            .await
+            .expect("disconnect must finish once the busy session is released")
+            .expect("disconnect task")
+            .expect("disconnect");
+
+        for session in [busy, idle] {
+            assert!(matches!(
+                session.execute(QueryRequest::new("SELECT 1")).await,
+                Err(CoreError::Connection(message)) if message == "disconnected"
+            ));
         }
+        assert!(matches!(
+            provider.test_connection().await,
+            Err(CoreError::Connection(message)) if message == "disconnected"
+        ));
+    }
+
+    #[test]
+    fn dropped_sessions_are_pruned_from_the_registry() {
+        let provider = Arc::new(offline(false));
+        assert_eq!(provider.shared.live_sessions().len(), 1);
+
+        let session = provider.new_session();
+        assert_eq!(provider.shared.live_sessions().len(), 2);
+        drop(session);
+
+        let replacement = provider.new_session();
+        assert_eq!(
+            provider.shared.live_sessions().len(),
+            2,
+            "dead session weak references must be pruned when a new session opens"
+        );
+        assert_eq!(provider.shared.live_sessions().len(), 2);
+        drop(replacement);
     }
 
     fn empty_batch(read_only: bool) -> EditBatch {

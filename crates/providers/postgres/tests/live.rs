@@ -1447,3 +1447,254 @@ async fn loads_diagrams_for_schema_and_table_scopes() {
 
     drop_object_inspection_schema(&provider, &schema).await;
 }
+
+#[tokio::test]
+#[ignore = "requires KESTREL_TEST_POSTGRES_URL"]
+async fn sessions_isolate_set_temp_tables_and_open_transactions() {
+    let Some(provider) = connect(false).await else {
+        eprintln!("skipping: KESTREL_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let provider = Arc::new(provider);
+    let session_a = provider
+        .clone()
+        .open_session()
+        .expect("postgres exposes per-tab sessions");
+    let session_b = provider
+        .clone()
+        .open_session()
+        .expect("postgres exposes per-tab sessions");
+
+    session_a
+        .execute(QueryRequest::new(
+            "SET application_name = 'kestrel_session_a'",
+        ))
+        .await
+        .expect("set application_name on session a");
+    session_b
+        .execute(QueryRequest::new(
+            "SET application_name = 'kestrel_session_b'",
+        ))
+        .await
+        .expect("set application_name on session b");
+    let a_name = session_a
+        .execute(QueryRequest::new("SHOW application_name"))
+        .await
+        .expect("show application_name on session a");
+    let b_name = session_b
+        .execute(QueryRequest::new("SHOW application_name"))
+        .await
+        .expect("show application_name on session b");
+    assert_eq!(text(&a_name.rows[0][0]), "kestrel_session_a");
+    assert_eq!(text(&b_name.rows[0][0]), "kestrel_session_b");
+
+    session_a
+        .execute(QueryRequest::new(
+            "CREATE TEMP TABLE kestrel_session_only (id int)",
+        ))
+        .await
+        .expect("create temp table on session a");
+    session_a
+        .execute(QueryRequest::new(
+            "INSERT INTO kestrel_session_only VALUES (1)",
+        ))
+        .await
+        .expect("insert into temp table on session a");
+    let b_isolated = session_b
+        .execute(QueryRequest::new("SELECT * FROM kestrel_session_only"))
+        .await;
+    assert!(
+        matches!(b_isolated, Err(CoreError::Query(_))),
+        "session a's temp table must not be visible to session b: {b_isolated:?}"
+    );
+
+    session_b
+        .execute(QueryRequest::new(
+            "CREATE TEMP TABLE kestrel_session_only (id int)",
+        ))
+        .await
+        .expect("create same-named temp table on session b");
+    session_b
+        .execute(QueryRequest::new(
+            "INSERT INTO kestrel_session_only VALUES (99)",
+        ))
+        .await
+        .expect("insert into temp table on session b");
+
+    session_a
+        .execute(QueryRequest::new("BEGIN"))
+        .await
+        .expect("begin transaction on session a");
+    session_a
+        .execute(QueryRequest::new(
+            "INSERT INTO kestrel_session_only VALUES (2)",
+        ))
+        .await
+        .expect("insert inside session a transaction");
+
+    // Session b has no open transaction; rolling back there must not touch session a's work.
+    session_b
+        .execute(QueryRequest::new("ROLLBACK"))
+        .await
+        .expect("rollback outside a transaction only issues a warning");
+    let a_count = session_a
+        .execute(QueryRequest::new(
+            "SELECT count(*) AS n FROM kestrel_session_only",
+        ))
+        .await
+        .expect("count on session a");
+    let b_count = session_b
+        .execute(QueryRequest::new(
+            "SELECT count(*) AS n FROM kestrel_session_only",
+        ))
+        .await
+        .expect("count on session b");
+    assert_eq!(a_count.rows[0][0], CellValue::Int(2));
+    assert_eq!(b_count.rows[0][0], CellValue::Int(1));
+
+    session_a
+        .execute(QueryRequest::new("COMMIT"))
+        .await
+        .expect("commit transaction on session a");
+    let a_after = session_a
+        .execute(QueryRequest::new(
+            "SELECT count(*) AS n FROM kestrel_session_only",
+        ))
+        .await
+        .expect("count after commit on session a");
+    assert_eq!(a_after.rows[0][0], CellValue::Int(2));
+
+    drop(session_a);
+    drop(session_b);
+    provider.disconnect().await.expect("disconnect");
+}
+
+#[tokio::test]
+#[ignore = "requires KESTREL_TEST_POSTGRES_URL"]
+async fn dropping_a_session_rolls_back_its_uncommitted_transaction() {
+    let Some(provider) = connect(false).await else {
+        eprintln!("skipping: KESTREL_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let provider = Arc::new(provider);
+    let table = format!("kestrel_session_drop_{}", unique_suffix());
+    provider
+        .execute(QueryRequest::new(format!(
+            "CREATE TABLE {table} (id int PRIMARY KEY, name text NOT NULL)"
+        )))
+        .await
+        .expect("create table");
+
+    let session = provider
+        .clone()
+        .open_session()
+        .expect("postgres exposes per-tab sessions");
+    session
+        .execute(QueryRequest::new("BEGIN"))
+        .await
+        .expect("begin transaction");
+    session
+        .execute(QueryRequest::new(format!(
+            "INSERT INTO {table} VALUES (1, 'uncommitted')"
+        )))
+        .await
+        .expect("insert inside transaction");
+    let inside = session
+        .execute(QueryRequest::new(format!(
+            "SELECT name FROM {table} WHERE id = 1"
+        )))
+        .await
+        .expect("select inside transaction");
+    assert_eq!(text(&inside.rows[0][0]), "uncommitted");
+
+    drop(session);
+
+    // The row lock must be released by rollback when the session connection drops.
+    let mut inserted = false;
+    let mut last_error = None;
+    for _ in 0..100 {
+        let request = QueryRequest::new(format!(
+            "INSERT INTO {table} VALUES (1, 'committed-after-drop')"
+        ))
+        .with_timeout(Duration::from_secs(2));
+        match provider.execute(request).await {
+            Ok(_) => {
+                inserted = true;
+                break;
+            }
+            Err(CoreError::Query(message)) if message.contains("duplicate key") => {
+                panic!("dropped session transaction was not rolled back: {message}");
+            }
+            Err(err) => last_error = Some(err),
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        inserted,
+        "dropping the session did not release its transaction lock: {last_error:?}"
+    );
+
+    let after = provider
+        .execute(QueryRequest::new(format!(
+            "SELECT name FROM {table} WHERE id = 1"
+        )))
+        .await
+        .expect("select after drop");
+    assert_eq!(text(&after.rows[0][0]), "committed-after-drop");
+
+    let _ = provider
+        .execute(QueryRequest::new(format!("DROP TABLE IF EXISTS {table}")))
+        .await;
+    provider.disconnect().await.expect("disconnect");
+}
+
+#[tokio::test]
+#[ignore = "requires KESTREL_TEST_POSTGRES_URL"]
+async fn disconnect_closes_all_sessions() {
+    let Some(provider) = connect(false).await else {
+        eprintln!("skipping: KESTREL_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let provider = Arc::new(provider);
+    let session_a = provider
+        .clone()
+        .open_session()
+        .expect("postgres exposes per-tab sessions");
+    let session_b = provider
+        .clone()
+        .open_session()
+        .expect("postgres exposes per-tab sessions");
+    session_a
+        .execute(QueryRequest::new("SELECT 1"))
+        .await
+        .expect("query on session a");
+    session_b
+        .execute(QueryRequest::new("SELECT 1"))
+        .await
+        .expect("query on session b");
+
+    provider.disconnect().await.expect("disconnect");
+
+    for session in [&session_a, &session_b] {
+        assert!(matches!(
+            session.execute(QueryRequest::new("SELECT 1")).await,
+            Err(CoreError::Connection(_))
+        ));
+    }
+    assert!(matches!(
+        provider.execute(QueryRequest::new("SELECT 1")).await,
+        Err(CoreError::Connection(_))
+    ));
+    assert!(matches!(
+        provider.test_connection().await,
+        Err(CoreError::Connection(_))
+    ));
+    let late = provider
+        .clone()
+        .open_session()
+        .expect("opening a session stays lazy");
+    assert!(matches!(
+        late.execute(QueryRequest::new("SELECT 1")).await,
+        Err(CoreError::Connection(_))
+    ));
+}

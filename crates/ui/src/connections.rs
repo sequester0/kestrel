@@ -691,6 +691,25 @@ impl ConnectionManager {
             .and_then(|db_session| sql_of(&db_session.state))
     }
 
+    /// Whether `id` still serves `candidate` through its primary session or any secondary
+    /// database session.
+    pub fn has_sql_provider(&self, id: Uuid, candidate: &Arc<dyn SqlProvider>) -> bool {
+        let Some(session) = self.sessions.get(&id) else {
+            return false;
+        };
+        let holds = |state: &SessionState| {
+            matches!(
+                state,
+                SessionState::Ready { sql: Some(sql), .. } if Arc::ptr_eq(sql, candidate)
+            )
+        };
+        holds(&session.state)
+            || session
+                .db_sessions
+                .values()
+                .any(|db_session| holds(&db_session.state))
+    }
+
     /// The SQL administration capability that serves `database`.
     ///
     /// Mirrors [`Self::sql_for_database`]: `None` asks for the database the profile opens on, and
