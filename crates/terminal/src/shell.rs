@@ -160,11 +160,10 @@ pub fn discover_shell() -> PathBuf {
         let root = std::env::var_os("SystemRoot")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-        return root
-            .join("System32")
+        root.join("System32")
             .join("WindowsPowerShell")
             .join("v1.0")
-            .join("powershell.exe");
+            .join("powershell.exe")
     }
 
     #[cfg(unix)]
