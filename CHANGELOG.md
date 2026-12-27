@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- macOS: a standard menu bar (Kestrel, File, Edit, View, Window), `Cmd+Q`, `Cmd+H`, `Cmd+M`, `Cmd+W` to close the active tab, and an app icon in the packaged `.app`.
+
+### Changed
+
+- macOS: shortcuts use `Cmd` instead of `Ctrl`, and on-screen hints show the Mac keys. New query console is `Cmd+T`; completions (`Ctrl+Space`) and row preview (`Ctrl+Q`) stay on `Ctrl`. Shortcuts on Windows and Linux are unchanged.
+- macOS: closing the window quits Kestrel, as on Windows and Linux, instead of leaving it running without a window.
+
+### Fixed
+
+- macOS: `Cmd+C` and `Cmd+V` work in the embedded Kubernetes terminal.
+- macOS: the title bar no longer leaves an empty gap on the left in full screen.
+
 ## [0.2.0] - 2026-12-27
 
 ### Added

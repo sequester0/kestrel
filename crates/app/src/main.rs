@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
-    AppContext as _, Bounds, TaskExt as _, WindowBounds, WindowOptions, point, px, size,
+    AppContext as _, Bounds, QuitMode, TaskExt as _, WindowBounds, WindowOptions, point, px, size,
 };
 use kestrel_ai::OpenAiAssistant;
 use kestrel_core::{
@@ -26,6 +26,8 @@ use tracing_subscriber::EnvFilter;
 
 mod demo;
 mod icon_assets;
+#[cfg(target_os = "macos")]
+mod mac_menu;
 #[cfg(windows)]
 mod win_icon;
 
@@ -241,6 +243,11 @@ fn main() {
                 cx.set_global(SharedSessionStore(store));
             }
             kestrel_ui::init(cx);
+            #[cfg(target_os = "macos")]
+            mac_menu::init(cx);
+            // Kestrel has one window and restores its session on the next start, so closing the
+            // window quits on macOS too instead of leaving an app without a window behind.
+            cx.set_quit_mode(QuitMode::LastWindowClosed);
 
             let mut options = WindowOptions {
                 window_bounds: Some(window_bounds),

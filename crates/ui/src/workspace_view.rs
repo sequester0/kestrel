@@ -60,6 +60,7 @@ use crate::session::{
     SavedSidebar, SavedTab, SavedWindow, SessionStore, SharedSessionStore, WorkspaceSession,
     restore_plan,
 };
+use crate::shortcuts;
 use crate::state::{AppServices, ProfilesEvent, ProfilesModel, StatusMessage};
 use crate::status_bar::StatusBarView;
 use crate::theme;
@@ -67,7 +68,13 @@ use crate::update::{UpdateEvent, UpdateModel};
 
 gpui_kit::actions!(
     kestrel,
-    [NewConnection, ToggleTheme, ToggleSidebar, ToggleCopilot]
+    [
+        CloseTab,
+        NewConnection,
+        ToggleTheme,
+        ToggleSidebar,
+        ToggleCopilot
+    ]
 );
 
 /// Default width of the object explorer sidebar.
@@ -1413,14 +1420,20 @@ impl WorkspaceView {
 
     /// First-run center view: product hero, starting actions and keyboard shortcuts.
     fn render_welcome(&self, cx: &mut Context<Self>) -> AnyElement {
-        const SHORTCUTS: [(&str, &str); 7] = [
-            ("New connection", "Ctrl+N"),
-            ("New query console", "Ctrl+Shift+Q"),
-            ("Run query", "Ctrl+Enter"),
-            ("Cancel query", "Esc"),
-            ("Expand snippet", "Tab"),
-            ("Completions", "Ctrl+Space"),
-            ("Toggle theme", "Ctrl+Shift+T"),
+        let shortcut_rows: [(&str, SharedString); 7] = [
+            (
+                "New connection",
+                shortcuts::label(shortcuts::NEW_CONNECTION),
+            ),
+            (
+                "New query console",
+                shortcuts::label(shortcuts::NEW_QUERY_CONSOLE),
+            ),
+            ("Run query", shortcuts::label(shortcuts::RUN_QUERY)),
+            ("Cancel query", "Esc".into()),
+            ("Expand snippet", "Tab".into()),
+            ("Completions", shortcuts::label(shortcuts::SHOW_COMPLETIONS)),
+            ("Toggle theme", shortcuts::label(shortcuts::TOGGLE_THEME)),
         ];
         const BRAND_STRIP: [ServiceKind; 9] = [
             ServiceKind::Postgres,
@@ -1515,9 +1528,9 @@ impl WorkspaceView {
                     ),
             );
 
-        let mut shortcuts = v_flex().w_full().min_w_0().gap_2();
-        for (label, keys) in SHORTCUTS {
-            shortcuts = shortcuts.child(
+        let mut shortcut_list = v_flex().w_full().min_w_0().gap_2();
+        for (label, keys) in shortcut_rows {
+            shortcut_list = shortcut_list.child(
                 h_flex()
                     .justify_between()
                     .items_center()
@@ -1556,7 +1569,7 @@ impl WorkspaceView {
             .border_color(theme.border)
             .debug_selector(|| "welcome-shortcuts".to_string())
             .child(div().text_sm().font_semibold().child("Keyboard Shortcuts"))
-            .child(shortcuts);
+            .child(shortcut_list);
 
         let content = v_flex().w_full().max_w(px(680.)).gap_6().child(hero).child(
             h_flex()
@@ -4095,6 +4108,22 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// Closes the active center tab and focuses the next one, so the shortcut can be repeated.
+    fn close_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel_id) = self.center_tabs(Some(window), cx).1 else {
+            return;
+        };
+        self.close_tab(panel_id, window, cx);
+        let next = self
+            .center_tabs(None, cx)
+            .1
+            .and_then(|panel_id| self.dock_area.read(cx).panel(panel_id))
+            .map(|panel| panel.focus_handle(cx));
+        if let Some(next) = next {
+            next.focus(window, cx);
+        }
+    }
+
     /// Closes the terminal, log, resource and diagram tabs of a deleted profile.
     fn close_connection_extras(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         let terminal_keys: Vec<EntityId> = self
@@ -5202,7 +5231,7 @@ impl WorkspaceView {
         .detach();
     }
 
-    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let active_theme_id = theme::active_theme_id(cx);
         let all_themes = theme::list_themes();
@@ -5220,6 +5249,11 @@ impl WorkspaceView {
         TitleBar::new()
             .bg(theme.title_bar)
             .border_color(theme.title_bar)
+            // Full screen hides the macOS window buttons, so the room kept for them goes too.
+            .when(
+                cfg!(target_os = "macos") && window.is_fullscreen(),
+                |title_bar| title_bar.pl(px(12.)),
+            )
             .child(
                 h_flex()
                     .flex_1()
@@ -5230,11 +5264,15 @@ impl WorkspaceView {
                     .child(
                         h_flex().occlude().child(
                             Button::new("titlebar-toggle-sidebar")
+                                .debug_selector(|| "titlebar-toggle-sidebar".to_string())
                                 .ghost()
                                 .small()
                                 .icon(IconName::PanelLeft)
                                 .accessibility_label("Toggle sidebar")
-                                .tooltip("Toggle sidebar (Ctrl+B)")
+                                .tooltip(format!(
+                                    "Toggle sidebar ({})",
+                                    shortcuts::label(shortcuts::TOGGLE_SIDEBAR)
+                                ))
                                 .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
                         ),
                     )
@@ -5256,7 +5294,10 @@ impl WorkspaceView {
                             .icon(Icon::from(Lucide::Sparkles))
                             .selected(self.copilot_open)
                             .accessibility_label("Toggle AI Copilot")
-                            .tooltip("Toggle AI Copilot (Ctrl+Shift+I)")
+                            .tooltip(format!(
+                                "Toggle AI Copilot ({})",
+                                shortcuts::label(shortcuts::TOGGLE_COPILOT)
+                            ))
                             .debug_selector(|| "titlebar-copilot-toggle".to_string())
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_copilot(cx))),
                     )
@@ -5266,7 +5307,10 @@ impl WorkspaceView {
                             .ghost()
                             .icon(Icon::from(Lucide::Contrast))
                             .accessibility_label("Theme")
-                            .tooltip("Switch theme (Ctrl+Shift+T)")
+                            .tooltip(format!(
+                                "Switch theme ({})",
+                                shortcuts::label(shortcuts::TOGGLE_THEME)
+                            ))
                             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
                                 let mut menu = menu.min_w(px(230.));
                                 for entry in &builtin_themes {
@@ -5479,7 +5523,7 @@ impl WorkspaceView {
 }
 
 impl Render for WorkspaceView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
 
         v_flex()
@@ -5488,6 +5532,9 @@ impl Render for WorkspaceView {
             .bg(islands::canvas(cx))
             .text_color(theme.foreground)
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
+                this.close_active_tab(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &NewConnection, window, cx| {
                 this.open_service_picker(window, cx);
             }))
@@ -5503,7 +5550,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|this, _: &ToggleCopilot, _, cx| {
                 this.toggle_copilot(cx);
             }))
-            .child(self.render_title_bar(cx))
+            .child(self.render_title_bar(window, cx))
             .child(self.render_workspace_body(cx))
             .child(self.status_bar.clone())
     }
@@ -5562,7 +5609,7 @@ mod tests {
     use crate::state::AppServices;
     use crate::update::test_support::FakeUpdateService;
     use crate::update::{UpdateServices, UpdateState};
-    use crate::{NewConnection, NewQueryConsole, ToggleCopilot, ToggleSidebar};
+    use crate::{CloseTab, NewConnection, NewQueryConsole, ToggleCopilot, ToggleSidebar};
 
     #[test]
     fn only_sql_server_kinds_use_the_sql_panel() {
@@ -7614,6 +7661,50 @@ mod tests {
             Some("Select a PostgreSQL or MSSQL connection".to_string()),
             "NewQueryConsole still reaches the workspace while the empty dock is focused"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui_kit::test]
+    fn full_screen_moves_the_title_to_the_left_edge(cx: &mut TestAppContext) {
+        let (_workspace, vcx) = build_workspace(cx, vec![test_profile("local")]);
+        render_workspace(vcx);
+        let left = |vcx: &mut VisualTestContext| {
+            vcx.debug_bounds("titlebar-toggle-sidebar")
+                .expect("the sidebar button is painted")
+                .left()
+        };
+        assert!(left(vcx) >= px(80.), "window buttons keep their room");
+
+        vcx.update(|window, _| window.toggle_fullscreen());
+        render_workspace(vcx);
+        assert!(left(vcx) < px(20.));
+    }
+
+    #[gpui_kit::test]
+    fn close_tab_action_closes_only_the_active_tab(cx: &mut TestAppContext) {
+        let profile = test_profile("local");
+        let id = profile.id;
+        let (workspace, vcx) = build_workspace(cx, vec![profile]);
+        open_new_console(&workspace, vcx, id, None);
+        open_new_console(&workspace, vcx, id, None);
+        render_workspace(vcx);
+        let (tabs, active) = workspace.read_with(vcx, |this, cx| this.center_tabs(None, cx));
+        let active = active.expect("a console tab is active");
+        assert_eq!(tabs.len(), 2);
+
+        vcx.update(|window, cx| window.dispatch_action(Box::new(CloseTab), cx));
+        vcx.run_until_parked();
+        let (tabs, _) = workspace.read_with(vcx, |this, cx| this.center_tabs(None, cx));
+        assert_eq!(tabs.len(), 1);
+        assert!(!tabs.contains(&active));
+
+        render_workspace(vcx);
+        for _ in 0..2 {
+            vcx.update(|window, cx| window.dispatch_action(Box::new(CloseTab), cx));
+            render_workspace(vcx);
+        }
+        let (tabs, _) = workspace.read_with(vcx, |this, cx| this.center_tabs(None, cx));
+        assert!(tabs.is_empty(), "closing with no tab left does nothing");
     }
 
     #[gpui_kit::test]

@@ -19,9 +19,9 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::dialog::{DialogClose, DialogFooter};
 use gpui_kit::component::dock::{BasePanel, Panel as DockPanel, PanelEvent, TitleStyle};
 use gpui_kit::component::input::{
-    Editor, EditorState, GutterDecoration, GutterDecorationCollection, Input, InputEditsEvent,
-    InputEvent, InputState, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle,
-    RopeExt as _,
+    self, Editor, EditorState, GutterDecoration, GutterDecorationCollection, Input,
+    InputEditsEvent, InputEvent, InputState, RangeDecoration, RangeDecorationCollection,
+    RangeDecorationStyle, RopeExt as _,
 };
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -66,6 +66,7 @@ use crate::panels::sql_execution::{self, QueryExecutionMode};
 use crate::panels::sql_snippets;
 use crate::runtime;
 use crate::session::{OpenedTableSource, ResultSplitOrientation, SavedTab};
+use crate::shortcuts;
 use crate::state::{AppServices, ProfilesModel, StatusMessage};
 use crate::syntax::ensure_languages_registered;
 
@@ -1661,7 +1662,10 @@ impl SqlPanel {
         };
         let Some(name) = candidate else {
             self.show_local_notice(
-                "Place the caret on a table or view name and press Alt+F1",
+                format!(
+                    "Place the caret on a table or view name and press {}",
+                    shortcuts::label(shortcuts::SHOW_OBJECT_INFO)
+                ),
                 cx,
             );
             return;
@@ -4268,8 +4272,14 @@ impl SqlPanel {
                                     theme.muted_foreground.opacity(0.45)
                                 }),
                         )
-                        .tooltip("Back (Alt+Left)")
-                        .accessibility_label("Back (Alt+Left)")
+                        .tooltip(format!(
+                            "Back ({})",
+                            shortcuts::label(shortcuts::RESULT_BACK)
+                        ))
+                        .accessibility_label(format!(
+                            "Back ({})",
+                            shortcuts::label(shortcuts::RESULT_BACK)
+                        ))
                         .disabled(!can_go_back)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.go_back(window, cx);
@@ -4288,8 +4298,14 @@ impl SqlPanel {
                                 theme.muted_foreground.opacity(0.45)
                             },
                         ))
-                        .tooltip("Forward (Alt+Right)")
-                        .accessibility_label("Forward (Alt+Right)")
+                        .tooltip(format!(
+                            "Forward ({})",
+                            shortcuts::label(shortcuts::RESULT_FORWARD)
+                        ))
+                        .accessibility_label(format!(
+                            "Forward ({})",
+                            shortcuts::label(shortcuts::RESULT_FORWARD)
+                        ))
                         .disabled(!can_go_forward)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.go_forward(window, cx);
@@ -4388,7 +4404,10 @@ impl SqlPanel {
                     .compact()
                     .debug_selector(|| "sql-set-null".to_string())
                     .label("Set NULL")
-                    .tooltip("Set selected cell to NULL (Ctrl+Delete)")
+                    .tooltip(format!(
+                        "Set selected cell to NULL ({})",
+                        shortcuts::label(shortcuts::SET_CELL_NULL)
+                    ))
                     .accessibility_label("Set selected cell to NULL")
                     .disabled(!can_set_null)
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -4408,7 +4427,10 @@ impl SqlPanel {
                     } else {
                         theme.muted_foreground.opacity(0.45)
                     }))
-                    .tooltip("Copy selected cell (Ctrl+C)")
+                    .tooltip(format!(
+                        "Copy selected cell ({})",
+                        shortcuts::label(shortcuts::COPY_CELL)
+                    ))
                     .accessibility_label("Copy selected cell")
                     .disabled(!can_copy)
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -4610,7 +4632,10 @@ impl SqlPanel {
                     .rounded_full()
                     .h(px(26.))
                     .debug_selector(|| "sql-run".to_string())
-                    .tooltip("Run query (Ctrl+Enter)")
+                    .tooltip(format!(
+                        "Run query ({})",
+                        shortcuts::label(shortcuts::RUN_QUERY)
+                    ))
                     .accessibility_label("Run query")
                     .disabled(!can_run)
                     .on_click(cx.listener(|this, _, window, cx| this.run_query(window, cx)))
@@ -4865,7 +4890,10 @@ impl SqlPanel {
             .ghost()
             .small()
             .debug_selector(|| "sql-execution-mode".to_string())
-            .tooltip("Ctrl+Enter execution mode")
+            .tooltip(format!(
+                "{} execution mode",
+                shortcuts::label(shortcuts::RUN_QUERY)
+            ))
             .accessibility_label(format!("Execution mode: {}", current_mode.label()))
             .child(
                 h_flex()
@@ -4890,7 +4918,12 @@ impl SqlPanel {
                     ),
             )
             .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
-                let mut menu = menu.label("Execute on Ctrl+Enter").min_w(px(190.));
+                let mut menu = menu
+                    .label(format!(
+                        "Execute on {}",
+                        shortcuts::label(shortcuts::RUN_QUERY)
+                    ))
+                    .min_w(px(190.));
                 for mode in QueryExecutionMode::ALL {
                     let item_panel = panel.clone();
                     menu = menu.item(
@@ -5394,6 +5427,10 @@ impl SqlPanel {
                 .size_full()
                 .min_h_0()
                 .on_action(cx.listener(Self::on_copy_cell))
+                // The macOS Edit menu sends the text input's copy action.
+                .on_action(cx.listener(|this, _: &input::Copy, window, cx| {
+                    this.on_copy_cell(&CopyCell, window, cx);
+                }))
                 .on_action(cx.listener(Self::on_copy_row))
                 .on_action(cx.listener(Self::on_start_cell_edit))
                 .on_action(cx.listener(Self::on_set_cell_null))
@@ -6391,9 +6428,9 @@ impl SqlPanel {
 
         let mut hints = h_flex().gap_1p5().items_center().flex_shrink_0();
         for (key, label) in [
-            ("Tab", "snippet"),
-            ("Ctrl+Space", "complete"),
-            ("Ctrl+Enter", "run"),
+            (SharedString::from("Tab"), "snippet"),
+            (shortcuts::label(shortcuts::SHOW_COMPLETIONS), "complete"),
+            (shortcuts::label(shortcuts::RUN_QUERY), "run"),
         ] {
             hints = hints.child(
                 h_flex()
@@ -6650,6 +6687,7 @@ mod tests {
     use crate::panels::object_info_view::ObjectInfoState;
     use crate::runtime::TokioRuntime;
     use crate::session::{OpenedTableSource, SavedTab};
+    use crate::shortcuts;
     use crate::state::AppServices;
     use crate::test_support::TestAiAssistant;
 
@@ -7786,7 +7824,7 @@ mod tests {
     }
 
     fn press_ctrl_enter(cx: &mut VisualTestContext) {
-        cx.update(|window, cx| window.press("ctrl-enter", cx));
+        cx.update(|window, cx| window.press(shortcuts::RUN_QUERY, cx));
         cx.run_until_parked();
     }
 
@@ -8909,7 +8947,7 @@ mod tests {
             window.render_frame(cx);
         });
 
-        vcx.update(|window, cx| window.press("ctrl-c", cx));
+        vcx.update(|window, cx| window.press(shortcuts::COPY_CELL, cx));
         let clipboard = vcx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
         assert_eq!(clipboard.as_deref(), Some(long.as_str()));
         assert_eq!(
@@ -8925,7 +8963,7 @@ mod tests {
                 .state()
                 .update(cx, |table, cx| table.set_selected_row(0, cx));
         });
-        vcx.update(|window, cx| window.press("ctrl-shift-c", cx));
+        vcx.update(|window, cx| window.press(shortcuts::COPY_ROW, cx));
         let clipboard = vcx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
         assert_eq!(clipboard.as_deref(), Some(format!("\"{long}\"\t").as_str()));
         assert_eq!(
@@ -10847,7 +10885,10 @@ mod tests {
         assert!(panel.read_with(vcx, |panel, _| panel.info_view.is_none()));
         assert_eq!(
             panel.read_with(vcx, |panel, _| panel.notice.clone().map(|n| n.text)),
-            Some("Place the caret on a table or view name and press Alt+F1".to_string())
+            Some(format!(
+                "Place the caret on a table or view name and press {}",
+                shortcuts::label(shortcuts::SHOW_OBJECT_INFO)
+            ))
         );
 
         let empty_sql = "SELECT   1";
@@ -12859,7 +12900,12 @@ mod tests {
             vcx.run_until_parked();
             if vcx.update(|window, _| {
                 window.try_find_by_label("Go to dbo.ORG").is_some()
-                    && window.try_find_by_label("Quick preview (Ctrl+Q)").is_some()
+                    && window
+                        .try_find_by_label(&format!(
+                            "Quick preview ({})",
+                            shortcuts::label(shortcuts::PREVIEW_ROW)
+                        ))
+                        .is_some()
             }) {
                 menu_ready = true;
                 break;

@@ -38,6 +38,7 @@ use crate::icons::{Lucide, service_brand_icon};
 use crate::panels::result_table::ResultTable;
 use crate::runtime;
 use crate::session::{MongoTabMode, SavedTab};
+use crate::shortcuts;
 use crate::state::{ProfilesModel, StatusMessage};
 use crate::syntax::highlight_text;
 
@@ -1698,10 +1699,13 @@ impl MongoPanel {
                     .primary()
                     .small()
                     .icon(Lucide::Play)
-                    .label("Run ⌃⏎")
+                    .label(format!("Run {}", shortcuts::label(shortcuts::RUN_QUERY)))
                     .loading(self.running)
                     .disabled(!can_run)
-                    .tooltip("Run the current query (Ctrl+Enter)")
+                    .tooltip(format!(
+                        "Run the current query ({})",
+                        shortcuts::label(shortcuts::RUN_QUERY)
+                    ))
                     .on_click(cx.listener(|this, _, window, cx| this.run_query(window, cx))),
             )
             .child(

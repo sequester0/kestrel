@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Source of kestrel.icns: the Kestrel mark on the macOS icon grid (824 px plate, 100 px margin). -->
+  <defs>
+    <linearGradient id="plate" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1E293B"/>
+      <stop offset="1" stop-color="#0B1220"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#plate)"/>
+  <g transform="translate(224 224) scale(9)">
+    <polygon points="43.07,32.651 50.884,39.163 41.767,40.465 39.163,36.558" fill="#D97706"/>
+    <polygon points="43.07,24.837 60,32.651 50.884,39.163 43.07,32.651" fill="#F59E0B"/>
+    <polygon points="4,4 9.209,14.419 5.302,30.047 9.209,48.279 20.93,60 30.047,50.884 33.953,43.07 41.767,41.767 44.372,28.744 39.163,18.326 26.14,9.209" fill="#0EA5E9"/>
+    <polygon points="4,4 26.14,9.209 39.163,18.326 45.674,27.442 36.558,31.349 18.326,26.14 5.302,17.023" fill="#38BDF8"/>
+    <polygon points="9.209,48.279 20.93,60 30.047,50.884 33.953,43.07 24.837,44.372 15.721,49.581" fill="#0284C7"/>
+    <polygon points="23.535,27.442 28.223,26.14 27.181,31.349 23.535,31.87" fill="#0B1220"/>
+  </g>
+</svg>
