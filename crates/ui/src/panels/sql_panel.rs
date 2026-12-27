@@ -5427,10 +5427,19 @@ impl SqlPanel {
                 .size_full()
                 .min_h_0()
                 .on_action(cx.listener(Self::on_copy_cell))
-                // The macOS Edit menu sends the text input's copy action.
-                .on_action(cx.listener(|this, _: &input::Copy, window, cx| {
-                    this.on_copy_cell(&CopyCell, window, cx);
-                }))
+                // The macOS Edit menu sends the text input's copy action. Selected text wins, and
+                // so does a focused input such as the WHERE box.
+                .when(cfg!(target_os = "macos"), |pane| {
+                    pane.on_action(cx.listener(|this, _: &input::Copy, window, cx| {
+                        let text = gpui_kit::base::TextSelection::selected_text(window, cx);
+                        let grid_focused = this.table.focus_handle(cx).is_focused(window);
+                        if grid_focused && text.trim().is_empty() {
+                            this.on_copy_cell(&CopyCell, window, cx);
+                        } else {
+                            cx.propagate();
+                        }
+                    }))
+                })
                 .on_action(cx.listener(Self::on_copy_row))
                 .on_action(cx.listener(Self::on_start_cell_edit))
                 .on_action(cx.listener(Self::on_set_cell_null))
@@ -12547,6 +12556,54 @@ mod tests {
             assert_eq!(tab.back.len(), 1);
             assert_eq!(tab.back[0].table.pending_edit_count(cx), 1);
         });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui_kit::test]
+    fn edit_menu_copies_the_cell_only_while_the_grid_is_focused(cx: &mut TestAppContext) {
+        let executed = Arc::new(Executed::default());
+        executed.set_query_result(TabularResult::new(
+            vec![ColumnMeta::new("ID"), ColumnMeta::new("NOTE")],
+            vec![vec![CellValue::Int(1), CellValue::text("row")]],
+        ));
+        let (panel, vcx) = ready_panel(cx, executed.clone());
+        vcx.update(|window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.run_sql("SELECT * FROM \"dbo\".\"ORDERS\"".to_string(), window, cx);
+            });
+        });
+        settle(vcx, |vcx| {
+            executed.statements().len() == 1
+                && panel.read_with(vcx, |panel, _| panel.running.is_none())
+        });
+        let (grid, filter) = panel.update(vcx, |panel, cx| {
+            panel
+                .table
+                .state()
+                .update(cx, |table, cx| table.set_selected_cell(0, 2, cx));
+            (
+                panel.table.focus_handle(cx),
+                panel.result_tabs[0].view.filter_input.clone(),
+            )
+        });
+        let copy = |vcx: &mut VisualTestContext| {
+            vcx.update(|window, cx| {
+                window.render_frame(cx);
+                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("before".to_string()));
+                window.dispatch_action(Box::new(gpui_kit::component::input::Copy), cx);
+            });
+            vcx.run_until_parked();
+            vcx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+        };
+
+        vcx.update(|window, cx| {
+            window.activate_window();
+            filter.update(cx, |input, cx| input.focus(window, cx));
+        });
+        assert_eq!(copy(vcx).as_deref(), Some("before"));
+
+        vcx.update(|window, cx| window.focus(&grid, cx));
+        assert_eq!(copy(vcx).as_deref(), Some("row"));
     }
 
     #[gpui_kit::test]

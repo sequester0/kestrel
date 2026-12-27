@@ -102,6 +102,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("shift-tab", NoAction {}, Some("KubeTerminal")),
         KeyBinding::new("ctrl-n", NoAction {}, Some("KubeTerminal")),
         KeyBinding::new("ctrl-b", NoAction {}, Some("KubeTerminal")),
+        KeyBinding::new("ctrl-shift-l", NoAction {}, Some("KubeTerminal")),
     ]);
     cx.bind_keys(
         shortcuts::SELECT_TAB

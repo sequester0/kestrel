@@ -1502,12 +1502,16 @@ impl Render for K8sTerminalPanel {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.on_key_down(event, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &input::Copy, _, cx| {
-                this.copy_selection(false, cx);
-            }))
-            .on_action(cx.listener(|this, _: &input::Paste, _, cx| {
-                this.paste_from_clipboard(cx);
-            }))
+            // Only macOS: elsewhere the toolkit sends its copy action for Ctrl+C, which has to
+            // reach `on_key_down` to interrupt the running command.
+            .when(cfg!(target_os = "macos"), |root| {
+                root.on_action(cx.listener(|this, _: &input::Copy, _, cx| {
+                    this.copy_selection(false, cx);
+                }))
+                .on_action(cx.listener(|this, _: &input::Paste, _, cx| {
+                    this.paste_from_clipboard(cx);
+                }))
+            })
             .relative()
             .size_full()
             .min_w_0()
@@ -2113,11 +2117,17 @@ mod tests {
             running_panel(cx, profile(Environment::Dev, false), shell_context());
         focus_panel(&panel, vcx);
 
+        // The workspace handles this action in the app; without a handler the key would pass anyway.
+        vcx.update(|_, cx| {
+            cx.on_action(|_: &crate::ToggleTheme, _| {});
+        });
+
         for (key, expected) in [
             ("tab", b"\t".as_slice()),
             ("shift-tab", b"\x1b[Z".as_slice()),
             ("ctrl-b", b"\x02".as_slice()),
             ("ctrl-n", b"\x0e".as_slice()),
+            ("ctrl-shift-l", b"\x0c".as_slice()),
         ] {
             let before = backend.writes().len();
             vcx.update(|window, cx| window.press(key, cx));
