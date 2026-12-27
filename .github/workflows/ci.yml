@@ -100,3 +100,22 @@ jobs:
 
       - name: Run updater library tests
         run: cargo test -p kestrel-updater --lib
+
+  updater-macos:
+    name: Updater library tests and app check (macOS)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run updater library tests
+        run: cargo test -p kestrel-updater --lib
+
+      - name: Check desktop app
+        run: cargo check -p kestrel

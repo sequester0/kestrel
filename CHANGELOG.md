@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-27
+
 ### Added
 
 - MySQL and MariaDB support: connect with TLS, browse databases, tables and views, run queries and scripts with per-tab sessions, cancel running queries, and enforce read-only connections. Copilot works with both within its existing read-only policy.
@@ -52,7 +54,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Multi-OS release builds for Windows (x86_64), macOS (Apple Silicon and Intel), and Linux (x86_64 and ARM64) with `SHA256SUMS.txt`.
 - Offline demo mode (`--demo` and `KESTREL_DEMO_VIEW`) with sample data for every supported service.
 
-[Unreleased]: https://github.com/sequester0/kestrel/compare/v0.1.2...main
+[Unreleased]: https://github.com/sequester0/kestrel/compare/v0.2.0...main
+[0.2.0]: https://github.com/sequester0/kestrel/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/sequester0/kestrel/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/sequester0/kestrel/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/sequester0/kestrel/releases/tag/v0.1.0
