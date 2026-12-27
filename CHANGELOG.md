@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - macOS: `Cmd+C` and `Cmd+V` work in the embedded Kubernetes terminal.
+- The gap between the tab bar and the panel no longer appears when a second tab opens.
 - macOS: the title bar no longer leaves an empty gap on the left in full screen.
 
 ## [0.2.0] - 2026-12-27

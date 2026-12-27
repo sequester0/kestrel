@@ -7708,6 +7708,23 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_second_tab_leaves_no_gap_under_the_tab_bar(cx: &mut TestAppContext) {
+        let profile = test_profile("local");
+        let id = profile.id;
+        let (workspace, vcx) = build_workspace(cx, vec![profile]);
+        let toolbar_top = |vcx: &mut VisualTestContext| {
+            render_workspace(vcx);
+            vcx.debug_bounds("sql-toolbar")
+                .expect("the SQL toolbar is painted")
+                .top()
+        };
+        open_new_console(&workspace, vcx, id, None);
+        let single = toolbar_top(vcx);
+        open_new_console(&workspace, vcx, id, None);
+        assert_eq!(toolbar_top(vcx), single);
+    }
+
+    #[gpui_kit::test]
     fn sql_console_renders_editor_and_result_islands_with_a_canvas_gutter(cx: &mut TestAppContext) {
         let profile = test_profile("local");
         let id = profile.id;

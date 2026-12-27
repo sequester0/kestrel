@@ -147,13 +147,10 @@ impl TabGroupRenderer for KestrelTabGroup {
         self.inner.frame(group, window, cx)
     }
 
-    fn content_frame(
-        &self,
-        group: &TabGroupContext,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Stateful<Div> {
-        self.inner.content_frame(group, window, cx)
+    /// The component skin pads the panel once a group shows two tabs, which leaves a gap under
+    /// the tab bar and moves the panel when a second tab opens.
+    fn content_frame(&self, _: &TabGroupContext, _: &mut Window, _: &mut App) -> Stateful<Div> {
+        div().id("active-panel")
     }
 
     fn render_tab_bar(
