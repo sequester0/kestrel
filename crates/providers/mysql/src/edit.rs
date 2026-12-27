@@ -80,17 +80,28 @@ pub(crate) struct CatalogColumn {
 }
 
 impl CatalogColumn {
-    /// Reads a row of [`metadata::EDIT_COLUMNS`].
-    pub(crate) fn from_row(row: &Row) -> CoreResult<Self> {
-        let nullable: String = column(row, 3)?;
-        Ok(Self {
-            name: column(row, 0)?,
-            data_type: column(row, 1)?,
-            column_type: column(row, 2)?,
-            nullable: nullable == "YES",
-            extra: column(row, 4)?,
-            key_position: column(row, 5)?,
-        })
+    /// Combines the rows of [`metadata::EDIT_COLUMNS`] and [`metadata::EDIT_KEY`].
+    pub(crate) fn from_rows(columns: &[Row], key: &[Row]) -> CoreResult<Vec<Self>> {
+        // Table names are compared exactly: `Users` and `users` can be two tables.
+        let key = key
+            .iter()
+            .map(|row| Ok(((column(row, 0)?, column(row, 1)?), column(row, 2)?)))
+            .collect::<CoreResult<HashMap<(String, String), u64>>>()?;
+        columns
+            .iter()
+            .map(|row| {
+                let name: String = column(row, 1)?;
+                let nullable: String = column(row, 4)?;
+                Ok(Self {
+                    key_position: key.get(&(column(row, 0)?, name.clone())).copied(),
+                    name,
+                    data_type: column(row, 2)?,
+                    column_type: column(row, 3)?,
+                    nullable: nullable == "YES",
+                    extra: column(row, 5)?,
+                })
+            })
+            .collect()
     }
 }
 
@@ -454,14 +465,15 @@ async fn lock_table(client: &mut Conn, target: &EditTarget) -> CoreResult<()> {
         .ensure_editable()
         .map_err(CoreError::Query)?;
 
-    let rows: Vec<Row> = client
-        .exec(metadata::EDIT_COLUMNS, (schema, table, schema, table))
+    let columns: Vec<Row> = client
+        .exec(metadata::EDIT_COLUMNS, (schema, table))
         .await
         .map_err(map_mysql_error)?;
-    let catalog = rows
-        .iter()
-        .map(CatalogColumn::from_row)
-        .collect::<CoreResult<Vec<_>>>()?;
+    let key: Vec<Row> = client
+        .exec(metadata::EDIT_KEY, (schema, table))
+        .await
+        .map_err(map_mysql_error)?;
+    let catalog = CatalogColumn::from_rows(&columns, &key)?;
     if !still_matches(target, &catalog) {
         return Err(CoreError::Query(
             "the table has changed; run the query again".to_string(),

@@ -955,6 +955,27 @@ fn validate_cell_strings(value: &CellValue, context: &str) -> CoreResult<()> {
     Ok(())
 }
 
+/// Whether MySQL would read `text` as the position of an `ENUM` or `SET` member.
+///
+/// It does so for numbers that are not members themselves, even in strict mode.
+fn is_mysql_member_index(sql_type: &str, text: &str) -> bool {
+    let lower = sql_type.to_ascii_lowercase();
+    if !lower.starts_with("enum(") && !lower.starts_with("set(") {
+        return false;
+    }
+    let number = text.trim();
+    let digits = number.strip_prefix(['+', '-']).unwrap_or(number);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    // Quotes inside a member are doubled, so this only finds whole members.
+    let member = format!("'{}'", text.trim_end());
+    !sql_type.match_indices(&member).any(|(start, _)| {
+        sql_type[..start].ends_with(['(', ','])
+            && sql_type[start + member.len()..].starts_with([')', ','])
+    })
+}
+
 fn validate_row_shape(target: &EditTarget, row: &RowEdit) -> CoreResult<()> {
     if target.key.is_empty() {
         return Err(invalid_edit("edit target has no primary key"));
@@ -1044,6 +1065,13 @@ fn validate_row_shape(target: &EditTarget, row: &RowEdit) -> CoreResult<()> {
                 {
                     return Err(invalid_edit(format!(
                         "column {} of type {} only accepts whole numbers",
+                        column.name, column.sql_type
+                    )));
+                }
+                if target.dialect == Dialect::MySql && is_mysql_member_index(&column.sql_type, text)
+                {
+                    return Err(invalid_edit(format!(
+                        "column {} of type {} has no value '{text}'",
                         column.name, column.sql_type
                     )));
                 }
@@ -2477,6 +2505,30 @@ mod tests {
             "`co``de` = 'it''s' AND `on` = 1"
         );
         assert_eq!(mysql_literal(r"a\'b"), r"'a\\''b'");
+    }
+
+    #[test]
+    fn mysql_member_positions_are_not_values() {
+        for (sql_type, text) in [
+            ("enum('a','b')", "2"),
+            ("ENUM('a','b')", " +2 "),
+            ("enum('a','b')", "0"),
+            ("set('x','y')", "3"),
+            ("enum('it''2''s','12')", "2"),
+            ("enum('a,''2'',b')", "2"),
+        ] {
+            assert!(is_mysql_member_index(sql_type, text), "{sql_type}: {text}");
+        }
+        for (sql_type, text) in [
+            ("enum('a','b')", "b"),
+            ("enum('a','b')", ""),
+            ("enum('1','2')", "2"),
+            ("enum('1','2')", "2 "),
+            ("set('1','2')", "1,2"),
+            ("varchar(10)", "2"),
+        ] {
+            assert!(!is_mysql_member_index(sql_type, text), "{sql_type}: {text}");
+        }
     }
 
     #[test]

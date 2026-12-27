@@ -241,12 +241,10 @@ impl MySqlProvider {
         })?;
         let info = CatalogTable::from_row(row)?;
         let columns = self
-            .meta_query(metadata::EDIT_COLUMNS, [params.clone(), params].concat())
-            .await?
-            .iter()
-            .map(CatalogColumn::from_row)
-            .collect::<CoreResult<Vec<_>>>()?;
-        Ok((info, columns))
+            .meta_query(metadata::EDIT_COLUMNS, params.clone())
+            .await?;
+        let key = self.meta_query(metadata::EDIT_KEY, params).await?;
+        Ok((info, CatalogColumn::from_rows(&columns, &key)?))
     }
 
     /// Resolves once the request has to stop, with the error to report.

@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- MySQL and MariaDB: edit result cells inline and submit them in one transaction, with the same preview, conflict check, and production confirmation as PostgreSQL and SQL Server. Results are editable when they come from a single table with a primary key and a transactional engine such as InnoDB.
+- MySQL and MariaDB: edit result cells inline and submit them in one transaction, with the same preview, conflict check, and production confirmation as PostgreSQL and SQL Server. Results are editable when they come from a single table with a primary key and a transactional engine such as InnoDB. As with PostgreSQL, the conflict check skips `FLOAT`, `DOUBLE`, and MySQL `JSON` columns.
 
 ## [0.2.0] - 2026-12-27
 

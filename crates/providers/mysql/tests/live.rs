@@ -787,11 +787,12 @@ async fn conflicting_and_invalid_edits_change_nothing() {
     let Some(live) = connect().await else { return };
     let table = unique("conflict");
     live.run(format!(
-        "CREATE TABLE {table} (id INT PRIMARY KEY, n INT, name VARCHAR(3), d DATE) ENGINE=InnoDB"
+        "CREATE TABLE {table} (id INT PRIMARY KEY, n INT, name VARCHAR(3), d DATE, kind ENUM('a','b'),
+             tags SET('x','y')) ENGINE=InnoDB"
     ))
     .await;
     live.run(format!(
-        "INSERT INTO {table} VALUES (1, 1, 'a', NULL), (2, 2, 'b', NULL)"
+        "INSERT INTO {table} VALUES (1, 1, 'a', NULL, 'a', 'x'), (2, 2, 'b', NULL, 'a', 'x')"
     ))
     .await;
     let select = format!("SELECT * FROM {table} ORDER BY id");
@@ -832,6 +833,8 @@ async fn conflicting_and_invalid_edits_change_nothing() {
         (2, "long"),
         (3, "2026-13-01"),
         (3, "soon"),
+        (4, "2"),
+        (5, "3"),
     ] {
         let edits = batch(&unchanged, &[(0, &[(column, Some(value))])]);
         assert!(live.sql.apply_edits(edits).await.is_err(), "{value}");
@@ -990,6 +993,37 @@ async fn results_that_edits_could_miss_are_refused() {
 
     live.run(format!("DROP TABLE {table}, {plain}, {engine}"))
         .await;
+}
+
+#[tokio::test]
+#[ignore = "requires KESTREL_MYSQL_URL"]
+async fn tables_that_differ_in_case_keep_their_own_key() {
+    let Some(live) = connect().await else { return };
+    // Servers on Windows and macOS usually do not tell such names apart.
+    if int(&live.run("SELECT @@lower_case_table_names").await) != 0 {
+        eprintln!("skipping: table names are not case-sensitive on this server");
+        return;
+    }
+    let lower = unique("twin");
+    let upper = lower.to_uppercase();
+    live.run(format!(
+        "CREATE TABLE {lower} (id INT, code INT, PRIMARY KEY (id)) ENGINE=InnoDB;
+         CREATE TABLE {upper} (id INT, code INT, PRIMARY KEY (code)) ENGINE=InnoDB;
+         INSERT INTO {lower} VALUES (1, 1);
+         INSERT INTO {upper} VALUES (1, 1)"
+    ))
+    .await;
+    for (table, key, other) in [(&lower, 0, 1), (&upper, 1, 0)] {
+        let result = run_for_edit(&live, format!("SELECT * FROM {table}")).await;
+        assert_eq!(editable(&result).key, [key], "{table}");
+        let edits = batch(&result, &[(0, &[(other, Some("2"))])]);
+        live.sql.apply_edits(edits).await.expect("apply edits");
+    }
+    live.run(format!("ALTER TABLE {lower} DROP PRIMARY KEY"))
+        .await;
+    let reason = refusal(&live, format!("SELECT * FROM {lower}")).await;
+    assert!(reason.contains("no primary key"), "{reason}");
+    live.run(format!("DROP TABLE {lower}, {upper}")).await;
 }
 
 #[tokio::test]
