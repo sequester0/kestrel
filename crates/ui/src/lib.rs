@@ -43,7 +43,8 @@ pub use panels::k8s_terminal_panel::{
     K8sTerminalEvent, K8sTerminalPanel, K8sTerminalState, TerminalServices,
 };
 pub use workspace_view::{
-    CloseTab, NewConnection, ToggleCopilot, ToggleSidebar, ToggleTheme, WorkspaceView,
+    CloseTab, NewConnection, ReopenClosedTab, SelectTab, ToggleCopilot, ToggleSidebar, ToggleTheme,
+    WorkspaceView,
 };
 
 /// Registers global UI behavior (keybindings and the saved theme).
@@ -52,6 +53,7 @@ pub fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(shortcuts::NEW_CONNECTION, NewConnection, None),
         KeyBinding::new(shortcuts::NEW_QUERY_CONSOLE, NewQueryConsole, None),
+        KeyBinding::new(shortcuts::REOPEN_CLOSED_TAB, ReopenClosedTab, None),
         KeyBinding::new(shortcuts::TOGGLE_THEME, ToggleTheme, None),
         KeyBinding::new(shortcuts::TOGGLE_SIDEBAR, ToggleSidebar, None),
         KeyBinding::new(shortcuts::TOGGLE_COPILOT, ToggleCopilot, None),
@@ -101,6 +103,12 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-n", NoAction {}, Some("KubeTerminal")),
         KeyBinding::new("ctrl-b", NoAction {}, Some("KubeTerminal")),
     ]);
+    cx.bind_keys(
+        shortcuts::SELECT_TAB
+            .into_iter()
+            .enumerate()
+            .map(|(index, keys)| KeyBinding::new(keys, SelectTab(index), None)),
+    );
     // Control keys belong to the shell, so the Mac clipboard shortcuts are the Command ones.
     #[cfg(target_os = "macos")]
     cx.bind_keys([

@@ -21,7 +21,20 @@ pub const NEW_QUERY_CONSOLE: &str = if cfg!(target_os = "macos") {
 } else {
     "ctrl-shift-q"
 };
-pub const TOGGLE_THEME: &str = command!("shift-t");
+pub const REOPEN_CLOSED_TAB: &str = command!("shift-t");
+pub const TOGGLE_THEME: &str = command!("shift-l");
+/// Select a tab by its position; the last one selects the last tab.
+pub const SELECT_TAB: [&str; 9] = [
+    command!("1"),
+    command!("2"),
+    command!("3"),
+    command!("4"),
+    command!("5"),
+    command!("6"),
+    command!("7"),
+    command!("8"),
+    command!("9"),
+];
 pub const TOGGLE_SIDEBAR: &str = command!("b");
 pub const TOGGLE_COPILOT: &str = command!("shift-i");
 pub const RUN_QUERY: &str = command!("enter");
@@ -57,6 +70,7 @@ mod tests {
         let labels = [
             NEW_CONNECTION,
             NEW_QUERY_CONSOLE,
+            REOPEN_CLOSED_TAB,
             TOGGLE_THEME,
             TOGGLE_SIDEBAR,
             TOGGLE_COPILOT,
@@ -72,13 +86,15 @@ mod tests {
         .map(label);
         let expected = if cfg!(target_os = "macos") {
             [
-                "⌘N", "⌘T", "⇧⌘T", "⌘B", "⇧⌘I", "⌘⏎", "⌘C", "⌘⌫", "⌃Q", "⌃Space", "⌥←", "⌥→", "⌥F1",
+                "⌘N", "⌘T", "⇧⌘T", "⇧⌘L", "⌘B", "⇧⌘I", "⌘⏎", "⌘C", "⌘⌫", "⌃Q", "⌃Space", "⌥←",
+                "⌥→", "⌥F1",
             ]
         } else {
             [
                 "Ctrl+N",
                 "Ctrl+Shift+Q",
                 "Ctrl+Shift+T",
+                "Ctrl+Shift+L",
                 "Ctrl+B",
                 "Ctrl+Shift+I",
                 "Ctrl+Enter",

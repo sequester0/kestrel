@@ -355,6 +355,7 @@ impl MongoPanel {
         connections: Entity<ConnectionManager>,
         database: Option<String>,
         collection: Option<String>,
+        view: bool,
         mode: MongoTabMode,
         filter: String,
         sort: String,
@@ -363,13 +364,18 @@ impl MongoPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let collection_type = if view {
+            CollectionType::View
+        } else {
+            CollectionType::Collection
+        };
         let mut this = Self::build(
             profile,
             profiles,
             connections,
             database,
             collection,
-            CollectionType::Collection,
+            collection_type,
             mode,
             filter,
             sort,
@@ -473,6 +479,7 @@ impl MongoPanel {
             connection_id: self.profile.id,
             database: self.database.clone(),
             collection: self.collection.clone(),
+            view: self.is_view(),
             mode: self.mode,
             filter: self.filter_input.read(cx).value().to_string(),
             sort: self.sort_input.read(cx).value().to_string(),
@@ -3189,6 +3196,7 @@ mod tests {
     fn build_restored_panel<'a>(
         cx: &'a mut TestAppContext,
         profile: ConnectionProfile,
+        view: bool,
         mode: MongoTabMode,
         pipeline: &str,
     ) -> (Entity<MongoPanel>, Arc<DocCalls>, &'a mut VisualTestContext) {
@@ -3215,6 +3223,7 @@ mod tests {
                     connections,
                     Some("shop".to_string()),
                     Some("orders".to_string()),
+                    view,
                     mode,
                     String::new(),
                     String::new(),
@@ -3414,6 +3423,31 @@ mod tests {
         assert!(button_disabled(vcx, "mongo-edit"));
         assert!(button_disabled(vcx, "mongo-delete"));
         assert!(button_disabled(vcx, "mongo-new"));
+    }
+
+    #[gpui_kit::test]
+    fn restored_views_stay_read_only(cx: &mut TestAppContext) {
+        let (panel, _calls, vcx) = build_restored_panel(
+            cx,
+            profile(Environment::Dev, false),
+            true,
+            MongoTabMode::Find,
+            "",
+        );
+        vcx.update(|window, cx| {
+            panel.update(cx, |panel, cx| panel.set_active(true, window, cx));
+        });
+        settle(vcx, |vcx| {
+            panel.read_with(vcx, |panel, cx| {
+                panel.session_status(cx) == ConnectionStatus::Ready
+            })
+        });
+        vcx.update(|window, cx| window.render_frame(cx));
+        assert!(button_disabled(vcx, "mongo-new"));
+        assert!(matches!(
+            panel.read_with(vcx, |panel, cx| panel.saved_tab(cx)),
+            crate::session::SavedTab::Document { view: true, .. }
+        ));
     }
 
     #[gpui_kit::test]
@@ -3628,6 +3662,7 @@ mod tests {
         let (panel, calls, vcx) = build_restored_panel(
             cx,
             profile(Environment::Dev, false),
+            false,
             MongoTabMode::Aggregate,
             r#"[{"$match":{"name":"Ayla"}}]"#,
         );

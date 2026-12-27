@@ -71,11 +71,20 @@ gpui_kit::actions!(
     [
         CloseTab,
         NewConnection,
+        ReopenClosedTab,
         ToggleTheme,
         ToggleSidebar,
         ToggleCopilot
     ]
 );
+
+/// Selects the center tab at a zero-based position. The ninth shortcut selects the last tab.
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = kestrel, no_json)]
+pub struct SelectTab(pub usize);
+
+/// How many closed tabs can be reopened.
+const MAX_CLOSED_TABS: usize = 20;
 
 /// Default width of the object explorer sidebar.
 const SIDEBAR_DEFAULT_WIDTH: Pixels = px(272.);
@@ -414,6 +423,21 @@ fn panel_group(area: &DockArea, panel_id: PanelId) -> Option<NodeId> {
     .find_map(|tree| tree.find_panel_node(panel_id))
 }
 
+/// Active panel of a center tab group, or `None` once the group is gone.
+fn active_panel_in_group(area: &DockArea, group: NodeId) -> Option<PanelId> {
+    let mut found = None;
+    area.layout(DockPlacement::Center)?
+        .root()
+        .walk(&mut |node| {
+            if node.id() == group
+                && let PaneRef::Tabs { panels, active_ix } = node.kind()
+            {
+                found = panels.get(active_ix).copied();
+            }
+        });
+    found
+}
+
 /// First tab group in the center region, which is where a new panel would merge.
 fn center_merge_group(area: &DockArea) -> Option<NodeId> {
     let tree = area.layout(DockPlacement::Center)?;
@@ -614,6 +638,8 @@ pub struct WorkspaceView {
     window_bounds: Option<SavedWindow>,
     session_save_seq: Arc<AtomicU64>,
     last_saved_session: Arc<Mutex<Option<(u64, WorkspaceSession)>>>,
+    /// Closed tabs that can be reopened, most recent last. Kept in memory only.
+    closed_tabs: Vec<SavedTab>,
     session_save_task: Option<Task<()>>,
     demo_request: Option<DemoRequest>,
     demo_log_request: Option<DemoLogRequest>,
@@ -836,6 +862,7 @@ impl WorkspaceView {
             window_bounds,
             session_save_seq,
             last_saved_session,
+            closed_tabs: Vec::new(),
             session_save_task: None,
             demo_request: None,
             demo_log_request: None,
@@ -902,6 +929,44 @@ impl WorkspaceView {
         )
     }
 
+    /// Describes an open tab so it can be opened again, or `None` for tabs that are not saved.
+    fn saved_tab(&self, panel_id: PanelId, cx: &App) -> Option<SavedTab> {
+        if let Some(entry) = self
+            .consoles
+            .iter()
+            .find(|entry| entry.value.panel_id == panel_id)
+        {
+            Some(entry.value.panel.read(cx).saved_tab(cx))
+        } else if let Some(tab) = self
+            .connection_panels
+            .values()
+            .find(|tab| tab.panel_id() == panel_id)
+        {
+            match &tab.panel {
+                OpenPanel::Generic(panel) => Some(panel.read(cx).saved_tab(cx)),
+                OpenPanel::Kv(panel) => Some(panel.read(cx).saved_tab(cx)),
+                OpenPanel::Queue(panel) => Some(panel.read(cx).saved_tab(cx)),
+                OpenPanel::Bucket(panel) => Some(panel.read(cx).saved_tab(cx)),
+                OpenPanel::CiCd(panel) => Some(panel.read(cx).saved_tab(cx)),
+                OpenPanel::Mongo(panel) => Some(panel.read(cx).saved_tab(cx)),
+                OpenPanel::Log(_) | OpenPanel::Resource(_) | OpenPanel::Diagram(_) => None,
+                OpenPanel::Terminal(_) => None,
+            }
+        } else if let Some(tab) = self
+            .mongo_panels
+            .values()
+            .find(|tab| tab.panel_id() == panel_id)
+        {
+            match &tab.panel {
+                OpenPanel::Mongo(panel) => Some(panel.read(cx).saved_tab(cx)),
+                _ => None,
+            }
+        } else {
+            // Log, resource and diagram viewers are not persisted in v1.
+            None
+        }
+    }
+
     /// Persisted description of the current center tabs and sidebar layout.
     fn snapshot_session(&self, cx: &App) -> WorkspaceSession {
         let (panel_ids, active_panel_id) = self.center_tabs(None, cx);
@@ -909,42 +974,7 @@ impl WorkspaceView {
         let mut active_tab = None;
 
         for panel_id in panel_ids {
-            let saved = if let Some(entry) = self
-                .consoles
-                .iter()
-                .find(|entry| entry.value.panel_id == panel_id)
-            {
-                Some(entry.value.panel.read(cx).saved_tab(cx))
-            } else if let Some(tab) = self
-                .connection_panels
-                .values()
-                .find(|tab| tab.panel_id() == panel_id)
-            {
-                match &tab.panel {
-                    OpenPanel::Generic(panel) => Some(panel.read(cx).saved_tab(cx)),
-                    OpenPanel::Kv(panel) => Some(panel.read(cx).saved_tab(cx)),
-                    OpenPanel::Queue(panel) => Some(panel.read(cx).saved_tab(cx)),
-                    OpenPanel::Bucket(panel) => Some(panel.read(cx).saved_tab(cx)),
-                    OpenPanel::CiCd(panel) => Some(panel.read(cx).saved_tab(cx)),
-                    OpenPanel::Mongo(panel) => Some(panel.read(cx).saved_tab(cx)),
-                    OpenPanel::Log(_) | OpenPanel::Resource(_) | OpenPanel::Diagram(_) => None,
-                    OpenPanel::Terminal(_) => None,
-                }
-            } else if let Some(tab) = self
-                .mongo_panels
-                .values()
-                .find(|tab| tab.panel_id() == panel_id)
-            {
-                match &tab.panel {
-                    OpenPanel::Mongo(panel) => Some(panel.read(cx).saved_tab(cx)),
-                    _ => None,
-                }
-            } else {
-                // Log, resource and diagram viewers are not persisted in v1.
-                None
-            };
-
-            if let Some(saved) = saved {
+            if let Some(saved) = self.saved_tab(panel_id, cx) {
                 if Some(panel_id) == active_panel_id {
                     active_tab = Some(tabs.len());
                 }
@@ -1088,195 +1118,14 @@ impl WorkspaceView {
                 continue;
             };
 
-            if let SavedTab::Document {
-                database,
-                collection,
-                ..
-            } = &tab
-            {
-                if self.mongo_panels.contains_key(&mongo_key(
-                    connection_id,
-                    database.as_deref(),
-                    collection.as_deref(),
-                )) {
-                    // A user MongoDB tab opened before restore finished already owns this key.
-                    continue;
-                }
-            } else if !matches!(tab, SavedTab::Sql { .. })
-                && self.connection_panels.contains_key(&connection_id)
-            {
-                // A user tab opened before restore finished already owns this connection.
+            if self.owns_connection_tab(&tab) {
+                // A user tab opened before restore finished already owns this key.
                 continue;
             }
 
-            let window = &mut *window;
-            match tab {
-                SavedTab::Sql {
-                    ordinal,
-                    database,
-                    text,
-                    table_source,
-                    ..
-                } => {
-                    let table_console = table_source.is_some();
-                    let ordinal = if self.consoles.iter_connection(connection_id).any(|entry| {
-                        entry.ordinal == ordinal
-                            && entry.value.panel.read(cx).table_source().is_some() == table_console
-                    }) {
-                        self.next_console_ordinal(connection_id, table_console, cx)
-                    } else {
-                        ordinal
-                    };
-                    let panel_profile = profile.clone();
-                    let panel_profiles = self.profiles.clone();
-                    let panel_connections = self.connections.clone();
-                    let panel = cx.new(|cx| {
-                        SqlPanel::restored(
-                            panel_profile,
-                            panel_profiles,
-                            panel_connections,
-                            ordinal,
-                            database,
-                            text,
-                            table_source,
-                            window,
-                            cx,
-                        )
-                    });
-                    let panel_id = PanelId::from(panel.entity_id());
-                    let view = self.build_console(panel, connection_id, ordinal, window, cx);
-                    saved_to_layout[ix] = Some(restored_views.len());
-                    restored_views.push((panel_id, view));
-                }
-                SavedTab::Kv { db_index, .. } => {
-                    let panel_profile = profile.clone();
-                    let panel_profiles = self.profiles.clone();
-                    let panel_connections = self.connections.clone();
-                    let panel = cx.new(|cx| {
-                        KvPanel::restored(
-                            panel_profile,
-                            panel_profiles,
-                            panel_connections,
-                            db_index,
-                            window,
-                            cx,
-                        )
-                    });
-                    let open = OpenPanel::Kv(panel);
-                    let panel_id = PanelId::from(open.entity_id());
-                    let view = self.build_domain_tab(connection_id, open, window, cx);
-                    saved_to_layout[ix] = Some(restored_views.len());
-                    restored_views.push((panel_id, view));
-                }
-                SavedTab::Queue {
-                    vhost, exchanges, ..
-                } => {
-                    let panel_profile = profile.clone();
-                    let panel_profiles = self.profiles.clone();
-                    let panel_connections = self.connections.clone();
-                    let panel = cx.new(|cx| {
-                        QueuePanel::restored(
-                            panel_profile,
-                            panel_profiles,
-                            panel_connections,
-                            vhost,
-                            exchanges,
-                            window,
-                            cx,
-                        )
-                    });
-                    let open = OpenPanel::Queue(panel);
-                    let panel_id = PanelId::from(open.entity_id());
-                    let view = self.build_domain_tab(connection_id, open, window, cx);
-                    saved_to_layout[ix] = Some(restored_views.len());
-                    restored_views.push((panel_id, view));
-                }
-                SavedTab::Bucket { bucket, prefix, .. } => {
-                    let panel_profile = profile.clone();
-                    let panel_profiles = self.profiles.clone();
-                    let panel_connections = self.connections.clone();
-                    let panel = cx.new(|cx| {
-                        BucketPanel::restored(
-                            panel_profile,
-                            panel_profiles,
-                            panel_connections,
-                            bucket,
-                            prefix,
-                            window,
-                            cx,
-                        )
-                    });
-                    let open = OpenPanel::Bucket(panel);
-                    let panel_id = PanelId::from(open.entity_id());
-                    let view = self.build_domain_tab(connection_id, open, window, cx);
-                    saved_to_layout[ix] = Some(restored_views.len());
-                    restored_views.push((panel_id, view));
-                }
-                SavedTab::CiCd { folder, job, .. } => {
-                    let panel_profile = profile.clone();
-                    let panel_profiles = self.profiles.clone();
-                    let panel_connections = self.connections.clone();
-                    let panel = cx.new(|cx| {
-                        CiCdPanel::restored(
-                            panel_profile,
-                            panel_profiles,
-                            panel_connections,
-                            folder,
-                            job,
-                            window,
-                            cx,
-                        )
-                    });
-                    let open = OpenPanel::CiCd(panel);
-                    let panel_id = PanelId::from(open.entity_id());
-                    let view = self.build_domain_tab(connection_id, open, window, cx);
-                    saved_to_layout[ix] = Some(restored_views.len());
-                    restored_views.push((panel_id, view));
-                }
-                SavedTab::Document {
-                    database,
-                    collection,
-                    mode,
-                    filter,
-                    sort,
-                    projection,
-                    pipeline,
-                    ..
-                } => {
-                    let panel_profile = profile.clone();
-                    let panel_profiles = self.profiles.clone();
-                    let panel_connections = self.connections.clone();
-                    let panel = cx.new(|cx| {
-                        MongoPanel::restored(
-                            panel_profile,
-                            panel_profiles,
-                            panel_connections,
-                            database,
-                            collection,
-                            mode,
-                            filter,
-                            sort,
-                            projection,
-                            pipeline,
-                            window,
-                            cx,
-                        )
-                    });
-                    let open = OpenPanel::Mongo(panel);
-                    let panel_id = PanelId::from(open.entity_id());
-                    let view = self.build_domain_tab(connection_id, open, window, cx);
-                    saved_to_layout[ix] = Some(restored_views.len());
-                    restored_views.push((panel_id, view));
-                }
-                SavedTab::Summary { .. } => {
-                    let panel = cx.new(|cx| ConnectionPanel::new(profile.clone(), cx));
-                    let open = OpenPanel::Generic(panel);
-                    let panel_id = PanelId::from(open.entity_id());
-                    let view = self.build_domain_tab(connection_id, open, window, cx);
-                    saved_to_layout[ix] = Some(restored_views.len());
-                    restored_views.push((panel_id, view));
-                }
-            }
+            let restored = self.build_saved_tab(profile, tab, window, cx);
+            saved_to_layout[ix] = Some(restored_views.len());
+            restored_views.push(restored);
         }
 
         let restored_active = planned_active.and_then(|active| {
@@ -1337,6 +1186,197 @@ impl WorkspaceView {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((0, snapshot));
         self.session_phase = SessionPhase::Active;
         cx.notify();
+    }
+
+    /// Whether the single tab that `tab` would restore for its connection or collection is open.
+    fn owns_connection_tab(&self, tab: &SavedTab) -> bool {
+        match tab {
+            SavedTab::Sql { .. } => false,
+            SavedTab::Document {
+                connection_id,
+                database,
+                collection,
+                ..
+            } => self.mongo_panels.contains_key(&mongo_key(
+                *connection_id,
+                database.as_deref(),
+                collection.as_deref(),
+            )),
+            _ => self.connection_panels.contains_key(&tab.connection_id()),
+        }
+    }
+
+    /// Builds the panel of a saved tab without adding it to the dock.
+    fn build_saved_tab(
+        &mut self,
+        profile: ConnectionProfile,
+        tab: SavedTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (PanelId, Arc<dyn BasePanelView>) {
+        let connection_id = profile.id;
+        match tab {
+            SavedTab::Sql {
+                ordinal,
+                database,
+                text,
+                table_source,
+                ..
+            } => {
+                let table_console = table_source.is_some();
+                let ordinal = if self.consoles.iter_connection(connection_id).any(|entry| {
+                    entry.ordinal == ordinal
+                        && entry.value.panel.read(cx).table_source().is_some() == table_console
+                }) {
+                    self.next_console_ordinal(connection_id, table_console, cx)
+                } else {
+                    ordinal
+                };
+                let panel_profile = profile.clone();
+                let panel_profiles = self.profiles.clone();
+                let panel_connections = self.connections.clone();
+                let panel = cx.new(|cx| {
+                    SqlPanel::restored(
+                        panel_profile,
+                        panel_profiles,
+                        panel_connections,
+                        ordinal,
+                        database,
+                        text,
+                        table_source,
+                        window,
+                        cx,
+                    )
+                });
+                let panel_id = PanelId::from(panel.entity_id());
+                let view = self.build_console(panel, connection_id, ordinal, window, cx);
+                (panel_id, view)
+            }
+            SavedTab::Kv { db_index, .. } => {
+                let panel_profile = profile.clone();
+                let panel_profiles = self.profiles.clone();
+                let panel_connections = self.connections.clone();
+                let panel = cx.new(|cx| {
+                    KvPanel::restored(
+                        panel_profile,
+                        panel_profiles,
+                        panel_connections,
+                        db_index,
+                        window,
+                        cx,
+                    )
+                });
+                let open = OpenPanel::Kv(panel);
+                let panel_id = PanelId::from(open.entity_id());
+                let view = self.build_domain_tab(connection_id, open, window, cx);
+                (panel_id, view)
+            }
+            SavedTab::Queue {
+                vhost, exchanges, ..
+            } => {
+                let panel_profile = profile.clone();
+                let panel_profiles = self.profiles.clone();
+                let panel_connections = self.connections.clone();
+                let panel = cx.new(|cx| {
+                    QueuePanel::restored(
+                        panel_profile,
+                        panel_profiles,
+                        panel_connections,
+                        vhost,
+                        exchanges,
+                        window,
+                        cx,
+                    )
+                });
+                let open = OpenPanel::Queue(panel);
+                let panel_id = PanelId::from(open.entity_id());
+                let view = self.build_domain_tab(connection_id, open, window, cx);
+                (panel_id, view)
+            }
+            SavedTab::Bucket { bucket, prefix, .. } => {
+                let panel_profile = profile.clone();
+                let panel_profiles = self.profiles.clone();
+                let panel_connections = self.connections.clone();
+                let panel = cx.new(|cx| {
+                    BucketPanel::restored(
+                        panel_profile,
+                        panel_profiles,
+                        panel_connections,
+                        bucket,
+                        prefix,
+                        window,
+                        cx,
+                    )
+                });
+                let open = OpenPanel::Bucket(panel);
+                let panel_id = PanelId::from(open.entity_id());
+                let view = self.build_domain_tab(connection_id, open, window, cx);
+                (panel_id, view)
+            }
+            SavedTab::CiCd { folder, job, .. } => {
+                let panel_profile = profile.clone();
+                let panel_profiles = self.profiles.clone();
+                let panel_connections = self.connections.clone();
+                let panel = cx.new(|cx| {
+                    CiCdPanel::restored(
+                        panel_profile,
+                        panel_profiles,
+                        panel_connections,
+                        folder,
+                        job,
+                        window,
+                        cx,
+                    )
+                });
+                let open = OpenPanel::CiCd(panel);
+                let panel_id = PanelId::from(open.entity_id());
+                let view = self.build_domain_tab(connection_id, open, window, cx);
+                (panel_id, view)
+            }
+            SavedTab::Document {
+                database,
+                collection,
+                view,
+                mode,
+                filter,
+                sort,
+                projection,
+                pipeline,
+                ..
+            } => {
+                let panel_profile = profile.clone();
+                let panel_profiles = self.profiles.clone();
+                let panel_connections = self.connections.clone();
+                let panel = cx.new(|cx| {
+                    MongoPanel::restored(
+                        panel_profile,
+                        panel_profiles,
+                        panel_connections,
+                        database,
+                        collection,
+                        view,
+                        mode,
+                        filter,
+                        sort,
+                        projection,
+                        pipeline,
+                        window,
+                        cx,
+                    )
+                });
+                let open = OpenPanel::Mongo(panel);
+                let panel_id = PanelId::from(open.entity_id());
+                let view = self.build_domain_tab(connection_id, open, window, cx);
+                (panel_id, view)
+            }
+            SavedTab::Summary { .. } => {
+                let panel = cx.new(|cx| ConnectionPanel::new(profile.clone(), cx));
+                let open = OpenPanel::Generic(panel);
+                let panel_id = PanelId::from(open.entity_id());
+                let view = self.build_domain_tab(connection_id, open, window, cx);
+                (panel_id, view)
+            }
+        }
     }
 
     /// Schedules a debounced background save of the workspace session.
@@ -4010,6 +4050,13 @@ impl WorkspaceView {
             .find(|(_, tab)| tab.panel_id() == panel_id)
             .map(|(key, _)| *key);
 
+        if let Some(saved) = self.saved_tab(panel_id, cx) {
+            if self.closed_tabs.len() == MAX_CLOSED_TABS {
+                self.closed_tabs.remove(0);
+            }
+            self.closed_tabs.push(saved);
+        }
+
         if let Some(key) = console_key {
             if let Some(entry) = self.consoles.remove(key) {
                 let panel = entry.value.panel;
@@ -4113,14 +4160,89 @@ impl WorkspaceView {
         let Some(panel_id) = self.center_tabs(Some(window), cx).1 else {
             return;
         };
+        let group = panel_group(self.dock_area.read(cx), panel_id);
         self.close_tab(panel_id, window, cx);
-        let next = self
-            .center_tabs(None, cx)
-            .1
-            .and_then(|panel_id| self.dock_area.read(cx).panel(panel_id))
-            .map(|panel| panel.focus_handle(cx));
+        // Stay in the same split group; the dock moves focus itself when that was its last tab.
+        let next = group
+            .and_then(|group| active_panel_in_group(self.dock_area.read(cx), group))
+            .or_else(|| self.center_tabs(Some(window), cx).1);
         if let Some(next) = next {
-            next.focus(window, cx);
+            self.focus_center_tab(next, window, cx);
+        }
+    }
+
+    /// Selects a center tab by position, counting across split groups from left to right.
+    fn select_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let (tabs, _) = self.center_tabs(None, cx);
+        let panel_id = if index + 1 == shortcuts::SELECT_TAB.len() {
+            tabs.last()
+        } else {
+            tabs.get(index)
+        };
+        if let Some(panel_id) = panel_id.copied() {
+            self.select_dock_panel(panel_id, window, cx);
+            self.focus_center_tab(panel_id, window, cx);
+        }
+    }
+
+    /// Moves keyboard focus into a center tab: the editor of a SQL console, else the panel.
+    fn focus_center_tab(&self, panel_id: PanelId, window: &mut Window, cx: &mut Context<Self>) {
+        let console = self
+            .consoles
+            .iter()
+            .find(|entry| entry.value.panel_id == panel_id)
+            .map(|entry| entry.value.panel.clone());
+        let panel = self
+            .dock_area
+            .read(cx)
+            .panel(panel_id)
+            .map(|panel| panel.focus_handle(cx));
+        if let Some(panel) = panel {
+            panel.focus(window, cx);
+        }
+        if let Some(console) = console {
+            cx.defer_in(window, move |_this, window, cx| {
+                console.update(cx, |panel, cx| panel.focus_editor(window, cx));
+            });
+        }
+    }
+
+    /// Reopens the most recently closed tab, skipping tabs that are open again or whose
+    /// connection is gone. A reopened console keeps its text but never runs it.
+    fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        while let Some(tab) = self.closed_tabs.pop() {
+            let already_open = match &tab {
+                SavedTab::Sql {
+                    connection_id,
+                    table_source: Some(source),
+                    ..
+                } => self
+                    .consoles
+                    .iter_connection(*connection_id)
+                    .any(|entry| entry.value.panel.read(cx).table_source() == Some(source)),
+                _ => self.owns_connection_tab(&tab),
+            };
+            let Some(profile) = self
+                .profiles
+                .read(cx)
+                .profile(tab.connection_id())
+                .filter(|profile| {
+                    tab.flavor() == panel_flavor(profile, &AppServices::global(cx).providers)
+                })
+                .cloned()
+            else {
+                continue;
+            };
+            if already_open {
+                continue;
+            }
+
+            let (panel_id, view) = self.build_saved_tab(profile, tab, window, cx);
+            self.add_center_panel(view, window, cx);
+            self.focus_center_tab(panel_id, window, cx);
+            self.mark_session_dirty(cx);
+            cx.notify();
+            return;
         }
     }
 
@@ -5535,6 +5657,12 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
                 this.close_active_tab(window, cx);
             }))
+            .on_action(cx.listener(|this, action: &SelectTab, window, cx| {
+                this.select_tab(action.0, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ReopenClosedTab, window, cx| {
+                this.reopen_closed_tab(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &NewConnection, window, cx| {
                 this.open_service_picker(window, cx);
             }))
@@ -5609,7 +5737,9 @@ mod tests {
     use crate::state::AppServices;
     use crate::update::test_support::FakeUpdateService;
     use crate::update::{UpdateServices, UpdateState};
-    use crate::{CloseTab, NewConnection, NewQueryConsole, ToggleCopilot, ToggleSidebar};
+    use crate::{
+        CloseTab, NewConnection, NewQueryConsole, ReopenClosedTab, ToggleCopilot, ToggleSidebar,
+    };
 
     #[test]
     fn only_sql_server_kinds_use_the_sql_panel() {
@@ -7708,6 +7838,97 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn reopen_closed_tab_restores_tabs_in_reverse_order_without_running_sql(
+        cx: &mut TestAppContext,
+    ) {
+        let counters = Arc::new(SqlCounters::default());
+        let postgres = test_profile("local");
+        let minio = test_minio_profile("objects");
+        let id = postgres.id;
+        let (workspace, vcx) =
+            build_workspace_with(cx, vec![postgres, minio], None, counters.clone());
+        for sql in ["SELECT 1", "SELECT 2"] {
+            open_new_console(&workspace, vcx, id, Some("analytics".to_string()));
+            workspace.update_in(vcx, |this, window, cx| {
+                let panel = this.consoles.most_recent(id).unwrap().value.panel.clone();
+                panel.update(cx, |panel, cx| {
+                    panel.set_editor_text(sql.to_string(), window, cx)
+                });
+            });
+        }
+        render_workspace(vcx);
+        let tabs = |vcx: &mut VisualTestContext| {
+            workspace.read_with(vcx, |this, cx| {
+                let session = this.snapshot_session(cx);
+                (session.tabs, session.active_tab)
+            })
+        };
+        let (before, _) = tabs(vcx);
+        assert_eq!(before.len(), 2);
+
+        for _ in 0..2 {
+            vcx.update(|window, cx| window.dispatch_action(Box::new(CloseTab), cx));
+            render_workspace(vcx);
+        }
+        assert!(tabs(vcx).0.is_empty());
+
+        vcx.update(|window, cx| window.dispatch_action(Box::new(ReopenClosedTab), cx));
+        render_workspace(vcx);
+        assert_eq!(tabs(vcx), (vec![before[0].clone()], Some(0)));
+
+        vcx.update(|window, cx| window.dispatch_action(Box::new(ReopenClosedTab), cx));
+        render_workspace(vcx);
+        assert_eq!(tabs(vcx), (before.clone(), Some(1)));
+
+        vcx.update(|window, cx| window.dispatch_action(Box::new(ReopenClosedTab), cx));
+        render_workspace(vcx);
+        assert_eq!(tabs(vcx).0, before, "nothing is left to reopen");
+        assert_eq!(counters.executes(), 0, "reopening must never execute SQL");
+    }
+
+    #[gpui_kit::test]
+    fn close_tab_action_stays_in_the_focused_split_group(cx: &mut TestAppContext) {
+        use super::panel_group;
+        use gpui_kit::component::{Placement, dock::InsertTarget};
+
+        let profile = test_profile("local");
+        let id = profile.id;
+        let (workspace, vcx) = build_workspace(cx, vec![profile]);
+        for _ in 0..4 {
+            open_new_console(&workspace, vcx, id, None);
+        }
+        render_workspace(vcx);
+        let (tabs, _) = workspace.read_with(vcx, |this, cx| this.center_tabs(None, cx));
+        let [first, second, third, fourth] = tabs[..] else {
+            panic!("four console tabs are open");
+        };
+
+        // Left group: first, second. Right group: third, fourth.
+        workspace.update_in(vcx, |this, window, cx| {
+            this.dock_area.update(cx, |area, cx| {
+                let left = panel_group(area, first).unwrap();
+                area.split_at(left, third, Placement::Right, window, cx);
+                let target = InsertTarget::Tabs {
+                    node: panel_group(area, third).unwrap(),
+                    ix: None,
+                    activate: true,
+                };
+                area.move_panel(fourth, target, window, cx);
+            });
+        });
+        render_workspace(vcx);
+        workspace.update_in(vcx, |this, window, cx| this.select_tab(3, window, cx));
+        render_workspace(vcx);
+
+        for remaining in [vec![first, second, third], vec![first, second]] {
+            vcx.update(|window, cx| window.dispatch_action(Box::new(CloseTab), cx));
+            render_workspace(vcx);
+            let (tabs, _) = workspace.read_with(vcx, |this, cx| this.center_tabs(None, cx));
+            assert_eq!(tabs, remaining);
+        }
+    }
+
+    #[gpui_kit::test]
     fn a_second_tab_leaves_no_gap_under_the_tab_bar(cx: &mut TestAppContext) {
         let profile = test_profile("local");
         let id = profile.id;
@@ -7722,6 +7943,55 @@ mod tests {
         let single = toolbar_top(vcx);
         open_new_console(&workspace, vcx, id, None);
         assert_eq!(toolbar_top(vcx), single);
+    }
+
+    #[gpui_kit::test]
+    fn number_shortcuts_select_tabs_by_position(cx: &mut TestAppContext) {
+        let profile = test_profile("local");
+        let id = profile.id;
+        let (workspace, vcx) = build_workspace(cx, vec![profile]);
+        for _ in 0..3 {
+            open_new_console(&workspace, vcx, id, None);
+        }
+        render_workspace(vcx);
+
+        let (tabs, _) = workspace.read_with(vcx, |this, cx| this.center_tabs(None, cx));
+        for (shortcut, expected) in [(0, 0), (1, 1), (8, 2), (0, 0), (5, 0)] {
+            let keys = crate::shortcuts::SELECT_TAB[shortcut];
+            vcx.update(|window, cx| window.press(keys, cx));
+            render_workspace(vcx);
+            let active =
+                workspace.update_in(vcx, |this, window, cx| this.center_tabs(Some(window), cx).1);
+            assert_eq!(active, Some(tabs[expected]), "{keys}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn reopen_closed_tab_skips_open_tabs_and_deleted_connections(cx: &mut TestAppContext) {
+        let minio = test_minio_profile("objects");
+        let id = minio.id;
+        let (workspace, vcx) = build_workspace(cx, vec![minio]);
+        let bucket = |connection_id| SavedTab::Bucket {
+            connection_id,
+            bucket: "photos".to_string(),
+            prefix: "2024/".to_string(),
+        };
+        workspace.update_in(vcx, |this, window, cx| {
+            this.closed_tabs = vec![bucket(id), bucket(id), bucket(Uuid::new_v4())];
+            this.reopen_closed_tab(window, cx);
+        });
+        render_workspace(vcx);
+        workspace.update_in(vcx, |this, window, cx| {
+            assert_eq!(this.snapshot_session(cx).tabs, vec![bucket(id)]);
+            assert_eq!(
+                this.closed_tabs.len(),
+                1,
+                "the deleted connection was skipped"
+            );
+            this.reopen_closed_tab(window, cx);
+            assert_eq!(this.snapshot_session(cx).tabs, vec![bucket(id)]);
+            assert!(this.closed_tabs.is_empty());
+        });
     }
 
     #[gpui_kit::test]

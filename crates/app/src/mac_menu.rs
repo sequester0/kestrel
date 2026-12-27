@@ -3,7 +3,8 @@
 use gpui_kit::component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
 use gpui_kit::{App, KeyBinding, Menu, MenuItem, OsAction, PromptLevel, Window};
 use kestrel_ui::{
-    CloseTab, NewConnection, NewQueryConsole, ToggleCopilot, ToggleSidebar, ToggleTheme,
+    CloseTab, NewConnection, NewQueryConsole, ReopenClosedTab, ToggleCopilot, ToggleSidebar,
+    ToggleTheme,
 };
 
 gpui_kit::actions!(
@@ -83,6 +84,7 @@ fn menus() -> Vec<Menu> {
             MenuItem::action("New Connection", NewConnection),
             MenuItem::action("New Query Console", NewQueryConsole),
             MenuItem::separator(),
+            MenuItem::action("Reopen Closed Tab", ReopenClosedTab),
             MenuItem::action("Close Tab", CloseTab),
             MenuItem::action("Close Window", CloseWindow),
         ]),

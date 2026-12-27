@@ -327,6 +327,9 @@ pub enum SavedTab {
         /// Collection name, or `None` for the connection landing tab.
         #[serde(default)]
         collection: Option<String>,
+        /// Whether the collection is a view, which cannot be edited.
+        #[serde(default)]
+        view: bool,
         /// Active query mode.
         #[serde(default)]
         mode: MongoTabMode,
@@ -1273,6 +1276,7 @@ mod tests {
             connection_id: mongo.id,
             database: Some("shop".to_string()),
             collection: Some("orders".to_string()),
+            view: false,
             mode: MongoTabMode::Find,
             filter: r#"{"status":"paid"}"#.to_string(),
             sort: r#"{"_id":-1}"#.to_string(),
@@ -1283,6 +1287,7 @@ mod tests {
             connection_id: mongo.id,
             database: Some("shop".to_string()),
             collection: Some("customers".to_string()),
+            view: false,
             mode: MongoTabMode::Aggregate,
             filter: String::new(),
             sort: String::new(),
@@ -1293,6 +1298,7 @@ mod tests {
             connection_id: mongo.id,
             database: Some("analytics".to_string()),
             collection: Some("orders".to_string()),
+            view: false,
             mode: MongoTabMode::Find,
             filter: String::new(),
             sort: String::new(),
@@ -1333,6 +1339,7 @@ mod tests {
                 connection_id: mongo.id,
                 database: None,
                 collection: None,
+                view: false,
                 mode: MongoTabMode::Find,
                 filter: String::new(),
                 sort: String::new(),
