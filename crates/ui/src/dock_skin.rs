@@ -29,6 +29,24 @@ pub type CloseTab = Rc<dyn Fn(PanelId, &mut Window, &mut App)>;
 /// Waiting for the release lets the click land before the host changes its layout.
 pub type ClickPanel = Rc<dyn Fn(PanelId, &mut Window, &mut App)>;
 
+/// Mouse press that decides whether a release counts as a click on a tab group.
+#[derive(Clone, Default)]
+pub struct PressState {
+    /// Tab group the mouse was pressed in.
+    group: Rc<Cell<Option<NodeId>>>,
+    /// Tab being dragged since the mouse was pressed.
+    dragged: Rc<Cell<Option<PanelId>>>,
+}
+
+impl PressState {
+    /// Forgets the last press. The host calls this for every new one, because a release outside
+    /// the tab groups is not reported to them.
+    pub fn clear(&self) {
+        self.group.set(None);
+        self.dragged.set(None);
+    }
+}
+
 /// Size reported to the dock for the tab drag preview, so the drop placeholder flies from the
 /// same bounds the preview occupies.
 const DRAG_PREVIEW_SIZE: Size<Pixels> = size(px(120.), px(30.));
@@ -38,18 +56,14 @@ pub struct KestrelDockSkin {
     inner: Rc<DockSkin>,
     on_close: CloseTab,
     on_click: ClickPanel,
-    /// Tab group the mouse was pressed in.
-    pressed: Rc<Cell<Option<NodeId>>>,
-    /// Tab being dragged since the mouse was pressed.
-    dragged: Rc<Cell<Option<PanelId>>>,
+    press: PressState,
 }
 
 struct KestrelTabGroup {
     inner: Rc<dyn TabGroupRenderer>,
     on_close: CloseTab,
     on_click: ClickPanel,
-    pressed: Rc<Cell<Option<NodeId>>>,
-    dragged: Rc<Cell<Option<PanelId>>>,
+    press: PressState,
     scroll: ScrollHandle,
     last_active: Rc<Cell<Option<usize>>>,
 }
@@ -60,6 +74,7 @@ pub fn dock_area(
     version: Option<usize>,
     on_close: CloseTab,
     on_click: ClickPanel,
+    press: PressState,
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<DockArea> {
@@ -69,8 +84,7 @@ pub fn dock_area(
             inner,
             on_close,
             on_click,
-            pressed: Rc::default(),
-            dragged: Rc::default(),
+            press,
         }))
     })
 }
@@ -131,8 +145,7 @@ impl DockAreaRenderer for KestrelDockSkin {
             inner: self.inner.tab_group_renderer(),
             on_close: self.on_close.clone(),
             on_click: self.on_click.clone(),
-            pressed: self.pressed.clone(),
-            dragged: self.dragged.clone(),
+            press: self.press.clone(),
             scroll: ScrollHandle::new(),
             last_active: Rc::new(Cell::new(None)),
         })
@@ -169,19 +182,20 @@ impl TabGroupRenderer for KestrelTabGroup {
         let node = group.node();
         let panel_id = group.active_panel().map(|panel| panel.panel_id(cx));
         let on_click = self.on_click.clone();
-        let (pressed, dragged) = (self.pressed.clone(), self.dragged.clone());
-        let (released, dropped) = (self.pressed.clone(), self.dragged.clone());
+        let (press, release) = (self.press.clone(), self.press.clone());
         self.inner
             .frame(group, window, cx)
             .capture_any_mouse_down(move |event, _, _| {
                 // The middle button closes tabs, which is not a use of the group.
-                pressed.set((event.button != MouseButton::Middle).then_some(node));
-                dragged.set(None);
+                press.clear();
+                press
+                    .group
+                    .set((event.button != MouseButton::Middle).then_some(node));
             })
             .capture_any_mouse_up(move |_, window, cx| {
                 // A text selection dragged in from another group is not a click.
-                let clicked = panel_id.filter(|_| released.take() == Some(node));
-                if let Some(panel_id) = dropped.take().or(clicked) {
+                let clicked = panel_id.filter(|_| release.group.take() == Some(node));
+                if let Some(panel_id) = release.dragged.take().or(clicked) {
                     on_click(panel_id, window, cx);
                 }
             })
@@ -316,7 +330,7 @@ impl TabGroupRenderer for KestrelTabGroup {
                 if can_close {
                     let on_close = self.on_close.clone();
                     let suffix_close = on_close.clone();
-                    let pressed = self.pressed.clone();
+                    let press = self.press.clone();
                     tab = tab
                         .child(
                             Button::new(("close-tab", ix))
@@ -325,7 +339,7 @@ impl TabGroupRenderer for KestrelTabGroup {
                                 .ghost()
                                 .text_color(theme.muted_foreground)
                                 .tab_stop(false)
-                                .on_any_mouse_down(move |_, _, _| pressed.set(None))
+                                .on_any_mouse_down(move |_, _, _| press.group.set(None))
                                 .on_click(move |_, window, cx| {
                                     cx.stop_propagation();
                                     (suffix_close)(panel_id, window, cx);
@@ -340,10 +354,10 @@ impl TabGroupRenderer for KestrelTabGroup {
 
                 if let Some(drag) = drag {
                     let drag_name = tab_name.clone();
-                    let dragged = self.dragged.clone();
+                    let press = self.press.clone();
                     tab = tab.on_drag(drag, move |drag, offset, _, cx| {
                         cx.stop_propagation();
-                        dragged.set(Some(panel_id));
+                        press.dragged.set(Some(panel_id));
                         drag.set_drag_offset(offset);
                         drag.set_preview_size(DRAG_PREVIEW_SIZE);
                         cx.new(|_| DragTabPreview {

@@ -120,8 +120,9 @@ pub enum SqlPanelEvent {
     Closed(Uuid),
     /// The panel became the active console or received focus.
     Activated,
-    /// The user ran a query, possibly from the keyboard while another tab group was in use.
-    RunRequested,
+    /// The user ran a query or asked for object info, possibly from the keyboard while another
+    /// tab group was in use.
+    ResultsRequested,
     /// The panel's tab title changed and the dock should redraw it.
     TitleChanged,
     /// The persisted console state (text, database, ordinal) changed.
@@ -1649,6 +1650,7 @@ impl SqlPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        cx.emit(SqlPanelEvent::ResultsRequested);
         let dialect = self.dialect();
         let candidate = {
             let editor = self.editor.read(cx);
@@ -2959,7 +2961,7 @@ impl SqlPanel {
     ///
     /// Triggered by `Ctrl+Enter` and the toolbar play button. The editor buffer is never modified.
     fn run_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        cx.emit(SqlPanelEvent::RunRequested);
+        cx.emit(SqlPanelEvent::ResultsRequested);
         if self.running.is_some() || self.table.is_submitting(cx) || window.has_active_dialog(cx) {
             return;
         }

@@ -650,6 +650,8 @@ pub struct WorkspaceView {
     external_sweep_task: Option<Task<()>>,
     /// Center panel that was clicked, opened or selected last, with the tab group it was in.
     last_center_panel: Option<(PanelId, NodeId)>,
+    /// Mouse press shared with the tab groups.
+    dock_press: crate::dock_skin::PressState,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -704,11 +706,13 @@ impl WorkspaceView {
                 });
             });
         });
+        let dock_press = crate::dock_skin::PressState::default();
         let dock_area = crate::dock_skin::dock_area(
             "kestrel-main-dock",
             Some(1),
             on_close,
             on_click,
+            dock_press.clone(),
             window,
             cx,
         );
@@ -890,6 +894,7 @@ impl WorkspaceView {
             demo_sql_connection: None,
             external_sweep_task: None,
             last_center_panel: None,
+            dock_press,
             focus_handle,
             _subscriptions: subscriptions,
         }
@@ -3530,7 +3535,7 @@ impl WorkspaceView {
                     }
                 }
                 SqlPanelEvent::Activated => this.consoles.touch(console_key),
-                SqlPanelEvent::RunRequested => this.on_center_panel_used(panel_id, cx),
+                SqlPanelEvent::ResultsRequested => this.on_center_panel_used(panel_id, cx),
                 SqlPanelEvent::TitleChanged => {
                     this.dock_area.update(cx, |_, cx| cx.notify());
                 }
@@ -5703,9 +5708,12 @@ impl WorkspaceView {
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let dock_press = self.dock_press.clone();
 
         v_flex()
             .id("kestrel-workspace")
+            // Runs before the tab groups see the press.
+            .capture_any_mouse_down(move |_, _, _| dock_press.clear())
             .size_full()
             .bg(islands::canvas(cx))
             .text_color(theme.foreground)
@@ -8238,6 +8246,14 @@ mod tests {
             render_workspace(vcx);
             assert_result_pane_of(vcx, &first, &second);
         }
+
+        // Object info opens in the result pane as well.
+        vcx.simulate_click(run, gpui_kit::Modifiers::default());
+        render_workspace(vcx);
+        assert_result_pane_of(vcx, &second, &first);
+        vcx.simulate_keystrokes("alt-f1");
+        render_workspace(vcx);
+        assert_result_pane_of(vcx, &first, &second);
         click_group(vcx, true);
 
         // Focus outside the dock keeps the last console's results in place.
@@ -8304,6 +8320,16 @@ mod tests {
         // It is dropped beside another group, which is not a click on the panel shown there.
         assert_eq!(
             drag(vcx, right_tab, left_edge),
+            (vec![first, second, third], Some(first))
+        );
+        // A drag that ends outside the tab groups is forgotten with the next press, so text
+        // dragged in from there does not select the tab.
+        let outside = gpui_kit::point(center.left() / 2., center.center().y);
+        let right_middle =
+            gpui_kit::point(center.right() - center.size.width / 4., center.center().y);
+        drag(vcx, right_tab, outside);
+        assert_eq!(
+            drag(vcx, outside, right_middle),
             (vec![first, second, third], Some(first))
         );
         // A tab joins the other group and is closed there, which leaves that group in use.
