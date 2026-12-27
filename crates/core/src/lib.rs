@@ -26,6 +26,7 @@ pub mod sql_edit;
 pub mod sql_guard;
 pub mod sql_util;
 pub mod storage;
+pub mod update;
 
 pub use agent::{
     AgentEvent, AgentFocus, AgentLimits, AgentOutcome, AgentPolicy, AgentRequest, AgentScope,
@@ -103,3 +104,6 @@ pub use sql_util::{
     select_preview_dialect,
 };
 pub use storage::{InMemoryProfileStore, JsonProfileStore, ProfileService, ProfileStore};
+pub use update::{
+    AppliedUpdate, AvailableUpdate, DownloadProgress, InstallMode, StagedUpdate, UpdateService,
+};

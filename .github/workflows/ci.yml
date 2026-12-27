@@ -84,3 +84,19 @@ jobs:
 
       - name: Run library tests
         run: cargo test --workspace --lib
+
+  updater-windows:
+    name: Updater library tests (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run updater library tests
+        run: cargo test -p kestrel-updater --lib

@@ -2342,6 +2342,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "filetime"
+version = "0.2.30"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1255e7a9f1902190d4c10a75f2f7f495d3d3ce13e9ba26e6c48683a0f4dbed7"
+dependencies = [
+ "cfg-if",
+ "libc",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4939,6 +4949,7 @@ name = "kestrel"
 version = "0.1.2"
 dependencies = [
  "async-trait",
+ "directories",
  "gpui-kit",
  "kestrel-ai",
  "kestrel-core",
@@ -4952,6 +4963,7 @@ dependencies = [
  "kestrel-provider-redis",
  "kestrel-terminal",
  "kestrel-ui",
+ "kestrel-updater",
  "serde_json",
  "tokio",
  "tracing",
@@ -5174,6 +5186,22 @@ dependencies = [
  "tree-sitter",
  "tree-sitter-tsql",
  "uuid",
+]
+
+[[package]]
+name = "kestrel-updater"
+version = "0.1.2"
+dependencies = [
+ "async-trait",
+ "flate2",
+ "kestrel-core",
+ "kestrel-provider-http",
+ "semver",
+ "sha2 0.11.3",
+ "tar",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -9167,6 +9195,16 @@ name = "tap"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
+
+[[package]]
+name = "tar"
+version = "0.4.47"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "371538b942cd836601a670383ddda29bd103594ebfeec5b0aa66e3de8365287c"
+dependencies = [
+ "filetime",
+ "libc",
+]
 
 [[package]]
 name = "target-features"

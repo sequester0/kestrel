@@ -20,6 +20,7 @@ use kestrel_ui::panels::k8s_terminal_panel::TerminalServices;
 use kestrel_ui::runtime::TokioRuntime;
 use kestrel_ui::session::{LoadOutcome, SessionStore, SharedSessionStore, resolve_window_bounds};
 use kestrel_ui::state::AppServices;
+use kestrel_ui::update::UpdateServices;
 use kestrel_ui::workspace_view::WorkspaceView;
 use tracing_subscriber::EnvFilter;
 
@@ -78,6 +79,24 @@ fn main() {
 
     let demo = std::env::args().skip(1).any(|arg| arg == "--demo")
         || std::env::var("KESTREL_DEMO").ok().as_deref() == Some("1");
+    let official_build = option_env!("KESTREL_OFFICIAL_BUILD") == Some("1");
+    let current_exe = std::env::current_exe().ok();
+    let restart_args: Vec<String> = std::env::args().skip(1).collect();
+    let cache_dir = directories::ProjectDirs::from("dev", "kestrel", "kestrel")
+        .map(|project_dirs| project_dirs.cache_dir().to_path_buf())
+        .unwrap_or_else(|| std::env::temp_dir().join("kestrel-updates"));
+
+    if official_build
+        && !demo
+        && let Some(exe) = current_exe.clone()
+    {
+        let cache_dir = cache_dir.clone();
+        let _ = std::thread::Builder::new()
+            .name("kestrel-update-cleanup".to_string())
+            .spawn(move || {
+                kestrel_updater::cleanup_stale_files(&exe, Some(cache_dir.as_path()));
+            });
+    }
 
     let runtime = match TokioRuntime::new() {
         Ok(runtime) => runtime,
@@ -175,6 +194,26 @@ fn main() {
                 backend: terminal_backend,
                 launcher: Arc::new(SystemExternalLauncher::new()),
             });
+            if official_build
+                && !demo
+                && let Some(exe) = current_exe.clone()
+            {
+                match kestrel_updater::GithubUpdater::new(
+                    env!("CARGO_PKG_VERSION"),
+                    exe,
+                    cache_dir.clone(),
+                ) {
+                    Ok(updater) => {
+                        cx.set_global(UpdateServices {
+                            service: Arc::new(updater),
+                            restart_args: restart_args.clone(),
+                        });
+                    }
+                    Err(error) => {
+                        tracing::warn!(error = %error, "could not initialize the self-updater");
+                    }
+                }
+            }
             let min_window_size = size(px(900.), px(600.));
             let mut window_bounds = WindowBounds::Windowed(Bounds::new(
                 point(px(80.), px(80.)),

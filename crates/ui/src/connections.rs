@@ -581,6 +581,11 @@ impl ConnectionManager {
             .is_some_and(|session| !session.is_idle())
     }
 
+    /// Whether any connection holds a live or connecting session.
+    pub fn has_live_sessions(&self) -> bool {
+        self.sessions.values().any(|session| !session.is_idle())
+    }
+
     /// Whether a connection attempt for `id` is in flight.
     pub fn is_connecting(&self, id: Uuid) -> bool {
         matches!(

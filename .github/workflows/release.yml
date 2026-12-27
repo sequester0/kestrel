@@ -16,11 +16,41 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  KESTREL_OFFICIAL_BUILD: "1"
 
 jobs:
+  verify-version:
+    name: Verify release tag matches Cargo.toml
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify release tag matches workspace version
+        env:
+          RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          VERSION="$(awk -F'"' '
+            /^\[workspace\.package\]/ { in_section = 1; next }
+            /^\[/ { in_section = 0 }
+            in_section && /^version[[:space:]]*=/ { print $2; exit }
+          ' Cargo.toml)"
+          if [[ -z "$VERSION" ]]; then
+            echo "error: could not read [workspace.package] version from Cargo.toml" >&2
+            exit 1
+          fi
+          if [[ "$RELEASE_TAG" != "v$VERSION" ]]; then
+            echo "error: release tag '$RELEASE_TAG' does not match Cargo.toml version '$VERSION'" >&2
+            echo "error: bump Cargo.toml [workspace.package] version (or fix the tag) before releasing" >&2
+            exit 1
+          fi
+          echo "ok: release tag '$RELEASE_TAG' matches Cargo.toml version '$VERSION'"
+
   build-windows:
     name: Windows (x86_64)
     runs-on: windows-latest
+    needs: verify-version
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -75,6 +105,7 @@ jobs:
   build-macos:
     name: macOS (${{ matrix.arch }})
     runs-on: macos-latest
+    needs: verify-version
     strategy:
       fail-fast: false
       matrix:
@@ -164,6 +195,7 @@ jobs:
   build-linux:
     name: Linux (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
+    needs: verify-version
     strategy:
       fail-fast: false
       matrix:

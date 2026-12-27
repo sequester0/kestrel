@@ -15,6 +15,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
+use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::dock::{
     BasePanelView, DockArea, DockEvent, DockLayout, DockPlacement, NodeId, PaneRef, PanelId,
     panel_handle,
@@ -29,8 +30,8 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use kestrel_core::{
     AgentFocus, AuthMethod, CollectionType, ConnectionProfile, CoreResult, DiagramScope,
-    Environment, LogTarget, ProviderRegistry, ResourceKind, ResourceRef, ServiceKind, ShellContext,
-    TableRef,
+    Environment, InstallMode, LogTarget, ProviderRegistry, ResourceKind, ResourceRef, ServiceKind,
+    ShellContext, TableRef,
 };
 use kestrel_terminal::{prepare_external_shell, sweep_stale_sessions};
 use uuid::Uuid;
@@ -62,6 +63,7 @@ use crate::session::{
 use crate::state::{AppServices, ProfilesEvent, ProfilesModel, StatusMessage};
 use crate::status_bar::StatusBarView;
 use crate::theme;
+use crate::update::{UpdateEvent, UpdateModel};
 
 gpui_kit::actions!(
     kestrel,
@@ -557,6 +559,7 @@ pub struct WorkspaceView {
     connections: Entity<ConnectionManager>,
     explorer: Entity<ObjectExplorer>,
     status_bar: Entity<StatusBarView>,
+    update_model: Entity<UpdateModel>,
     dock_area: Entity<DockArea>,
     /// Open SQL consoles with per-connection ordinals and MRU ordering.
     consoles: ConsoleRegistry<ConsoleTab>,
@@ -635,7 +638,9 @@ impl WorkspaceView {
 
         let explorer =
             cx.new(|cx| ObjectExplorer::new(profiles.clone(), connections.clone(), window, cx));
-        let status_bar = cx.new(|cx| StatusBarView::new(profiles.clone(), cx));
+        let update_model = cx.new(UpdateModel::new);
+        let status_bar =
+            cx.new(|cx| StatusBarView::new(profiles.clone(), update_model.clone(), cx));
         let sidebar_state = cx.new(|_| ResizableState::default());
         let copilot =
             cx.new(|cx| CopilotPanel::new(profiles.clone(), connections.clone(), window, cx));
@@ -688,6 +693,16 @@ impl WorkspaceView {
             window,
             |this, _, event: &CopilotEvent, window, cx| {
                 this.on_copilot_event(event.clone(), window, cx);
+            },
+        ));
+
+        subscriptions.push(cx.subscribe_in(
+            &update_model,
+            window,
+            |this, _, event: &UpdateEvent, window, cx| {
+                if matches!(event, UpdateEvent::RestartRequested) {
+                    this.request_update_restart(window, cx);
+                }
             },
         ));
 
@@ -781,6 +796,7 @@ impl WorkspaceView {
             connections,
             explorer,
             status_bar,
+            update_model,
             dock_area,
             consoles: ConsoleRegistry::new(),
             connection_panels: HashMap::new(),
@@ -4478,6 +4494,92 @@ impl WorkspaceView {
         });
     }
 
+    /// Applies the staged update, asking for confirmation while connections are live.
+    fn request_update_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(install) = self.update_model.read(cx).pending_install_mode() else {
+            return;
+        };
+        if !self.connections.read(cx).has_live_sessions() {
+            self.update_model
+                .update(cx, |model, cx| model.apply_update(window, cx));
+            return;
+        }
+        self.open_update_restart_confirm_dialog(window, cx, install);
+    }
+
+    fn open_update_restart_confirm_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        install: InstallMode,
+    ) {
+        let (title, action_label, warning) = match install {
+            InstallMode::OpenInstaller => (
+                "Open Installer",
+                "Open Installer",
+                "Opening the installer will quit Kestrel and close active connections, open \
+                 transactions, terminals, and unsaved edits.",
+            ),
+            InstallMode::RestartInPlace | InstallMode::BrowserOnly => (
+                "Restart to Update",
+                "Restart to Update",
+                "Restarting Kestrel will close active connections, open transactions, terminals, \
+                 and unsaved edits.",
+            ),
+        };
+        let workspace = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let workspace = workspace.clone();
+            dialog
+                .title(title)
+                .w(px(480.))
+                .child(
+                    v_flex()
+                        .id("update-restart-confirm-dialog")
+                        .debug_selector(|| "update-restart-confirm-dialog".to_string())
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().foreground)
+                                .child(warning),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Cancel keeps your session open."),
+                        ),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("update-restart-cancel")
+                                .debug_selector(|| "update-restart-cancel".to_string())
+                                .label("Cancel")
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                }),
+                        )
+                        .child(
+                            Button::new("update-restart-confirm")
+                                .debug_selector(|| "update-restart-confirm".to_string())
+                                .primary()
+                                .label(action_label)
+                                .on_click(move |_, window, cx| {
+                                    let workspace = workspace.clone();
+                                    window.close_dialog(cx);
+                                    let _ = workspace.update(cx, |this, cx| {
+                                        this.update_model.update(cx, |model, cx| {
+                                            model.apply_update(window, cx);
+                                        });
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_collapsed = !self.sidebar_collapsed;
         self.sidebar_anim_seq = self.sidebar_anim_seq.wrapping_add(1);
@@ -5407,6 +5509,7 @@ impl Render for WorkspaceView {
 mod tests {
     use std::cell::RefCell;
     use std::fs;
+    use std::path::PathBuf;
     use std::rc::Rc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
@@ -5418,18 +5521,19 @@ mod tests {
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext, px};
     use kestrel_core::{
-        AdminObjectKind, AgentFocus, AiAssistant, AuthMethod, BuildStatus, BuildSummary,
-        CiCdProvider, CollectionIndexInfo, CollectionRef, CollectionType, ColumnMeta,
-        ConnectionColor, ConnectionProfile, ConnectionProvider, CoreError, CoreResult,
-        DiagramColumn, DiagramRelation, DiagramSchema, DiagramScope, DiagramTable, Dialect,
-        DocumentAggregateRequest, DocumentFindRequest, DocumentPage, DocumentProvider, DocumentRow,
-        Environment, ExchangeInfo, InMemoryProfileStore, InMemorySecretStore, JobSummary,
-        ObjectData, ObjectEntry, ObjectStorageProvider, PeekedMessage, PrincipalInfo,
-        ProfileService, ProfileStore, ProviderFactory, ProviderRegistry, PublishOutcome,
-        PublishRequest, QueryRequest, QueueInfo, QueueProvider, ResourceDetail, ResourceKind,
-        ResourceProvider, ResourceRef, ResourceSummary, RoutineKind, RoutineRef, SecretKey,
-        SecretStore, ServiceKind, ShellContext, SqlProposal, SqlProvider, SqlVerification, TableId,
-        TableRef, TabularResult, TlsMode, TriggerOutcome,
+        AdminObjectKind, AgentFocus, AiAssistant, AppliedUpdate, AuthMethod, AvailableUpdate,
+        BuildStatus, BuildSummary, CiCdProvider, CollectionIndexInfo, CollectionRef,
+        CollectionType, ColumnMeta, ConnectionColor, ConnectionProfile, ConnectionProvider,
+        CoreError, CoreResult, DiagramColumn, DiagramRelation, DiagramSchema, DiagramScope,
+        DiagramTable, Dialect, DocumentAggregateRequest, DocumentFindRequest, DocumentPage,
+        DocumentProvider, DocumentRow, Environment, ExchangeInfo, InMemoryProfileStore,
+        InMemorySecretStore, InstallMode, JobSummary, ObjectData, ObjectEntry,
+        ObjectStorageProvider, PeekedMessage, PrincipalInfo, ProfileService, ProfileStore,
+        ProviderFactory, ProviderRegistry, PublishOutcome, PublishRequest, QueryRequest, QueueInfo,
+        QueueProvider, ResourceDetail, ResourceKind, ResourceProvider, ResourceRef,
+        ResourceSummary, RoutineKind, RoutineRef, SecretKey, SecretStore, ServiceKind,
+        ShellContext, SqlProposal, SqlProvider, SqlVerification, StagedUpdate, TableId, TableRef,
+        TabularResult, TlsMode, TriggerOutcome,
     };
     use kestrel_terminal::{
         EventSink, ExternalTerminalLauncher, PreparedShell, ShellSpec, TermHandle, TerminalBackend,
@@ -5452,6 +5556,8 @@ mod tests {
         SavedSidebar, SavedTab, SessionStore, SharedSessionStore, WorkspaceSession,
     };
     use crate::state::AppServices;
+    use crate::update::test_support::FakeUpdateService;
+    use crate::update::{UpdateServices, UpdateState};
     use crate::{NewConnection, NewQueryConsole, ToggleCopilot, ToggleSidebar};
 
     #[test]
@@ -7327,6 +7433,73 @@ mod tests {
 
     fn workspace_profiles_len(workspace: &Entity<WorkspaceView>, cx: &VisualTestContext) -> usize {
         workspace.read_with(cx, |this, cx| this.profiles.read(cx).profiles.len())
+    }
+
+    fn build_workspace_with_update_services(
+        cx: &mut TestAppContext,
+        profile: ConnectionProfile,
+        services: UpdateServices,
+    ) -> (Entity<WorkspaceView>, &mut VisualTestContext) {
+        let store = Arc::new(InMemoryProfileStore::new());
+        store.upsert(profile).expect("store profile");
+        install_test_services(cx, store, None, Arc::new(SqlCounters::default()));
+        cx.update(|cx| cx.set_global(services));
+        let (workspace, vcx) = add_workspace_window(cx);
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                let model = this.profiles.read(cx);
+                model.loaded || model.load_error.is_some()
+            })
+        });
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+        });
+        (workspace, vcx)
+    }
+
+    fn prepare_ready_workspace_update(
+        workspace: &Entity<WorkspaceView>,
+        vcx: &mut VisualTestContext,
+        fake: &FakeUpdateService,
+    ) {
+        fake.set_check_result(Ok(Some(AvailableUpdate {
+            version: "0.2.0".to_string(),
+            release_url: "https://github.com/sequester0/kestrel/releases/tag/v0.2.0".to_string(),
+            install: InstallMode::RestartInPlace,
+        })));
+        fake.set_download_result(Ok(StagedUpdate {
+            version: "0.2.0".to_string(),
+            path: PathBuf::from("/tmp/opencode/Kestrel-0.2.0"),
+            install: InstallMode::RestartInPlace,
+        }));
+        vcx.update(|_, cx| {
+            workspace.update(cx, |this, cx| {
+                this.update_model
+                    .update(cx, |model, cx| model.check_now(cx));
+            });
+        });
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                matches!(
+                    this.update_model.read(cx).state(),
+                    UpdateState::Available(_)
+                )
+            })
+        });
+        vcx.update(|_, cx| {
+            workspace.update(cx, |this, cx| {
+                this.update_model
+                    .update(cx, |model, cx| model.start_download(cx));
+            });
+        });
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                matches!(
+                    this.update_model.read(cx).state(),
+                    UpdateState::Ready { .. }
+                )
+            })
+        });
     }
 
     fn settle(cx: &mut VisualTestContext, mut ready: impl FnMut(&mut VisualTestContext) -> bool) {
@@ -10429,6 +10602,121 @@ mod tests {
             vec!["dev-cluster".to_string(), "dev-cluster (2)".to_string()]
         );
         settle(vcx, |_| spawns.load(Ordering::SeqCst) == 2);
+    }
+
+    #[gpui_kit::test]
+    fn update_restart_confirmation_when_connection_is_live(cx: &mut TestAppContext) {
+        let profile = test_profile("local");
+        let id = profile.id;
+        let fake = FakeUpdateService::new();
+        fake.set_apply_result(Ok(AppliedUpdate::Restart {
+            executable: PathBuf::from("/opt/kestrel/kestrel"),
+        }));
+        let services = UpdateServices {
+            service: fake.clone(),
+            restart_args: vec!["--profile".to_string(), "work".to_string()],
+        };
+        let (workspace, vcx) = build_workspace_with_update_services(cx, profile, services);
+        open_new_console(&workspace, vcx, id, None);
+        settle(vcx, |vcx| {
+            workspace.read_with(vcx, |this, cx| {
+                this.connections.read(cx).status(id) == ConnectionStatus::Ready
+            })
+        });
+        prepare_ready_workspace_update(&workspace, vcx, &fake);
+        render_workspace(vcx);
+        assert!(vcx.debug_bounds("update-pill").is_some());
+        let mut restart = vcx.cx.expect_restart();
+
+        click_debug_id(vcx, "update-pill");
+        render_workspace(vcx);
+        assert!(
+            vcx.debug_bounds("update-restart-confirm").is_some(),
+            "restarting with a live connection must open the confirmation dialog"
+        );
+        assert_eq!(fake.apply_calls(), 0);
+
+        click_debug_id(vcx, "update-restart-cancel");
+        render_workspace(vcx);
+        assert!(vcx.debug_bounds("update-restart-confirm").is_none());
+        assert_eq!(fake.apply_calls(), 0);
+        assert!(workspace.read_with(vcx, |this, cx| {
+            matches!(
+                this.update_model.read(cx).state(),
+                UpdateState::Ready { .. }
+            )
+        }));
+
+        click_debug_id(vcx, "update-pill");
+        render_workspace(vcx);
+        assert!(vcx.debug_bounds("update-restart-confirm").is_some());
+        click_debug_id(vcx, "update-restart-confirm");
+        let mut captured = None;
+        for _ in 0..600 {
+            vcx.run_until_parked();
+            if fake.apply_calls() >= 1 {
+                match restart.try_recv() {
+                    Ok(Some(value)) => {
+                        captured = Some(value);
+                        break;
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                    Err(error) => panic!("restart channel closed: {error}"),
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let (path, args) = captured.expect("confirming must apply the update and restart");
+        assert_eq!(path, Some(PathBuf::from("/opt/kestrel/kestrel")));
+        assert_eq!(
+            args,
+            vec![
+                std::ffi::OsString::from("--profile"),
+                std::ffi::OsString::from("work"),
+            ]
+        );
+        assert_eq!(fake.apply_calls(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn update_restart_applies_directly_without_live_connections(cx: &mut TestAppContext) {
+        let profile = test_profile("local");
+        let fake = FakeUpdateService::new();
+        fake.set_apply_result(Ok(AppliedUpdate::Restart {
+            executable: PathBuf::from("/opt/kestrel/kestrel"),
+        }));
+        let services = UpdateServices {
+            service: fake.clone(),
+            restart_args: Vec::new(),
+        };
+        let (workspace, vcx) = build_workspace_with_update_services(cx, profile, services);
+        prepare_ready_workspace_update(&workspace, vcx, &fake);
+        render_workspace(vcx);
+        let mut restart = vcx.cx.expect_restart();
+
+        click_debug_id(vcx, "update-pill");
+        render_workspace(vcx);
+        assert!(
+            vcx.debug_bounds("update-restart-confirm").is_none(),
+            "no live connection means no confirmation dialog"
+        );
+        let mut captured = None;
+        for _ in 0..600 {
+            vcx.run_until_parked();
+            match restart.try_recv() {
+                Ok(Some(value)) => {
+                    captured = Some(value);
+                    break;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                Err(error) => panic!("restart channel closed: {error}"),
+            }
+        }
+        let (path, args) = captured.expect("the update must apply directly");
+        assert_eq!(path, Some(PathBuf::from("/opt/kestrel/kestrel")));
+        assert!(args.is_empty());
+        assert_eq!(fake.apply_calls(), 1);
     }
 
     #[gpui_kit::test]

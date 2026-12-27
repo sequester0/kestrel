@@ -111,6 +111,8 @@ pub struct UiSettings {
     pub sql_page_size: Option<u32>,
     #[serde(default)]
     pub sql_execution_mode: QueryExecutionMode,
+    #[serde(default)]
+    pub disable_update_checks: bool,
 }
 
 /// Default SQL page size (rows per query) when no preference has been persisted.
@@ -245,6 +247,20 @@ pub fn load_sql_execution_mode() -> QueryExecutionMode {
 /// Writes the SQL execution mode asynchronously on the blocking pool without touching other fields.
 pub fn persist_sql_execution_mode(mode: QueryExecutionMode, cx: &App) {
     update_settings(cx, move |settings| settings.sql_execution_mode = mode);
+}
+
+/// Reads whether automatic update checks are disabled, defaulting to enabled.
+pub fn load_disable_update_checks() -> bool {
+    read_settings()
+        .map(|settings| settings.disable_update_checks)
+        .unwrap_or(false)
+}
+
+/// Writes whether automatic update checks are disabled without touching other fields.
+pub fn persist_disable_update_checks(disabled: bool, cx: &App) {
+    update_settings(cx, move |settings| {
+        settings.disable_update_checks = disabled
+    });
 }
 
 /// The theme mode currently applied to the application.
@@ -958,6 +974,24 @@ mod tests {
             UiSettings::default().sql_execution_mode,
             QueryExecutionMode::SmallestSubqueryOrStatement
         );
+    }
+
+    #[test]
+    fn legacy_settings_without_disable_update_checks_enable_auto_checks() {
+        let legacy = parse_settings(r#"{"theme":"dark","explorer_grouping":"by_kind"}"#)
+            .expect("legacy settings parse");
+        assert!(!legacy.disable_update_checks);
+        assert!(!UiSettings::default().disable_update_checks);
+
+        let disabled = UiSettings {
+            disable_update_checks: true,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&disabled).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["disable_update_checks"], true);
+        let back = parse_settings(&json).expect("disabled update checks parse");
+        assert!(back.disable_update_checks);
     }
 
     #[test]

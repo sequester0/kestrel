@@ -33,6 +33,7 @@ pub mod syntax;
 #[cfg(test)]
 pub mod test_support;
 pub mod theme;
+pub mod update;
 pub mod workspace_view;
 
 pub use panels::k8s_terminal_panel::{

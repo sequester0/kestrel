@@ -1,0 +1,20 @@
+[package]
+name = "kestrel-updater"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kestrel-core.workspace = true
+kestrel-provider-http.workspace = true
+async-trait.workspace = true
+semver.workspace = true
+sha2.workspace = true
+flate2.workspace = true
+tar.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "fs", "io-util"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "io-util"] }

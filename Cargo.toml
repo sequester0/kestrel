@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/core",
+    "crates/updater",
     "crates/ui",
     "crates/app",
     "crates/ai",
@@ -24,6 +25,7 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 kestrel-core = { path = "crates/core" }
+kestrel-updater = { path = "crates/updater" }
 kestrel-ui = { path = "crates/ui" }
 kestrel-ai = { path = "crates/ai" }
 kestrel-terminal = { path = "crates/terminal" }
@@ -61,6 +63,9 @@ roxmltree = { version = "0.21", default-features = false, features = ["std"] }
 aes = "0.8.4"
 cbc = "0.1.2"
 flate2 = "1.1.11"
+sha2 = "0.11"
+semver = "1"
+tar = { version = "0.4", default-features = false }
 
 [profile.dev.package."*"]
 opt-level = 3

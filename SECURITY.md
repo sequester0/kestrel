@@ -26,7 +26,7 @@ If you are unsure whether an issue is security-sensitive, report it privately fi
 - **Kestrel Copilot:** Copilot is read-only and scoped to a single environment. It redacts secrets, enforces row-value policy, and gates Production probes, logs, and data reads behind user approval.
 - **Isolated terminal and Kubernetes sessions:** Embedded terminal and Kubernetes sessions use isolated per-session directories with restricted permissions (`0700` for directories, `0600`/`0700` for files on Unix) and a dedicated `KUBECONFIG`. Stale session directories are swept after their leases expire.
 - **TLS stack:** Kestrel uses `rustls` with the `ring` backend only. OpenSSL, `native-tls`, and `aws-lc-rs` are banned and checked by `./scripts/check-tls-deps.sh` and CI.
-- **No telemetry:** Kestrel does not phone home or collect usage data.
+- **No telemetry:** No telemetry or usage data collection. Official release builds check GitHub for new releases automatically (you can turn this off in the version menu). Demo mode and self-built binaries never check.
 
 ## Scope
 
