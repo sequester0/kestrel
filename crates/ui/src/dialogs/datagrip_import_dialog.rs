@@ -140,9 +140,10 @@ impl DataGripImportDialogView {
         let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
         let Some(text) = clipboard.filter(|text| !text.trim().is_empty()) else {
             self.state = DBeaverImportState::default();
-            self.error = Some(
-                "Clipboard is empty — copy data sources in DataGrip with Ctrl+C first".to_string(),
-            );
+            self.error = Some(format!(
+                "Clipboard is empty — copy data sources in DataGrip with {} first",
+                crate::shortcuts::label(crate::shortcuts::COPY_CELL)
+            ));
             cx.notify();
             return;
         };

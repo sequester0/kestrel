@@ -1269,7 +1269,7 @@ impl PlanView {
                 if dx == 0.0 && dy == 0.0 {
                     return;
                 }
-                if event.modifiers.control {
+                if event.modifiers.control || event.modifiers.secondary(cx) {
                     let cursor_x = (event.position.x - bounds.origin.x).as_f32();
                     let cursor_y = (event.position.y - bounds.origin.y).as_f32();
                     let dominant = if dy != 0.0 { dy } else { dx };

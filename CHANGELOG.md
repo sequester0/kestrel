@@ -10,6 +10,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - MySQL and MariaDB: edit result cells inline and submit them in one transaction, with the same preview, conflict check, and production confirmation as PostgreSQL and SQL Server. Results are editable when they come from a single table with a primary key and a transactional engine such as InnoDB. As with PostgreSQL, the conflict check skips `FLOAT`, `DOUBLE`, and MySQL `JSON` columns.
+- macOS: a standard menu bar (Kestrel, File, Edit, View, Window), `Cmd+Q`, `Cmd+H`, `Cmd+M`, `Cmd+W` to close the active tab, and an app icon in the packaged `.app`.
+- Reopen the last closed tab with `Ctrl+Shift+T` (`Cmd+Shift+T` on macOS). SQL consoles come back with their text and do not run it. Terminal, log, resource and diagram tabs are not reopened.
+- `Ctrl+1` to `Ctrl+8` (`Cmd` on macOS) select a tab by position, and `Ctrl+9` selects the last tab.
+
+### Changed
+
+- The theme shortcut moved from `Ctrl+Shift+T` to `Ctrl+Shift+L` (`Cmd+Shift+L` on macOS).
+- macOS: shortcuts use `Cmd` instead of `Ctrl`, and on-screen hints show the Mac keys. New query console is `Cmd+T`; completions (`Ctrl+Space`) and row preview (`Ctrl+Q`) stay on `Ctrl`. Windows and Linux keep `Ctrl`.
+- macOS: closing the window quits Kestrel, as on Windows and Linux, instead of leaving it running without a window.
+
+### Fixed
+
+- macOS: `Cmd+C` and `Cmd+V` work in the embedded Kubernetes terminal.
+- The gap between the tab bar and the panel no longer appears when a second tab opens.
+- MongoDB views stay read-only after their tab is restored.
+- macOS: the title bar no longer leaves an empty gap on the left in full screen.
 
 ## [0.2.0] - 2026-12-27
 

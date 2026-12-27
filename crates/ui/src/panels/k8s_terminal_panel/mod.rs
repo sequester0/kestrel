@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{BasePanel, Panel as DockPanel, PanelEvent};
+use gpui_kit::component::input;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
@@ -1501,6 +1502,16 @@ impl Render for K8sTerminalPanel {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.on_key_down(event, window, cx);
             }))
+            // Only macOS: elsewhere the toolkit sends its copy action for Ctrl+C, which has to
+            // reach `on_key_down` to interrupt the running command.
+            .when(cfg!(target_os = "macos"), |root| {
+                root.on_action(cx.listener(|this, _: &input::Copy, _, cx| {
+                    this.copy_selection(false, cx);
+                }))
+                .on_action(cx.listener(|this, _: &input::Paste, _, cx| {
+                    this.paste_from_clipboard(cx);
+                }))
+            })
             .relative()
             .size_full()
             .min_w_0()
@@ -2027,6 +2038,36 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
+    #[gpui_kit::test]
+    fn command_shortcuts_use_the_clipboard_and_leave_the_shell_alone(cx: &mut TestAppContext) {
+        let (panel, vcx, backend) =
+            running_panel(cx, profile(Environment::Dev, false), shell_context());
+        focus_panel(&panel, vcx);
+        backend.feed(b"hello");
+        let term = panel.read_with(vcx, |panel, _| panel.term.clone().expect("term"));
+        let mut selection = Selection::new(
+            SelectionType::Simple,
+            TermPoint::new(Line(0), Column(0)),
+            Side::Left,
+        );
+        selection.update(TermPoint::new(Line(0), Column(4)), Side::Right);
+        term.lock().selection = Some(selection);
+
+        let before = backend.writes().len();
+        vcx.update(|window, cx| window.press("cmd-c", cx));
+        let clipboard = vcx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(clipboard.as_deref(), Some("hello"));
+        assert_eq!(backend.writes().len(), before);
+
+        vcx.update(|window, cx| window.press("cmd-v", cx));
+        let pasted = backend.writes()[before..].concat();
+        assert!(
+            pasted.windows(5).any(|bytes| bytes == b"hello"),
+            "Cmd+V pastes into the shell, got {pasted:?}"
+        );
+    }
+
     #[gpui_kit::test]
     fn turkish_altgr_text_arrives_as_utf8_without_control_codes(cx: &mut TestAppContext) {
         let (panel, vcx, backend) =
@@ -2076,11 +2117,17 @@ mod tests {
             running_panel(cx, profile(Environment::Dev, false), shell_context());
         focus_panel(&panel, vcx);
 
+        // The workspace handles this action in the app; without a handler the key would pass anyway.
+        vcx.update(|_, cx| {
+            cx.on_action(|_: &crate::ToggleTheme, _| {});
+        });
+
         for (key, expected) in [
             ("tab", b"\t".as_slice()),
             ("shift-tab", b"\x1b[Z".as_slice()),
             ("ctrl-b", b"\x02".as_slice()),
             ("ctrl-n", b"\x0e".as_slice()),
+            ("ctrl-shift-l", b"\x0c".as_slice()),
         ] {
             let before = backend.writes().len();
             vcx.update(|window, cx| window.press(key, cx));

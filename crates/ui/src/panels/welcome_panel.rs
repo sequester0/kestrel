@@ -8,18 +8,27 @@ use gpui_kit::*;
 
 use crate::icons::brand;
 use crate::motion::fade_slide_in;
+use crate::shortcuts;
 use crate::workspace_view::NewConnection;
 
 /// Keyboard shortcuts listed in the welcome panel.
-const KEYBOARD_SHORTCUTS: [(&str, &str); 7] = [
-    ("New connection", "Ctrl+N"),
-    ("New query console", "Ctrl+Shift+Q"),
-    ("Run query", "Ctrl+Enter"),
-    ("Cancel query", "Esc"),
-    ("Expand snippet", "Tab"),
-    ("Completions", "Ctrl+Space"),
-    ("Toggle theme", "Ctrl+Shift+T"),
-];
+fn keyboard_shortcuts() -> [(&'static str, SharedString); 7] {
+    [
+        (
+            "New connection",
+            shortcuts::label(shortcuts::NEW_CONNECTION),
+        ),
+        (
+            "New query console",
+            shortcuts::label(shortcuts::NEW_QUERY_CONSOLE),
+        ),
+        ("Run query", shortcuts::label(shortcuts::RUN_QUERY)),
+        ("Cancel query", "Esc".into()),
+        ("Expand snippet", "Tab".into()),
+        ("Completions", shortcuts::label(shortcuts::SHOW_COMPLETIONS)),
+        ("Toggle theme", shortcuts::label(shortcuts::TOGGLE_THEME)),
+    ]
+}
 
 /// First-run hero: what Kestrel is, how to start and the shortcuts worth knowing.
 pub struct WelcomePanel {
@@ -90,7 +99,7 @@ impl Render for WelcomePanel {
             );
 
         let mut shortcuts = v_flex().gap_2();
-        for (label, keys) in KEYBOARD_SHORTCUTS {
+        for (label, keys) in keyboard_shortcuts() {
             shortcuts = shortcuts.child(
                 h_flex()
                     .justify_between()

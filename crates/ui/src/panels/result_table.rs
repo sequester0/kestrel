@@ -19,6 +19,7 @@ use kestrel_core::{CellValue, EditValue, Editability, TableRef, TabularResult};
 use crate::icons::Lucide;
 use crate::panels::result_copy::{cell_clipboard_text, row_clipboard_tsv};
 use crate::panels::result_edit::EditBuffer;
+use crate::shortcuts;
 
 /// One column pair of a foreign key relationship.
 #[derive(Debug, Clone)]
@@ -841,9 +842,10 @@ impl TableDelegate for ResultTableDelegate {
                                 }
                             }),
                     );
+                    let preview_key = shortcuts::label(shortcuts::PREVIEW_ROW);
                     let preview_label = match reason {
-                        Some(reason) => format!("Quick preview (Ctrl+Q) — {reason}"),
-                        None => "Quick preview (Ctrl+Q)".to_string(),
+                        Some(reason) => format!("Quick preview ({preview_key}) — {reason}"),
+                        None => format!("Quick preview ({preview_key})"),
                     };
                     let preview_handler = handler.clone();
                     menu = menu.item(
@@ -1311,6 +1313,7 @@ mod tests {
         display_cell, measure_column_width, measure_column_width_with_edits, row_number_width,
         truncate_preview,
     };
+    use crate::shortcuts;
 
     fn column(name: &str, type_name: Option<&str>) -> ColumnMeta {
         ColumnMeta {
@@ -1797,7 +1800,7 @@ mod tests {
             Some((0, 1))
         );
 
-        vcx.update(|window, cx| window.press("ctrl-c", cx));
+        vcx.update(|window, cx| window.press(shortcuts::COPY_CELL, cx));
         let clipboard = vcx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
         assert_eq!(clipboard.as_deref(), Some(long.as_str()));
     }
@@ -1828,7 +1831,7 @@ mod tests {
             TableSelection::Row(0)
         );
 
-        vcx.update(|window, cx| window.press("ctrl-c", cx));
+        vcx.update(|window, cx| window.press(shortcuts::COPY_CELL, cx));
         let clipboard = vcx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
         assert_eq!(clipboard.as_deref(), Some("\"a\tb\"\t\t\"say \"\"hi\"\"\""));
 
@@ -1838,7 +1841,7 @@ mod tests {
             harness.read_with(vcx, |harness, cx| harness.table.selection(cx)),
             TableSelection::Cell(1, 2)
         );
-        vcx.update(|window, cx| window.press("ctrl-shift-c", cx));
+        vcx.update(|window, cx| window.press(shortcuts::COPY_ROW, cx));
         let clipboard = vcx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
         assert_eq!(clipboard.as_deref(), Some("1\ttrue\t\"x\ny\""));
     }
@@ -2122,7 +2125,7 @@ mod tests {
         });
         vcx.update(|window, cx| window.double_click(cell_id(0, 2), cx));
         vcx.run_until_parked();
-        vcx.update(|window, cx| window.press("ctrl-delete", cx));
+        vcx.update(|window, cx| window.press(shortcuts::SET_CELL_NULL, cx));
         vcx.run_until_parked();
 
         assert_eq!(
@@ -2198,7 +2201,7 @@ mod tests {
         vcx.update(|window, cx| window.render_frame(cx));
         vcx.update(|window, cx| window.click(cell_id(0, 2), cx));
         vcx.run_until_parked();
-        vcx.update(|window, cx| window.press("ctrl-delete", cx));
+        vcx.update(|window, cx| window.press(shortcuts::SET_CELL_NULL, cx));
         vcx.run_until_parked();
 
         assert_eq!(
@@ -2216,7 +2219,7 @@ mod tests {
 
         vcx.update(|window, cx| window.click(cell_id(0, 3), cx));
         vcx.run_until_parked();
-        vcx.update(|window, cx| window.press("ctrl-delete", cx));
+        vcx.update(|window, cx| window.press(shortcuts::SET_CELL_NULL, cx));
         vcx.run_until_parked();
         assert_eq!(
             harness.read_with(vcx, |harness, cx| {
@@ -2243,7 +2246,7 @@ mod tests {
         vcx.update(|window, cx| window.press("enter", cx));
         vcx.run_until_parked();
 
-        vcx.update(|window, cx| window.press("ctrl-c", cx));
+        vcx.update(|window, cx| window.press(shortcuts::COPY_CELL, cx));
         let clipboard = vcx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
         assert_eq!(clipboard.as_deref(), Some(long_text));
 
