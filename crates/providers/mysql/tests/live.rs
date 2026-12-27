@@ -911,13 +911,22 @@ async fn results_that_edits_could_miss_are_refused() {
     }
 
     let select = format!("SELECT * FROM {table}");
-    live.run("START TRANSACTION").await;
-    assert!(
-        refusal(&live, select.clone())
-            .await
-            .contains("open transaction")
-    );
-    live.run("COMMIT").await;
+    // With a limit below the one of the request, no statement follows the query itself.
+    for limit in ["DEFAULT", "2"] {
+        live.run(format!("SET sql_select_limit = {limit}")).await;
+        editable(&run_for_edit(&live, select.clone()).await);
+        for (begin, end) in [
+            ("START TRANSACTION", "COMMIT"),
+            ("SET autocommit = 0", "SET autocommit = 1"),
+        ] {
+            live.run(begin).await;
+            let reason = refusal(&live, select.clone()).await;
+            assert!(reason.contains("open transaction"), "{begin}: {reason}");
+            live.run(end).await;
+            editable(&run_for_edit(&live, select.clone()).await);
+        }
+    }
+    live.run("SET sql_select_limit = DEFAULT").await;
 
     // A session time zone shifts TIMESTAMP values; other columns are not affected.
     live.run("SET time_zone = '+07:00'").await;
@@ -928,9 +937,12 @@ async fn results_that_edits_could_miss_are_refused() {
     editable(&run_for_edit(&live, select.clone()).await);
 
     // Other character sets garble text, so a key could match another row.
-    live.run("SET NAMES latin1").await;
-    assert!(refusal(&live, select.clone()).await.contains("utf8mb4"));
-    live.run("SET NAMES utf8mb4").await;
+    for charset in ["NAMES", "character_set_client =", "character_set_results ="] {
+        live.run(format!("SET {charset} latin1")).await;
+        let reason = refusal(&live, select.clone()).await;
+        assert!(reason.contains("utf8mb4"), "{charset}: {reason}");
+        live.run("SET NAMES utf8mb4").await;
+    }
 
     // The engine is checked again when the edit is applied.
     let edits = batch(

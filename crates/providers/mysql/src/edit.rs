@@ -108,7 +108,25 @@ impl CatalogColumn {
 /// Session settings that decide how the console shows values.
 pub(crate) struct SessionSettings {
     pub time_zone: String,
-    pub charset: Option<String>,
+    /// Character set the server expects statements in.
+    pub client_charset: String,
+    /// Character set of results; `None` when the server does not convert them.
+    pub result_charset: Option<String>,
+}
+
+impl SessionSettings {
+    /// Any other character set replaces or garbles text, so a key could match another row and a
+    /// name another table.
+    pub(crate) fn ensure_utf8mb4(&self) -> Result<(), String> {
+        let is_utf8mb4 = |charset: &str| charset.eq_ignore_ascii_case("utf8mb4");
+        if is_utf8mb4(&self.client_charset)
+            && self.result_charset.as_deref().is_some_and(is_utf8mb4)
+        {
+            Ok(())
+        } else {
+            Err("results can only be edited while the session uses utf8mb4".to_string())
+        }
+    }
 }
 
 /// Primary key columns in key order.
@@ -160,9 +178,17 @@ fn is_base_column(column: &Column) -> bool {
     !column.org_table_ref().is_empty() && !column.org_name_ref().is_empty()
 }
 
-/// Checks that the console session sees committed data of a table others see as well.
+/// Whether the statement that just ended left a transaction open; `None` when the server did not
+/// say.
 ///
-/// The statements used here leave `FOUND_ROWS()` alone, which `DO` or a `SELECT` would reset.
+/// Asking the server would take a statement of its own, and stopping that one could cost the
+/// connection together with the transaction.
+pub(crate) fn in_transaction(client: &Conn) -> Option<bool> {
+    let status = client.last_ok_packet()?.status_flags();
+    Some(status.contains(StatusFlags::SERVER_STATUS_IN_TRANS))
+}
+
+/// Checks that the console session sees the same table as others. Leaves `FOUND_ROWS()` alone.
 ///
 /// The outer error means that the connection failed, the inner one is the reason why the result
 /// cannot be edited.
@@ -170,19 +196,6 @@ pub(crate) async fn check_session(
     client: &mut Conn,
     source: &SourceTable,
 ) -> mysql_async::Result<Result<(), String>> {
-    // An OK packet carries the transaction state. This statement changes nothing.
-    client
-        .query_drop("SET SESSION sql_select_limit = @@SESSION.sql_select_limit")
-        .await?;
-    if client.last_ok_packet().is_some_and(|ok| {
-        ok.status_flags()
-            .contains(StatusFlags::SERVER_STATUS_IN_TRANS)
-    }) {
-        return Ok(Err(
-            "Commit or roll back the open transaction to edit results".to_string(),
-        ));
-    }
-
     // A temporary table hides a regular one with the same name, and only this session sees it.
     let sql = format!(
         "SHOW CREATE TABLE {}.{}",
@@ -215,14 +228,6 @@ pub(crate) fn build_target(
     catalog: &[CatalogColumn],
 ) -> Result<EditTarget, String> {
     table.ensure_editable()?;
-    // Any other character set replaces or garbles text, so a key could match another row.
-    if !session
-        .charset
-        .as_ref()
-        .is_some_and(|charset| charset.eq_ignore_ascii_case("utf8mb4"))
-    {
-        return Err("results can only be edited while the session uses utf8mb4".to_string());
-    }
     let same_time_zone = session.time_zone == time_zone;
 
     let by_name: HashMap<String, &CatalogColumn> = catalog
@@ -585,7 +590,8 @@ mod tests {
         let source = source_table("SELECT * FROM users", &columns)?;
         let session = SessionSettings {
             time_zone: time_zone.to_string(),
-            charset: Some("utf8mb4".to_string()),
+            client_charset: "utf8mb4".to_string(),
+            result_charset: Some("utf8mb4".to_string()),
         };
         build_target(source, &columns, &session, "SYSTEM", table, catalog)
     }

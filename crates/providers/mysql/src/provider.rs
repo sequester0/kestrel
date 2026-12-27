@@ -190,6 +190,15 @@ impl MySqlProvider {
         let Some(session) = session else {
             return (refused("this query cannot be edited".to_string()), true);
         };
+        if let Err(reason) = session.ensure_utf8mb4() {
+            return (refused(reason), true);
+        }
+
+        // The checks below may drop the connection, which would roll an open transaction back.
+        if edit::in_transaction(client) != Some(false) {
+            let reason = "Commit or roll back the open transaction to edit results";
+            return (refused(reason.to_string()), true);
+        }
 
         let check = tokio::time::timeout(EDIT_META_TIMEOUT, edit::check_session(client, &source));
         let checked = tokio::select! {
@@ -589,14 +598,18 @@ async fn prepare_read(
     limit: u64,
     session: &mut Option<SessionSettings>,
 ) -> mysql_async::Result<Option<u64>> {
-    let settings: Option<(u64, String, Option<String>)> = client
+    let settings: Option<(u64, String, String, Option<String>)> = client
         .query_first(
             "SELECT @@SESSION.sql_select_limit, @@SESSION.time_zone, \
-             @@SESSION.character_set_results",
+             @@SESSION.character_set_client, @@SESSION.character_set_results",
         )
         .await?;
-    let previous = settings.map(|(previous, time_zone, charset)| {
-        *session = Some(SessionSettings { time_zone, charset });
+    let previous = settings.map(|(previous, time_zone, client_charset, result_charset)| {
+        *session = Some(SessionSettings {
+            time_zone,
+            client_charset,
+            result_charset,
+        });
         previous
     });
     if previous.is_some_and(|previous| previous <= limit) {
