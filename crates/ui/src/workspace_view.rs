@@ -695,17 +695,22 @@ impl WorkspaceView {
             },
         );
         let workspace = cx.weak_entity();
-        let on_click: crate::dock_skin::ClickPanel = Rc::new(move |panel_id, _, cx| {
-            let workspace = workspace.clone();
-            // The click may select or move a tab, which the dock applies one effect later. Reading
-            // the group before that would pass through the old tab and reset Copilot.
-            cx.defer(move |cx| {
+        let on_click: crate::dock_skin::ClickPanel =
+            Rc::new(move |panel_id, dragged_from, _, cx| {
+                let workspace = workspace.clone();
+                // The click may select or move a tab, which the dock applies one effect later. Reading
+                // the group before that would pass through the old tab and reset Copilot.
                 cx.defer(move |cx| {
-                    let _ =
-                        workspace.update(cx, |this, cx| this.on_center_panel_used(panel_id, cx));
+                    cx.defer(move |cx| {
+                        let _ = workspace.update(cx, |this, cx| {
+                            let group = panel_group(this.dock_area.read(cx), panel_id);
+                            if dragged_from.is_none() || group != dragged_from {
+                                this.on_center_panel_used(panel_id, cx);
+                            }
+                        });
+                    });
                 });
             });
-        });
         let dock_press = crate::dock_skin::PressState::default();
         let dock_area = crate::dock_skin::dock_area(
             "kestrel-main-dock",
@@ -5712,8 +5717,22 @@ impl Render for WorkspaceView {
 
         v_flex()
             .id("kestrel-workspace")
-            // Runs before the tab groups see the press.
-            .capture_any_mouse_down(move |_, _, _| dock_press.clear())
+            // The first child sees every press before the tab groups do. A listener on this element
+            // would miss presses on controls that occlude it.
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |_, (), window, _| {
+                        window.on_mouse_event(move |_: &MouseDownEvent, phase, _, _| {
+                            if phase == DispatchPhase::Capture {
+                                dock_press.clear();
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .size_0(),
+            )
             .size_full()
             .bg(islands::canvas(cx))
             .text_color(theme.foreground)
@@ -8247,7 +8266,44 @@ mod tests {
             assert_result_pane_of(vcx, &first, &second);
         }
 
+        // Enter and Space activate a focused tab without a mouse press on its group. Toolbar
+        // clicks in the other group leave the focus on the tab.
+        let center = vcx
+            .debug_bounds("center-island")
+            .expect("the center island is painted");
+        let left_tab = gpui_kit::point(center.left() + px(40.), center.top() + px(17.));
+        for key in ["enter", "space"] {
+            vcx.simulate_click(left_tab, gpui_kit::Modifiers::default());
+            render_workspace(vcx);
+            vcx.simulate_click(run, gpui_kit::Modifiers::default());
+            render_workspace(vcx);
+            assert_result_pane_of(vcx, &second, &first);
+            // Unlike `simulate_keystrokes`, this also releases the key, which is what activates.
+            vcx.update(|window, cx| window.press(key, cx));
+            render_workspace(vcx);
+            assert_result_pane_of(vcx, &first, &second);
+        }
+
+        // A press on the close button that is released beside it selects the tab.
+        vcx.simulate_click(run, gpui_kit::Modifiers::default());
+        render_workspace(vcx);
+        assert_result_pane_of(vcx, &second, &first);
+        let close = vcx
+            .update(|window, _| window.find_all(("close-tab", 0usize)))
+            .into_iter()
+            .map(|button| button.bounds())
+            .find(|bounds| bounds.center().x < center.center().x)
+            .expect("the left tab has a close button");
+        let inside = gpui_kit::point(close.left() + px(0.5), close.center().y);
+        let beside = gpui_kit::point(close.left() - px(1.), close.center().y);
+        let modifiers = gpui_kit::Modifiers::default();
+        vcx.simulate_mouse_down(inside, gpui_kit::MouseButton::Left, modifiers);
+        vcx.simulate_mouse_up(beside, gpui_kit::MouseButton::Left, modifiers);
+        render_workspace(vcx);
+        assert_result_pane_of(vcx, &first, &second);
+
         // Object info opens in the result pane as well.
+        click_group(vcx, false);
         vcx.simulate_click(run, gpui_kit::Modifiers::default());
         render_workspace(vcx);
         assert_result_pane_of(vcx, &second, &first);
@@ -8330,6 +8386,26 @@ mod tests {
         drag(vcx, right_tab, outside);
         assert_eq!(
             drag(vcx, outside, right_middle),
+            (vec![first, second, third], Some(first))
+        );
+        // The same goes for a press on a control that hides the workspace below it from the mouse.
+        let toggle = vcx
+            .update(|window, _| window.find("titlebar-toggle-sidebar").bounds())
+            .center();
+        drag(vcx, right_tab, outside);
+        assert_eq!(
+            drag(vcx, toggle, right_middle),
+            (vec![first, second, third], Some(first))
+        );
+        // The zoom button of the other group does not accept the tab, so nothing is used.
+        let zoom = vcx
+            .update(|window, _| window.find_all("dock-zoom-toggle"))
+            .into_iter()
+            .map(|button| button.bounds().center())
+            .find(|position| position.x < center.center().x)
+            .expect("the left group has a zoom button");
+        assert_eq!(
+            drag(vcx, right_tab, zoom),
             (vec![first, second, third], Some(first))
         );
         // A tab joins the other group and is closed there, which leaves that group in use.

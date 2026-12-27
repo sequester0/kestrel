@@ -24,18 +24,21 @@ use gpui_kit::*;
 /// Callback invoked when a tab's close button or middle-click asks to close a panel.
 pub type CloseTab = Rc<dyn Fn(PanelId, &mut Window, &mut App)>;
 
-/// Callback invoked with the displayed panel when a tab group is clicked, or with a dropped tab.
+/// Callback invoked with the displayed panel when a tab group is clicked, or with a tab that was
+/// dropped or activated from the keyboard.
 ///
-/// Waiting for the release lets the click land before the host changes its layout.
-pub type ClickPanel = Rc<dyn Fn(PanelId, &mut Window, &mut App)>;
+/// Waiting for the release lets the click land before the host changes its layout. A tab dropped
+/// over another group comes with the group it was dragged from. It is still there afterwards when
+/// the dock did not accept the drop.
+pub type ClickPanel = Rc<dyn Fn(PanelId, Option<NodeId>, &mut Window, &mut App)>;
 
 /// Mouse press that decides whether a release counts as a click on a tab group.
 #[derive(Clone, Default)]
 pub struct PressState {
     /// Tab group the mouse was pressed in.
     group: Rc<Cell<Option<NodeId>>>,
-    /// Tab being dragged since the mouse was pressed.
-    dragged: Rc<Cell<Option<PanelId>>>,
+    /// Tab being dragged since the mouse was pressed, with the group it comes from.
+    dragged: Rc<Cell<Option<(PanelId, NodeId)>>>,
 }
 
 impl PressState {
@@ -195,8 +198,10 @@ impl TabGroupRenderer for KestrelTabGroup {
             .capture_any_mouse_up(move |_, window, cx| {
                 // A text selection dragged in from another group is not a click.
                 let clicked = panel_id.filter(|_| release.group.take() == Some(node));
-                if let Some(panel_id) = release.dragged.take().or(clicked) {
-                    on_click(panel_id, window, cx);
+                if let Some((panel_id, source)) = release.dragged.take() {
+                    on_click(panel_id, (source != node).then_some(source), window, cx);
+                } else if let Some(panel_id) = clicked {
+                    on_click(panel_id, None, window, cx);
                 }
             })
     }
@@ -321,9 +326,13 @@ impl TabGroupRenderer for KestrelTabGroup {
                     .on_click({
                         let group = group.clone();
                         let last_active = self.last_active.clone();
+                        let on_click = self.on_click.clone();
                         move |_, window, cx| {
                             last_active.set(Some(ix));
                             group.select_tab(ix, window, cx);
+                            // The group does not see the keyboard, nor a press on the close button
+                            // that is released beside it.
+                            on_click(panel_id, None, window, cx);
                         }
                     });
 
@@ -355,9 +364,10 @@ impl TabGroupRenderer for KestrelTabGroup {
                 if let Some(drag) = drag {
                     let drag_name = tab_name.clone();
                     let press = self.press.clone();
+                    let source = group.node();
                     tab = tab.on_drag(drag, move |drag, offset, _, cx| {
                         cx.stop_propagation();
-                        press.dragged.set(Some(panel_id));
+                        press.dragged.set(Some((panel_id, source)));
                         drag.set_drag_offset(offset);
                         drag.set_preview_size(DRAG_PREVIEW_SIZE);
                         cx.new(|_| DragTabPreview {
