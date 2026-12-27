@@ -4233,6 +4233,8 @@ impl WorkspaceView {
             .and_then(|group| active_panel_in_group(self.dock_area.read(cx), group))
             .or_else(|| self.center_tabs(Some(window), cx).1);
         if let Some(next) = next {
+            // The closed tab may have had the focus while another group was in use.
+            self.on_center_panel_used(next, cx);
             self.focus_center_tab(next, window, cx);
         }
     }
@@ -8257,14 +8259,12 @@ mod tests {
         vcx.simulate_keystrokes("ctrl-shift-x");
         render_workspace(vcx);
         assert_result_pane_of(vcx, &second, &first);
-        for shortcut in ["ctrl-enter", "secondary-enter"] {
-            vcx.simulate_click(run, gpui_kit::Modifiers::default());
-            render_workspace(vcx);
-            assert_result_pane_of(vcx, &second, &first);
-            vcx.simulate_keystrokes(shortcut);
-            render_workspace(vcx);
-            assert_result_pane_of(vcx, &first, &second);
-        }
+        vcx.simulate_click(run, gpui_kit::Modifiers::default());
+        render_workspace(vcx);
+        assert_result_pane_of(vcx, &second, &first);
+        vcx.simulate_keystrokes(crate::shortcuts::RUN_QUERY);
+        render_workspace(vcx);
+        assert_result_pane_of(vcx, &first, &second);
 
         // Enter and Space activate a focused tab without a mouse press on its group. Toolbar
         // clicks in the other group leave the focus on the tab.
@@ -8491,6 +8491,160 @@ mod tests {
         });
         render_workspace(vcx);
         assert_eq!(active(vcx), Some(live), "the group in use keeps its place");
+    }
+
+    /// Asserts that keyboard focus, the result pane and the last used console agree on one tab.
+    #[track_caller]
+    fn assert_console_in_use(
+        workspace: &Entity<WorkspaceView>,
+        vcx: &mut VisualTestContext,
+        expected: PanelId,
+    ) {
+        let (focused, shown, recent) = workspace.update_in(vcx, |this, window, cx| {
+            let focused = this
+                .consoles
+                .iter()
+                .find(|entry| entry.value.panel.read(cx).editor_focused(window, cx))
+                .map(|entry| entry.value.panel_id);
+            let recent = this.consoles.most_recent_any();
+            (
+                focused,
+                this.center_tabs(None, cx).1,
+                recent.map(|entry| entry.value.panel_id),
+            )
+        });
+        assert_eq!(focused, Some(expected), "keyboard focus");
+        assert_eq!(shown, Some(expected), "result pane");
+        assert_eq!(recent, Some(expected), "last used console");
+    }
+
+    /// Opens `count` consoles of one connection in a single group, in tab order.
+    fn open_console_tabs(
+        workspace: &Entity<WorkspaceView>,
+        vcx: &mut VisualTestContext,
+        id: Uuid,
+        count: usize,
+    ) -> Vec<PanelId> {
+        for _ in 0..count {
+            open_new_console(workspace, vcx, id, None);
+        }
+        render_workspace(vcx);
+        workspace.read_with(vcx, |this, cx| this.center_tabs(None, cx).0)
+    }
+
+    #[gpui_kit::test]
+    fn close_shortcut_moves_the_result_pane_with_the_focus(cx: &mut TestAppContext) {
+        let profile = test_profile("local");
+        let id = profile.id;
+        let (workspace, vcx) = build_workspace(cx, vec![profile]);
+        // Focus events only reach an active window.
+        vcx.update(|window, _| window.activate_window());
+        let tabs = open_console_tabs(&workspace, vcx, id, 3);
+        split_beside(&workspace, vcx, tabs[0], Placement::Right, tabs[2]);
+        workspace.update_in(vcx, |this, window, cx| this.select_tab(1, window, cx));
+        render_workspace(vcx);
+        assert_console_in_use(&workspace, vcx, tabs[1]);
+
+        // A toolbar click uses the right group but leaves the keyboard in the left one.
+        let run = vcx
+            .debug_bounds("sql-run")
+            .expect("the run button is painted")
+            .center();
+        vcx.simulate_click(run, gpui_kit::Modifiers::default());
+        render_workspace(vcx);
+        assert_eq!(
+            workspace.read_with(vcx, |this, cx| this.center_tabs(None, cx).1),
+            Some(tabs[2])
+        );
+
+        vcx.update(|window, cx| window.dispatch_action(Box::new(CloseTab), cx));
+        render_workspace(vcx);
+        assert_eq!(
+            workspace.read_with(vcx, |this, cx| this.center_tabs(None, cx).0),
+            [tabs[0], tabs[2]]
+        );
+        assert_console_in_use(&workspace, vcx, tabs[0]);
+    }
+
+    #[gpui_kit::test]
+    fn closing_the_last_tab_of_a_group_keeps_focus_and_result_pane_together(
+        cx: &mut TestAppContext,
+    ) {
+        let profile = test_profile("local");
+        let id = profile.id;
+        let (workspace, vcx) = build_workspace(cx, vec![profile]);
+        // Focus events only reach an active window.
+        vcx.update(|window, _| window.activate_window());
+        let tabs = open_console_tabs(&workspace, vcx, id, 4);
+        for (beside, moved) in [(0, 1), (1, 2), (2, 3)] {
+            split_beside(&workspace, vcx, tabs[beside], Placement::Right, tabs[moved]);
+        }
+        workspace.update_in(vcx, |this, window, cx| this.select_tab(1, window, cx));
+        render_workspace(vcx);
+        assert_console_in_use(&workspace, vcx, tabs[1]);
+
+        vcx.update(|window, cx| window.dispatch_action(Box::new(CloseTab), cx));
+        render_workspace(vcx);
+        assert_console_in_use(&workspace, vcx, tabs[0]);
+    }
+
+    #[gpui_kit::test]
+    fn reopening_a_tab_in_a_split_layout_shows_its_result_pane(cx: &mut TestAppContext) {
+        let profiles = vec![test_profile("local"), test_profile("reports")];
+        let ids = [profiles[0].id, profiles[1].id];
+        let (workspace, vcx) = build_workspace(cx, profiles);
+        // Focus events only reach an active window.
+        vcx.update(|window, _| window.activate_window());
+        let [(_, first_id), (_, second_id)] = open_split_consoles(&workspace, vcx, ids[0], ids[1]);
+        open_new_console(&workspace, vcx, ids[0], None);
+        render_workspace(vcx);
+        let extra = workspace.read_with(vcx, |this, _| {
+            this.consoles.most_recent(ids[0]).unwrap().value.panel_id
+        });
+        assert_console_in_use(&workspace, vcx, extra);
+
+        vcx.update(|window, cx| window.dispatch_action(Box::new(CloseTab), cx));
+        render_workspace(vcx);
+        assert_console_in_use(&workspace, vcx, first_id);
+
+        // Reopen while the other group is in use.
+        click_group(vcx, true);
+        assert_console_in_use(&workspace, vcx, second_id);
+        vcx.update(|window, cx| window.dispatch_action(Box::new(ReopenClosedTab), cx));
+        render_workspace(vcx);
+        let reopened = workspace.read_with(vcx, |this, _| {
+            this.consoles.most_recent(ids[0]).unwrap().value.panel_id
+        });
+        assert!(![first_id, second_id, extra].contains(&reopened));
+        assert_console_in_use(&workspace, vcx, reopened);
+        workspace.read_with(vcx, |this, cx| {
+            assert_eq!(this.active_copilot_context(cx).1, Some(ids[0]));
+            let snapshot = this.snapshot_session(cx);
+            assert_eq!((snapshot.tabs.len(), snapshot.active_tab), (3, Some(1)));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn number_shortcuts_move_the_result_pane_between_split_groups(cx: &mut TestAppContext) {
+        let profiles = vec![test_profile("local"), test_profile("reports")];
+        let ids = [profiles[0].id, profiles[1].id];
+        let (workspace, vcx) = build_workspace(cx, profiles);
+        // Focus events only reach an active window.
+        vcx.update(|window, _| window.activate_window());
+        let [(first, first_id), (second, second_id)] =
+            open_split_consoles(&workspace, vcx, ids[0], ids[1]);
+
+        for (shortcut, left) in [(0, true), (1, false), (0, true), (8, false)] {
+            vcx.update(|window, cx| window.press(crate::shortcuts::SELECT_TAB[shortcut], cx));
+            render_workspace(vcx);
+            if left {
+                assert_console_in_use(&workspace, vcx, first_id);
+                assert_result_pane_of(vcx, &first, &second);
+            } else {
+                assert_console_in_use(&workspace, vcx, second_id);
+                assert_result_pane_of(vcx, &second, &first);
+            }
+        }
     }
 
     #[gpui_kit::test]

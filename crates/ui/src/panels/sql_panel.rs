@@ -1193,6 +1193,12 @@ impl SqlPanel {
             .update(cx, |editor, cx| editor.focus(window, cx));
     }
 
+    /// Whether the query editor has the keyboard focus.
+    #[cfg(test)]
+    pub(crate) fn editor_focused(&self, window: &Window, cx: &App) -> bool {
+        self.editor.read(cx).focus_handle(cx).is_focused(window)
+    }
+
     /// Captures the current SQL editor context for an AI Copilot request.
     pub fn agent_focus(&self, cx: &App) -> AgentFocus {
         let error = match &self.status {
