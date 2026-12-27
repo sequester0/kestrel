@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The gap between the tab bar and the panel no longer appears when a second tab opens.
 - MongoDB views stay read-only after their tab is restored.
 - macOS: the title bar no longer leaves an empty gap on the left in full screen.
+- SQL Console: in split layouts, the result pane, the Copilot context, and the saved active tab now follow the tab group you last used instead of always the first one.
 
 ## [0.2.0] - 2026-12-27
 
