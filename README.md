@@ -34,6 +34,7 @@
 | --- | --- |
 | **PostgreSQL** | SQL console, multi-result tabs, WHERE filter, FK navigation, ER diagrams, row counts, roles/grants DDL, tablespaces |
 | **SQL Server / MSSQL** | SQL console, Windows Auth & SQL Auth, ER diagrams, row counts, server/database principals, linked servers |
+| **MySQL / MariaDB** | SQL console, database and table browser, read-only mode, query cancellation |
 | **MongoDB** | Find & aggregation pipelines, table & Extended JSON views, document CRUD, Atlas SRV & replica sets |
 | **Redis** | Key browser, scanner, inspector, command runner |
 | **RabbitMQ** | Queues, exchanges, bindings, message peek/publish |

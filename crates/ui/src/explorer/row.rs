@@ -2066,8 +2066,7 @@ fn with_context_menu(
         .context_menu(move |mut menu, window, cx| {
             let new_console_target = match &row.kind {
                 NodeKind::Connection { profile, .. }
-                    if !row.document
-                        && matches!(profile.kind, ServiceKind::Postgres | ServiceKind::Mssql) =>
+                    if !row.document && crate::workspace_view::is_sql_kind(profile.kind) =>
                 {
                     Some((profile.id, None))
                 }
@@ -2176,7 +2175,10 @@ fn context_items(
             if matches!(status, ConnectionStatus::Ready)
                 && matches!(
                     profile.kind,
-                    ServiceKind::Postgres | ServiceKind::Mssql | ServiceKind::MongoDb
+                    ServiceKind::Postgres
+                        | ServiceKind::Mssql
+                        | ServiceKind::MySql
+                        | ServiceKind::MongoDb
                 )
             {
                 items.push(menu_item(

@@ -12,7 +12,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use kestrel_core::{Dialect, ObjectColumn, ObjectDetails, quote_ident, quote_tsql_ident};
+use kestrel_core::{
+    Dialect, ObjectColumn, ObjectDetails, quote_ident, quote_mysql_ident, quote_tsql_ident,
+};
 
 use crate::icons::Lucide;
 
@@ -180,6 +182,7 @@ fn quoted_target(schema: &str, name: &str, dialect: Dialect) -> String {
     let quote = |part: &str| match dialect {
         Dialect::Postgres => quote_ident(part),
         Dialect::TSql => quote_tsql_ident(part),
+        Dialect::MySql => quote_mysql_ident(part),
     };
     let schema = schema.trim();
     if schema.is_empty() {

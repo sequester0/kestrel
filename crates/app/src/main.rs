@@ -134,6 +134,7 @@ fn main() {
     let providers = ProviderRegistry::new();
     providers.register(Arc::new(kestrel_provider_postgres::PostgresProviderFactory));
     providers.register(Arc::new(kestrel_provider_mssql::MssqlProviderFactory));
+    providers.register(Arc::new(kestrel_provider_mysql::MySqlProviderFactory));
     providers.register(Arc::new(kestrel_provider_kubernetes::KubeProviderFactory));
     providers.register(Arc::new(kestrel_provider_redis::RedisProviderFactory));
     providers.register(Arc::new(kestrel_provider_rabbitmq::RabbitMqProviderFactory));

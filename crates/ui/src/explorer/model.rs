@@ -379,6 +379,7 @@ fn service_kind_segment(kind: ServiceKind) -> &'static str {
     match kind {
         ServiceKind::Postgres => "postgres",
         ServiceKind::Mssql => "mssql",
+        ServiceKind::MySql => "mysql",
         ServiceKind::Kubernetes => "kubernetes",
         ServiceKind::Redis => "redis",
         ServiceKind::RabbitMq => "rabbitmq",
@@ -396,7 +397,7 @@ fn root_kind_for_service(kind: ServiceKind) -> ResourceKind {
         ServiceKind::RabbitMq => ResourceKind::Other("VHost".to_string()),
         ServiceKind::Minio => ResourceKind::Other("Bucket".to_string()),
         ServiceKind::Jenkins => ResourceKind::Other("Job".to_string()),
-        ServiceKind::Postgres | ServiceKind::Mssql | ServiceKind::MongoDb => {
+        ServiceKind::Postgres | ServiceKind::Mssql | ServiceKind::MySql | ServiceKind::MongoDb => {
             ResourceKind::Other("Resource".to_string())
         }
     }

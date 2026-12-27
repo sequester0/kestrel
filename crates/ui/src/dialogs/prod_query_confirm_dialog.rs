@@ -15,6 +15,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use kestrel_core::mysql_lex::{MySqlSpanKind, scan_mysql_span};
 use kestrel_core::{Dialect, Environment};
 
 use crate::env_style;
@@ -62,6 +63,14 @@ pub const DESTRUCTIVE_SQL_WARNING: &str =
 pub const MISSING_WHERE_WARNING: &str =
     "UPDATE/DELETE without a WHERE clause may affect every row in the table.";
 
+/// Warning shown for MySQL statements that replace rows with the same key.
+pub const REPLACE_ROWS_WARNING: &str =
+    "REPLACE deletes existing rows that have the same key before inserting the new ones.";
+
+/// Warning shown for MySQL `RENAME TABLE` statements.
+pub const RENAME_TABLE_WARNING: &str =
+    "Renaming a table breaks queries and applications that still use the old name.";
+
 /// Builds the SQL preview text and whether the preview was truncated.
 pub fn preview_text(sql: &str) -> (String, bool) {
     if sql.len() <= PREVIEW_LIMIT_BYTES {
@@ -91,6 +100,13 @@ pub fn detect_high_risk_warning(sql: &str, dialect: Dialect) -> Option<&'static 
     {
         return Some(DESTRUCTIVE_SQL_WARNING);
     }
+    if dialect == Dialect::MySql
+        && let Some(warning) = effective
+            .iter()
+            .find_map(|tokens| mysql_statement_warning(tokens))
+    {
+        return Some(warning);
+    }
     let has_unfiltered_write = effective.iter().any(|tokens| {
         let mutates_rows = tokens
             .iter()
@@ -100,7 +116,56 @@ pub fn detect_high_risk_warning(sql: &str, dialect: Dialect) -> Option<&'static 
     has_unfiltered_write.then_some(MISSING_WHERE_WARNING)
 }
 
+/// Warning for MySQL statements whose first keyword already tells that existing data is affected.
+fn mysql_statement_warning(tokens: &[String]) -> Option<&'static str> {
+    // An executable comment such as `/*!50000 REPLACE ... */` starts with a version number.
+    let mut words = tokens
+        .iter()
+        .map(String::as_str)
+        .skip_while(|token| token.bytes().all(|byte| byte.is_ascii_digit()));
+    match words.next()? {
+        "REPLACE" => Some(REPLACE_ROWS_WARNING),
+        "LOAD" if words.any(|token| token == "REPLACE") => Some(REPLACE_ROWS_WARNING),
+        "RENAME" if matches!(words.next(), Some("TABLE" | "TABLES")) => Some(RENAME_TABLE_WARNING),
+        _ => None,
+    }
+}
+
+/// MySQL counterpart of [`tokenize_statements`]. The body of an executable comment is code.
+fn tokenize_mysql_statements(sql: &str) -> Vec<Vec<String>> {
+    let mut statements = Vec::new();
+    let mut current = String::new();
+    let mut index = 0;
+    while let Some(character) = sql[index..].chars().next() {
+        match scan_mysql_span(sql.as_bytes(), index) {
+            Some(span) if span.kind == MySqlSpanKind::ExecutableComment => {
+                current.push(' ');
+                index += "/*!".len();
+            }
+            Some(span) => {
+                current.push(' ');
+                index = span.end;
+            }
+            None => {
+                if character == ';' {
+                    push_statement(&mut statements, &current);
+                    current.clear();
+                } else {
+                    current.push(character);
+                }
+                index += character.len_utf8();
+            }
+        }
+    }
+    push_statement(&mut statements, &current);
+    statements
+}
+
 fn tokenize_statements(sql: &str, dialect: Dialect) -> Vec<Vec<String>> {
+    if dialect == Dialect::MySql {
+        return tokenize_mysql_statements(sql);
+    }
+
     let chars: Vec<char> = sql.chars().collect();
     let mut statements = Vec::new();
     let mut current = String::new();
@@ -600,8 +665,8 @@ mod tests {
     use kestrel_core::Dialect;
 
     use super::{
-        DESTRUCTIVE_SQL_WARNING, MISSING_WHERE_WARNING, PREVIEW_LIMIT_BYTES,
-        detect_high_risk_warning, preview_text,
+        DESTRUCTIVE_SQL_WARNING, MISSING_WHERE_WARNING, PREVIEW_LIMIT_BYTES, RENAME_TABLE_WARNING,
+        REPLACE_ROWS_WARNING, detect_high_risk_warning, preview_text,
     };
 
     #[test]
@@ -697,6 +762,42 @@ mod tests {
             detect_high_risk_warning("INSERT INTO users (id) VALUES (1)", Dialect::Postgres),
             None
         );
+    }
+
+    #[test]
+    fn mysql_warnings_follow_mysql_lexical_rules() {
+        let warning = |sql: &str| detect_high_risk_warning(sql, Dialect::MySql);
+        assert!(warning("DELETE FROM `users`").is_some());
+        assert!(warning("/*!50000 DROP TABLE users */").is_some());
+        assert!(warning("SELECT 'a\\'; DROP TABLE users; -- '").is_none());
+        assert!(warning("SELECT 1 # DROP TABLE users").is_none());
+        assert!(warning("DELETE FROM users # WHERE id = 1").is_some());
+        assert!(warning("SELECT \"DROP TABLE users\"").is_none());
+    }
+
+    #[test]
+    fn mysql_warns_about_replaced_rows_and_renamed_tables() {
+        let warning = |sql: &str| detect_high_risk_warning(sql, Dialect::MySql);
+        for sql in [
+            "REPLACE INTO users VALUES (1)",
+            "replace users SET id = 1",
+            "/*!50000 REPLACE INTO users VALUES (1) */",
+            "SELECT 1; REPLACE INTO users VALUES (1)",
+            "LOAD DATA INFILE 'x' REPLACE INTO TABLE users",
+        ] {
+            assert_eq!(warning(sql), Some(REPLACE_ROWS_WARNING), "{sql}");
+        }
+        assert_eq!(
+            warning("RENAME TABLE users TO people"),
+            Some(RENAME_TABLE_WARNING)
+        );
+        assert_eq!(warning("SELECT REPLACE(name, 'a', 'b') FROM users"), None);
+        assert_eq!(
+            warning("INSERT INTO t VALUES (REPLACE('a', 'b', 'c'))"),
+            None
+        );
+        assert_eq!(warning("LOAD DATA INFILE 'x' INTO TABLE users"), None);
+        assert_eq!(warning("RENAME USER a TO b"), None);
     }
 
     #[test]

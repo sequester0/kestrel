@@ -290,6 +290,7 @@ fn dialect_label(dialect: Dialect) -> &'static str {
     match dialect {
         Dialect::Postgres => "postgresql",
         Dialect::TSql => "tsql",
+        Dialect::MySql => "mysql",
     }
 }
 

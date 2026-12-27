@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::ops::Range;
 
-use kestrel_core::{ColumnMeta, ServiceKind, TableRef};
+use kestrel_core::{ColumnMeta, ServiceKind, TableRef, quote_mysql_ident};
 
 /// SQL dialect used when quoting identifiers and classifying completion context.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -18,6 +18,8 @@ pub enum SqlDialect {
     Postgres,
     /// Microsoft SQL Server identifiers use bracket quoting when necessary.
     TSql,
+    /// MySQL and MariaDB identifiers use backticks when necessary.
+    MySql,
 }
 
 impl SqlDialect {
@@ -25,6 +27,7 @@ impl SqlDialect {
     pub fn from_service_kind(kind: ServiceKind) -> Self {
         match kind {
             ServiceKind::Mssql => Self::TSql,
+            ServiceKind::MySql => Self::MySql,
             _ => Self::Postgres,
         }
     }
@@ -41,7 +44,7 @@ fn is_simple_postgres_identifier(ident: &str) -> bool {
     bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
 }
 
-fn is_simple_tsql_identifier(ident: &str) -> bool {
+fn is_word_identifier(ident: &str) -> bool {
     let mut bytes = ident.bytes();
     let Some(first) = bytes.next() else {
         return false;
@@ -81,8 +84,8 @@ fn quote_bracket(ident: &str) -> String {
 /// Quotes one identifier only when the dialect requires it.
 ///
 /// PostgreSQL leaves lower-case ASCII identifiers unquoted so they fold exactly as typed, while
-/// PascalCase or otherwise special names are double quoted to preserve their case. T-SQL leaves
-/// ASCII word identifiers unquoted and brackets everything else.
+/// PascalCase or otherwise special names are double quoted to preserve their case. T-SQL and MySQL
+/// leave ASCII word identifiers unquoted and wrap everything else in brackets or backticks.
 pub fn quote_identifier(ident: &str, dialect: SqlDialect) -> String {
     match dialect {
         SqlDialect::Postgres => {
@@ -93,10 +96,17 @@ pub fn quote_identifier(ident: &str, dialect: SqlDialect) -> String {
             }
         }
         SqlDialect::TSql => {
-            if is_simple_tsql_identifier(ident) {
+            if is_word_identifier(ident) {
                 ident.to_string()
             } else {
                 quote_bracket(ident)
+            }
+        }
+        SqlDialect::MySql => {
+            if is_word_identifier(ident) {
+                ident.to_string()
+            } else {
+                quote_mysql_ident(ident)
             }
         }
     }
@@ -372,7 +382,8 @@ pub fn in_string_or_comment(text_before_caret: &str) -> bool {
 
 /// The identifier quote delimiter left open at the caret, if any.
 ///
-/// Double quotes delimit identifiers in both dialects; brackets delimit identifiers in T-SQL.
+/// Double quotes delimit identifiers in PostgreSQL and T-SQL, brackets in T-SQL and backticks in
+/// MySQL, where double quotes delimit strings.
 /// Returns `None` while the caret is inside a string literal or a comment, so callers can still
 /// suppress completion there while allowing `"Con` and `[OBOP` identifier prefixes.
 pub fn open_identifier_quote(text_before_caret: &str, dialect: SqlDialect) -> Option<char> {
@@ -382,6 +393,7 @@ pub fn open_identifier_quote(text_before_caret: &str, dialect: SqlDialect) -> Op
         SingleQuote,
         DoubleQuote,
         Bracket,
+        Backtick,
         LineComment,
         BlockComment,
     }
@@ -403,6 +415,9 @@ pub fn open_identifier_quote(text_before_caret: &str, dialect: SqlDialect) -> Op
                     index += 1;
                 } else if byte == b'[' && dialect == SqlDialect::TSql {
                     state = State::Bracket;
+                    index += 1;
+                } else if byte == b'`' && dialect == SqlDialect::MySql {
+                    state = State::Backtick;
                     index += 1;
                 } else if byte == b'-' && bytes.get(index + 1) == Some(&b'-') {
                     state = State::LineComment;
@@ -443,9 +458,10 @@ pub fn open_identifier_quote(text_before_caret: &str, dialect: SqlDialect) -> Op
                     index += 1;
                 }
             }
-            State::Bracket => {
-                if byte == b']' {
-                    if bytes.get(index + 1) == Some(&b']') {
+            State::Bracket | State::Backtick => {
+                let close = if state == State::Bracket { b']' } else { b'`' };
+                if byte == close {
+                    if bytes.get(index + 1) == Some(&close) {
                         index += 2;
                     } else {
                         state = State::Code;
@@ -483,8 +499,9 @@ pub fn open_identifier_quote(text_before_caret: &str, dialect: SqlDialect) -> Op
     }
 
     match state {
-        State::DoubleQuote => Some('"'),
+        State::DoubleQuote if dialect != SqlDialect::MySql => Some('"'),
         State::Bracket => Some('['),
+        State::Backtick => Some('`'),
         _ => None,
     }
 }
@@ -650,12 +667,14 @@ pub const KEYWORDS: &[&str] = &[
 /// Which SQL dialect offers a built-in function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FunctionDialectScope {
-    /// Offered by both PostgreSQL and T-SQL.
+    /// Offered by every dialect.
     Common,
     /// SQL Server / T-SQL only.
     TSql,
     /// PostgreSQL only.
     Postgres,
+    /// MySQL and MariaDB only.
+    MySql,
 }
 
 impl FunctionDialectScope {
@@ -666,6 +685,7 @@ impl FunctionDialectScope {
             (Self::Common, _)
                 | (Self::TSql, SqlDialect::TSql)
                 | (Self::Postgres, SqlDialect::Postgres)
+                | (Self::MySql, SqlDialect::MySql)
         )
     }
 
@@ -675,6 +695,7 @@ impl FunctionDialectScope {
             Self::Common => "function",
             Self::TSql => "T-SQL",
             Self::Postgres => "Postgres",
+            Self::MySql => "MySQL",
         }
     }
 }
@@ -730,9 +751,22 @@ const fn postgres_function(
     }
 }
 
+const fn mysql_function(
+    name: &'static str,
+    has_args: bool,
+    signature_detail: &'static str,
+) -> BuiltinFunction {
+    BuiltinFunction {
+        name,
+        has_args,
+        signature_detail,
+        dialect_scope: FunctionDialectScope::MySql,
+    }
+}
+
 /// Built-in SQL functions offered by the completion popup, grouped by dialect scope.
 const BUILTIN_FUNCTIONS: &[BuiltinFunction] = &[
-    // Common (PostgreSQL and T-SQL)
+    // Common
     common_function("COUNT", true, "COUNT(expr)"),
     common_function("SUM", true, "SUM(expr)"),
     common_function("AVG", true, "AVG(expr)"),
@@ -762,8 +796,8 @@ const BUILTIN_FUNCTIONS: &[BuiltinFunction] = &[
     common_function("LEAD", true, "LEAD(expr, offset, default)"),
     common_function("FIRST_VALUE", true, "FIRST_VALUE(expr)"),
     common_function("LAST_VALUE", true, "LAST_VALUE(expr)"),
-    common_function("STRING_AGG", true, "STRING_AGG(expr, separator)"),
     // MSSQL / T-SQL
+    tsql_function("STRING_AGG", true, "STRING_AGG(expr, separator)"),
     tsql_function("GETDATE", false, "GETDATE()"),
     tsql_function("GETUTCDATE", false, "GETUTCDATE()"),
     tsql_function("SYSDATETIME", false, "SYSDATETIME()"),
@@ -808,6 +842,7 @@ const BUILTIN_FUNCTIONS: &[BuiltinFunction] = &[
     tsql_function("POWER", true, "POWER(base, exponent)"),
     tsql_function("SQRT", true, "SQRT(number)"),
     // PostgreSQL
+    postgres_function("STRING_AGG", true, "STRING_AGG(expr, separator)"),
     postgres_function("NOW", false, "NOW()"),
     postgres_function("CLOCK_TIMESTAMP", false, "CLOCK_TIMESTAMP()"),
     postgres_function("STATEMENT_TIMESTAMP", false, "STATEMENT_TIMESTAMP()"),
@@ -875,6 +910,60 @@ const BUILTIN_FUNCTIONS: &[BuiltinFunction] = &[
         true,
         "PG_TOTAL_RELATION_SIZE(relation)",
     ),
+    // MySQL and MariaDB
+    mysql_function("NOW", false, "NOW()"),
+    mysql_function("CURDATE", false, "CURDATE()"),
+    mysql_function("UTC_TIMESTAMP", false, "UTC_TIMESTAMP()"),
+    mysql_function("DATE", true, "DATE(expr)"),
+    mysql_function("DATE_ADD", true, "DATE_ADD(date, INTERVAL value unit)"),
+    mysql_function("DATE_SUB", true, "DATE_SUB(date, INTERVAL value unit)"),
+    mysql_function("DATEDIFF", true, "DATEDIFF(date1, date2)"),
+    mysql_function("TIMESTAMPDIFF", true, "TIMESTAMPDIFF(unit, start, end)"),
+    mysql_function("DATE_FORMAT", true, "DATE_FORMAT(date, format)"),
+    mysql_function("STR_TO_DATE", true, "STR_TO_DATE(string, format)"),
+    mysql_function("UNIX_TIMESTAMP", true, "UNIX_TIMESTAMP(date)"),
+    mysql_function("FROM_UNIXTIME", true, "FROM_UNIXTIME(seconds, format)"),
+    mysql_function("EXTRACT", true, "EXTRACT(unit FROM date)"),
+    mysql_function("IF", true, "IF(condition, true_value, false_value)"),
+    mysql_function("IFNULL", true, "IFNULL(expr, replacement)"),
+    mysql_function("CONVERT", true, "CONVERT(expr, type)"),
+    mysql_function("GREATEST", true, "GREATEST(expr, ...)"),
+    mysql_function("LEAST", true, "LEAST(expr, ...)"),
+    mysql_function(
+        "GROUP_CONCAT",
+        true,
+        "GROUP_CONCAT(expr SEPARATOR separator)",
+    ),
+    mysql_function("CONCAT_WS", true, "CONCAT_WS(separator, str1, ...)"),
+    mysql_function("LENGTH", true, "LENGTH(string)"),
+    mysql_function("CHAR_LENGTH", true, "CHAR_LENGTH(string)"),
+    mysql_function("LOCATE", true, "LOCATE(substring, string, start)"),
+    mysql_function("INSTR", true, "INSTR(string, substring)"),
+    mysql_function(
+        "SUBSTRING_INDEX",
+        true,
+        "SUBSTRING_INDEX(string, delimiter, count)",
+    ),
+    mysql_function("LPAD", true, "LPAD(string, length, fill)"),
+    mysql_function("RPAD", true, "RPAD(string, length, fill)"),
+    mysql_function(
+        "REGEXP_REPLACE",
+        true,
+        "REGEXP_REPLACE(string, pattern, replacement)",
+    ),
+    mysql_function("FIND_IN_SET", true, "FIND_IN_SET(string, list)"),
+    mysql_function("JSON_EXTRACT", true, "JSON_EXTRACT(json, path, ...)"),
+    mysql_function("JSON_UNQUOTE", true, "JSON_UNQUOTE(json)"),
+    mysql_function("JSON_OBJECT", true, "JSON_OBJECT(key, value, ...)"),
+    mysql_function("JSON_ARRAYAGG", true, "JSON_ARRAYAGG(expr)"),
+    mysql_function("LAST_INSERT_ID", false, "LAST_INSERT_ID()"),
+    mysql_function("ROW_COUNT", false, "ROW_COUNT()"),
+    mysql_function("DATABASE", false, "DATABASE()"),
+    mysql_function("UUID", false, "UUID()"),
+    mysql_function("CEIL", true, "CEIL(number)"),
+    mysql_function("TRUNCATE", true, "TRUNCATE(number, decimals)"),
+    mysql_function("POWER", true, "POWER(base, exponent)"),
+    mysql_function("SQRT", true, "SQRT(number)"),
 ];
 
 /// Largest number of candidates a single completion request returns.
@@ -905,6 +994,7 @@ fn snippet_candidate(snippet: &Snippet, indent: &str) -> Candidate {
 enum QuoteStyle {
     Double,
     Bracket,
+    Backtick,
 }
 
 /// The delimiter already typed before the completion word.
@@ -917,10 +1007,10 @@ struct OpenQuote {
 impl OpenQuote {
     fn from_delimiter(delimiter: char, closing_follows: bool) -> Self {
         Self {
-            style: if delimiter == '[' {
-                QuoteStyle::Bracket
-            } else {
-                QuoteStyle::Double
+            style: match delimiter {
+                '[' => QuoteStyle::Bracket,
+                '`' => QuoteStyle::Backtick,
+                _ => QuoteStyle::Double,
             },
             closing_follows,
         }
@@ -939,6 +1029,7 @@ fn insert_identifier(ident: &str, dialect: SqlDialect, open_quote: Option<OpenQu
     let quoted = match open.style {
         QuoteStyle::Double => quote_double(ident),
         QuoteStyle::Bracket => quote_bracket(ident),
+        QuoteStyle::Backtick => quote_mysql_ident(ident),
     };
     let mut text = quoted[1..].to_string();
     if open.closing_follows {
@@ -1803,7 +1894,11 @@ pub fn completion_candidates(
     }
 
     let closing_follows = open_delimiter.is_some_and(|delimiter| {
-        let closing = if delimiter == '[' { b']' } else { b'"' };
+        let closing = match delimiter {
+            '[' => b']',
+            '`' => b'`',
+            _ => b'"',
+        };
         statement.as_bytes().get(caret) == Some(&closing)
     });
     let open_quote =
@@ -3053,6 +3148,37 @@ mod tests {
     }
 
     #[test]
+    fn mysql_completion_uses_backticks_and_its_own_functions() {
+        let tables = [TableRef::new("order lines")];
+        let insert = |sql: &str| {
+            completion_candidates(sql, sql.len(), &tables, &[], false, SqlDialect::MySql)
+                .into_iter()
+                .find(|candidate| candidate.kind == CandidateKind::Table)
+                .map(|candidate| candidate.insert_text)
+        };
+        assert_eq!(
+            insert("SELECT * FROM ord").as_deref(),
+            Some("`order lines`")
+        );
+        assert_eq!(
+            insert("SELECT * FROM `ord").as_deref(),
+            Some("order lines`")
+        );
+        // Double quotes delimit strings.
+        assert_eq!(insert("SELECT * FROM t WHERE a = \"ord"), None);
+
+        let labels = |prefix: &str, dialect| -> Vec<String> {
+            function_candidates(prefix, dialect)
+                .into_iter()
+                .map(|candidate| candidate.label)
+                .collect()
+        };
+        assert_eq!(labels("group_c", SqlDialect::MySql), ["GROUP_CONCAT()"]);
+        assert!(labels("group_c", SqlDialect::Postgres).is_empty());
+        assert!(labels("string_agg", SqlDialect::MySql).is_empty());
+    }
+
+    #[test]
     fn identifier_quoting_is_dialect_aware() {
         assert_eq!(
             quote_identifier("Conversations", SqlDialect::Postgres),
@@ -3086,6 +3212,8 @@ mod tests {
             "[Order Details]"
         );
         assert_eq!(quote_identifier("we]ird", SqlDialect::TSql), "[we]]ird]");
+        assert_eq!(quote_identifier("Orders", SqlDialect::MySql), "Orders");
+        assert_eq!(quote_identifier("we`ird", SqlDialect::MySql), "`we``ird`");
         assert_eq!(
             quote_qualified_identifier("dbo.OBOP_ORDER", SqlDialect::TSql),
             "dbo.OBOP_ORDER"
