@@ -1037,6 +1037,16 @@ fn validate_row_shape(target: &EditTarget, row: &RowEdit) -> CoreResult<()> {
                         column.name, column.sql_type
                     )));
                 }
+                // MySQL rounds fractions silently and stores the text `1` in a `BIT` as 0x31.
+                if target.dialect == Dialect::MySql
+                    && column.class == ValueClass::Integer
+                    && mysql_bare_literal(column.class, text).is_none()
+                {
+                    return Err(invalid_edit(format!(
+                        "column {} of type {} only accepts whole numbers",
+                        column.name, column.sql_type
+                    )));
+                }
             }
         }
     }
@@ -1092,6 +1102,8 @@ enum Predicate {
         class: ValueClass,
         sql_type: String,
         value: Arc<str>,
+        /// Compare MySQL text byte by byte: its collations usually ignore case and accents.
+        exact: bool,
     },
 }
 
@@ -1166,6 +1178,8 @@ pub fn build_update(target: &EditTarget, row: &RowEdit) -> CoreResult<UpdateStat
             class: column.class,
             sql_type: column.sql_type.clone(),
             value,
+            // The key is unique under its own collation, and this comparison uses the index.
+            exact: false,
         });
     }
 
@@ -1187,6 +1201,7 @@ pub fn build_update(target: &EditTarget, row: &RowEdit) -> CoreResult<UpdateStat
                 class: column.class,
                 sql_type: column.sql_type.clone(),
                 value: old_cell_text(other)?,
+                exact: target.dialect == Dialect::MySql && column.class == ValueClass::Text,
             }),
         }
     }
@@ -1262,6 +1277,11 @@ impl Renderer<'_> {
         match slot {
             ValueSlot::Null => self.value_token(dialect, &CellValue::Null),
             ValueSlot::Text(text) => {
+                if dialect == Dialect::MySql
+                    && let Some(literal) = mysql_bare_literal(class, text)
+                {
+                    return literal.to_string();
+                }
                 let token = self.value_token(dialect, &CellValue::Text(Arc::clone(text)));
                 wrap_mssql_convert(dialect, class, sql_type, token)
             }
@@ -1289,6 +1309,30 @@ pub(crate) fn pg_literal(value: &str) -> String {
 /// Renders a MySQL string literal, assuming the default backslash-escaping SQL mode.
 fn mysql_literal(value: &str) -> String {
     format!("'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
+}
+
+/// Returns `text` as a MySQL literal that needs no quotes, when its type calls for one.
+///
+/// MySQL compares numbers with strings as floating point, which mixes up neighbouring large
+/// values, so exact numbers are written as numeric literals. Only digits, a sign and a decimal
+/// point ever pass. Zero dates become `0`, because strict servers reject their text form even in
+/// a comparison.
+pub fn mysql_bare_literal(class: ValueClass, text: &str) -> Option<&str> {
+    let is_digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    let unsigned = text.strip_prefix('-').unwrap_or(text);
+    match class {
+        ValueClass::Integer => is_digits(unsigned).then_some(text),
+        ValueClass::Decimal => {
+            let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, "0"));
+            (is_digits(whole) && is_digits(fraction)).then_some(text)
+        }
+        ValueClass::Temporal => (text.starts_with("0000-00-00")
+            && text
+                .bytes()
+                .all(|byte| matches!(byte, b'0' | b'-' | b':' | b'.' | b' ')))
+        .then_some("0"),
+        _ => None,
+    }
 }
 
 fn tsql_literal(value: &str) -> String {
@@ -1442,11 +1486,18 @@ impl UpdateStatement {
                     class,
                     sql_type,
                     value,
+                    exact,
                 } => {
-                    sql.push_str(&quote_identifier(self.dialect, column));
-                    sql.push_str(" = ");
+                    let column = quote_identifier(self.dialect, column);
                     let slot = ValueSlot::Text(Arc::clone(value));
-                    sql.push_str(&renderer.rendered_value(self.dialect, *class, sql_type, &slot));
+                    let value = renderer.rendered_value(self.dialect, *class, sql_type, &slot);
+                    if *exact {
+                        sql.push_str(&format!(
+                            "CAST(CONVERT({column} USING utf8mb4) AS BINARY) = CAST({value} AS BINARY)"
+                        ));
+                    } else {
+                        sql.push_str(&format!("{column} = {value}"));
+                    }
                 }
             }
         }
@@ -2426,5 +2477,73 @@ mod tests {
             "`co``de` = 'it''s' AND `on` = 1"
         );
         assert_eq!(mysql_literal(r"a\'b"), r"'a\\''b'");
+    }
+
+    #[test]
+    fn mysql_updates_write_numbers_bare_and_bind_text() {
+        let column = |name: &str, sql_type: &str, class| {
+            Some(EditColumn {
+                name: name.to_string(),
+                sql_type: sql_type.to_string(),
+                class,
+                nullable: true,
+                editable: Ok(()),
+                comparable: true,
+            })
+        };
+        let target = EditTarget {
+            dialect: Dialect::MySql,
+            database: None,
+            schema: "shop".to_string(),
+            table: "users".to_string(),
+            columns: vec![
+                column("id", "bigint unsigned", ValueClass::Integer),
+                column("active", "bit(1)", ValueClass::Integer),
+                column("price", "decimal(10,2)", ValueClass::Decimal),
+                column("name", "varchar(10)", ValueClass::Text),
+                column("born", "date", ValueClass::Temporal),
+            ],
+            key: vec![0],
+        };
+        let row = RowEdit {
+            key: vec![CellValue::text("18446744073709551615")],
+            cells: vec![
+                cell(1, CellValue::Int(0), "1"),
+                cell(2, CellValue::text("-1.50"), "1e3"),
+                cell(3, CellValue::text("7"), "8"),
+                cell(4, CellValue::text("0000-00-00"), "2026-12-27"),
+            ],
+        };
+        let update = build_update(&target, &row).unwrap();
+        let (sql, params) = update.parameterized();
+        assert_eq!(
+            sql,
+            "UPDATE `shop`.`users` SET `active` = 1, `price` = ?, `name` = ?, `born` = ? \
+             WHERE `id` = 18446744073709551615 AND `active` = 0 AND `price` = -1.50 \
+             AND CAST(CONVERT(`name` USING utf8mb4) AS BINARY) = CAST(? AS BINARY) AND `born` = 0"
+        );
+        let expected = ["1e3", "8", "2026-12-27", "7"].map(CellValue::text);
+        assert_eq!(params, expected);
+        assert!(
+            update
+                .preview_sql()
+                .contains("`price` = '1e3', `name` = '8'")
+        );
+
+        for value in ["1.5", "true", "1 OR 1", "1;", "-", "0x1", "١"] {
+            let row = RowEdit {
+                key: vec![CellValue::Int(1)],
+                cells: vec![cell(1, CellValue::Int(0), value)],
+            };
+            assert!(build_update(&target, &row).is_err(), "{value}");
+        }
+        for value in ["", "1.", ".5", "1.5.2", "1 OR 1", "--1"] {
+            assert_eq!(
+                mysql_bare_literal(ValueClass::Decimal, value),
+                None,
+                "{value}"
+            );
+        }
+        assert_eq!(mysql_bare_literal(ValueClass::Temporal, "00:00:00"), None);
     }
 }

@@ -11,6 +11,7 @@
 //! connection gets its own connection, since starting a transaction would commit the one the user
 //! may have open.
 
+use std::pin::Pin;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -19,17 +20,19 @@ use kestrel_core::mysql_lex::{MySqlSpanKind, scan_mysql_span};
 use kestrel_core::sql_guard::{self, Dialect};
 use kestrel_core::{
     AuthMethod, CancellationToken, ColumnMeta, ConnectionProfile, ConnectionProvider, CoreError,
-    CoreResult, Editability, ProviderFactory, QueryRequest, SecretStore, ServiceKind, SqlProvider,
-    TableRef, TabularResult, quote_mysql_ident, select_preview_dialect,
+    CoreResult, EditBatch, EditOutcome, Editability, ProviderFactory, QueryRequest, SecretStore,
+    ServiceKind, SqlProvider, TableRef, TabularResult, ensure_writable, quote_mysql_ident,
+    select_preview_dialect, validate_batch,
 };
 use mysql_async::prelude::{FromValue, Queryable as _};
-use mysql_async::{Conn, Error, Row, Value};
+use mysql_async::{Column, Conn, Error, Row, Value};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::config::{MySqlConfig, build_config};
 use crate::conn::{self, ER_QUERY_INTERRUPTED, ER_UNSUPPORTED_PS, map_mysql_error};
 use crate::decode::{column_meta, decode_row};
+use crate::edit::{self, CatalogColumn, CatalogTable, EDIT_META_TIMEOUT, SessionSettings};
 use crate::metadata;
 
 /// Hard upper bound for requested row limits.
@@ -48,6 +51,8 @@ struct Shared {
     id: Uuid,
     read_only: bool,
     config: MySqlConfig,
+    /// Time zone new connections start with. Inline edits use it too.
+    time_zone: String,
     /// Cancelled by `disconnect()`, which also stops running queries.
     closed: CancellationToken,
     meta: Slot,
@@ -107,10 +112,19 @@ impl MySqlProvider {
             }
         };
 
+        let time_zone = catalog_query(&mut meta, "SELECT @@SESSION.time_zone", Vec::new())
+            .await?
+            .map_err(map_mysql_error)?;
+        let time_zone = match time_zone.first() {
+            Some(row) => column(row, 0)?,
+            None => return Err(CoreError::Query("the time zone is unavailable".to_string())),
+        };
+
         let shared = Arc::new(Shared {
             id,
             read_only,
             config,
+            time_zone,
             closed: CancellationToken::new(),
             meta: Mutex::new(Some(meta)),
             sessions: std::sync::Mutex::new(Vec::new()),
@@ -154,6 +168,85 @@ impl MySqlProvider {
                 }
             }
         }
+    }
+
+    /// Finds out whether the result of `sql` can be edited inline.
+    ///
+    /// Fails only when the request is interrupted. The flag tells whether the console connection
+    /// is still usable.
+    async fn resolve_editability(
+        &self,
+        client: &mut Conn,
+        sql: &str,
+        columns: &[Column],
+        session: Option<SessionSettings>,
+        mut interrupted: Pin<&mut impl Future<Output = CoreError>>,
+    ) -> (CoreResult<Editability>, bool) {
+        let refused = |reason: String| Ok(Editability::Unavailable(reason));
+        let source = match edit::source_table(sql, columns) {
+            Ok(source) => source,
+            Err(reason) => return (refused(reason), true),
+        };
+        let Some(session) = session else {
+            return (refused("this query cannot be edited".to_string()), true);
+        };
+
+        let check = tokio::time::timeout(EDIT_META_TIMEOUT, edit::check_session(client, &source));
+        let checked = tokio::select! {
+            checked = check => checked,
+            err = &mut interrupted => return (Err(err), false),
+        };
+        match checked {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(reason))) => return (refused(reason), true),
+            Ok(Err(err)) => {
+                let usable = !err.is_fatal();
+                return (refused(map_mysql_error(err).to_string()), usable);
+            }
+            Err(_) => return (refused("edit metadata lookup timed out".to_string()), false),
+        }
+
+        // The catalog has its own connection, so stopping here leaves the console session intact.
+        let catalog = self.edit_catalog(&source.schema, &source.table);
+        let catalog = tokio::select! {
+            catalog = tokio::time::timeout(EDIT_META_TIMEOUT, catalog) => catalog,
+            err = &mut interrupted => return (Err(err), true),
+        };
+        let target = match catalog {
+            Ok(Ok((table, catalog))) => {
+                let time_zone = &self.shared.time_zone;
+                edit::build_target(source, columns, &session, time_zone, &table, &catalog)
+            }
+            Ok(Err(err)) => Err(err.to_string()),
+            Err(_) => Err("edit metadata lookup timed out".to_string()),
+        };
+        let editability = match target {
+            Ok(target) => Editability::Editable(Arc::new(target)),
+            Err(reason) => Editability::Unavailable(reason),
+        };
+        (Ok(editability), true)
+    }
+
+    async fn edit_catalog(
+        &self,
+        schema: &str,
+        table: &str,
+    ) -> CoreResult<(CatalogTable, Vec<CatalogColumn>)> {
+        let params: Vec<Value> = vec![schema.into(), table.into()];
+        let rows = self
+            .meta_query(metadata::EDIT_TABLE, params.clone())
+            .await?;
+        let row = rows.first().ok_or_else(|| {
+            CoreError::Query(format!("table '{table}' was not found in the catalog"))
+        })?;
+        let info = CatalogTable::from_row(row)?;
+        let columns = self
+            .meta_query(metadata::EDIT_COLUMNS, [params.clone(), params].concat())
+            .await?
+            .iter()
+            .map(CatalogColumn::from_row)
+            .collect::<CoreResult<Vec<_>>>()?;
+        Ok((info, columns))
     }
 
     /// Resolves once the request has to stop, with the error to report.
@@ -317,8 +410,9 @@ impl SqlProvider for MySqlProvider {
         };
 
         let id = client.id();
+        let mut session = None;
         let (outcome, reusable) = {
-            let run = run_statement(&mut client, sql, read_only, max_rows);
+            let run = run_statement(&mut client, sql, read_only, max_rows, &mut session);
             tokio::pin!(run);
             tokio::select! {
                 result = &mut run => result,
@@ -343,11 +437,35 @@ impl SqlProvider for MySqlProvider {
 
         // The kill request may have arrived just after the statement ended. This absorbs it so it
         // cannot stop the next statement.
-        let interrupted = matches!(
+        let was_interrupted = matches!(
             outcome,
             Err(CoreError::Cancelled | CoreError::Timeout | CoreError::Connection(_))
         );
-        let reusable = reusable && (!interrupted || settle(&mut client, "DO 0").await);
+        let mut reusable = reusable && (!was_interrupted || settle(&mut client, "DO 0").await);
+
+        let outcome = match outcome {
+            Ok((mut result, columns)) => {
+                if request.resolve_edit_target && !read_only && reusable {
+                    let (editability, usable) = self
+                        .resolve_editability(
+                            &mut client,
+                            sql,
+                            &columns,
+                            session,
+                            interrupted.as_mut(),
+                        )
+                        .await;
+                    reusable = usable;
+                    editability.map(|editability| {
+                        result.editability = editability;
+                        result
+                    })
+                } else {
+                    Ok(result)
+                }
+            }
+            Err(err) => Err(err),
+        };
 
         match slot {
             Some(mut guard) if reusable => *guard = Some(client),
@@ -355,14 +473,14 @@ impl SqlProvider for MySqlProvider {
             _ => drop(client),
         }
 
-        outcome.map(|mut result| {
-            if request.resolve_edit_target {
-                result.editability = Editability::Unavailable(
-                    "inline editing is not available for MySQL yet".to_string(),
-                );
-            }
-            result
-        })
+        outcome
+    }
+
+    async fn apply_edits(&self, batch: EditBatch) -> CoreResult<EditOutcome> {
+        ensure_writable(self.shared.read_only || batch.read_only)?;
+        validate_batch(&batch)?;
+        self.ensure_open()?;
+        edit::apply(&self.shared.config, &self.shared.time_zone, &batch).await
     }
 
     fn preview_sql(&self, table: &TableRef, limit: usize) -> String {
@@ -411,23 +529,28 @@ async fn catalog_query(
 }
 
 /// Reads one catalog value.
-fn column<T: FromValue>(row: &Row, index: usize) -> CoreResult<T> {
+pub(crate) fn column<T: FromValue>(row: &Row, index: usize) -> CoreResult<T> {
     row.get_opt(index)
         .and_then(Result::ok)
         .ok_or_else(|| CoreError::Query(format!("unexpected catalog value in column {index}")))
 }
 
+/// A console result together with the driver's description of its columns.
+type Collected = (TabularResult, Arc<[Column]>);
+
 /// Runs one console statement and restores the session settings it needed.
 ///
-/// The flag tells whether the connection is still in a known state and may be reused.
+/// The flag tells whether the connection is still in a known state and may be reused. `session` is
+/// filled in for reads that name a table.
 async fn run_statement(
     client: &mut Conn,
     sql: &str,
     read_only: bool,
     max_rows: usize,
-) -> (CoreResult<TabularResult>, bool) {
+    session: &mut Option<SessionSettings>,
+) -> (CoreResult<Collected>, bool) {
     let previous_limit = if wants_server_limit(sql, read_only) {
-        match lower_select_limit(client, max_rows as u64 + 1).await {
+        match prepare_read(client, max_rows as u64 + 1, session).await {
             Ok(previous) => previous,
             Err(err) => return (Err(map_mysql_error(err)), false),
         }
@@ -460,10 +583,24 @@ async fn run_statement(
 ///
 /// A smaller limit the user chose is kept. The values are compared here because MySQL 5.6
 /// evaluates `LEAST(@@sql_select_limit, n)` as 0, which would silently hide every row.
-async fn lower_select_limit(client: &mut Conn, limit: u64) -> mysql_async::Result<Option<u64>> {
-    let previous: Option<u64> = client
-        .query_first("SELECT @@SESSION.sql_select_limit")
+///
+/// The settings inline editing needs are read along, because a query of its own after the statement
+/// would change what `FOUND_ROWS()` returns next.
+async fn prepare_read(
+    client: &mut Conn,
+    limit: u64,
+    session: &mut Option<SessionSettings>,
+) -> mysql_async::Result<Option<u64>> {
+    let settings: Option<(u64, String, Option<String>)> = client
+        .query_first(
+            "SELECT @@SESSION.sql_select_limit, @@SESSION.time_zone, \
+             @@SESSION.character_set_results",
+        )
         .await?;
+    let previous = settings.map(|(previous, time_zone, charset)| {
+        *session = Some(SessionSettings { time_zone, charset });
+        previous
+    });
     if previous.is_some_and(|previous| previous <= limit) {
         return Ok(None);
     }
@@ -516,13 +653,9 @@ async fn settle(client: &mut Conn, sql: &str) -> bool {
 }
 
 /// Collects the first result set with columns and drains the rest.
-async fn collect(
-    client: &mut Conn,
-    sql: &str,
-    max_rows: usize,
-) -> mysql_async::Result<TabularResult> {
+async fn collect(client: &mut Conn, sql: &str, max_rows: usize) -> mysql_async::Result<Collected> {
     let mut response = client.query_iter(sql).await?;
-    let mut first: Option<TabularResult> = None;
+    let mut first: Option<Collected> = None;
     let mut affected = 0;
 
     while let Some(columns) = response.columns() {
@@ -542,14 +675,17 @@ async fn collect(
                 result.truncated = true;
             }
         }
-        first.get_or_insert(result);
+        first.get_or_insert((result, columns));
     }
     // The driver keeps an error of a later statement for the next call on the connection.
     response.drop_result().await?;
 
-    Ok(first.unwrap_or_else(|| TabularResult {
-        rows_affected: Some(affected),
-        ..TabularResult::empty()
+    Ok(first.unwrap_or_else(|| {
+        let result = TabularResult {
+            rows_affected: Some(affected),
+            ..TabularResult::empty()
+        };
+        (result, Arc::from([]))
     }))
 }
 
@@ -663,13 +799,14 @@ mod tests {
                 format!("SELECT 1; DROP TABLE {table}"),
                 format!("SELECT * FROM {table}; ALTER TABLE {table} ADD COLUMN other INT"),
             ] {
-                let (outcome, reusable) = run_statement(&mut client, &sql, true, 10).await;
+                let (outcome, reusable) =
+                    run_statement(&mut client, &sql, true, 10, &mut None).await;
                 assert!(outcome.is_err(), "`{sql}` returned {outcome:?}");
                 assert!(reusable);
             }
             let read = format!("SELECT 'it''s \\\\ ş', COUNT(*) FROM {table}");
-            let (outcome, _) = run_statement(&mut client, &read, true, 10).await;
-            assert_eq!(outcome.expect("read").row_count(), 1);
+            let (outcome, _) = run_statement(&mut client, &read, true, 10, &mut None).await;
+            assert_eq!(outcome.expect("read").0.row_count(), 1);
         }
 
         let rows: Option<u64> = writer

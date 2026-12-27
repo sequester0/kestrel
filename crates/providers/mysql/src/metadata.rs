@@ -32,6 +32,27 @@ WHERE table_schema = COALESCE(?, DATABASE())
   AND table_name = ?
 ORDER BY ordinal_position";
 
+/// Describes the table behind an editable result.
+///
+/// Parameters are the database and table name.
+pub const EDIT_TABLE: &str = "\
+SELECT t.table_type, COALESCE(e.transactions, 'NO') = 'YES'
+FROM information_schema.tables t
+LEFT JOIN information_schema.engines e ON e.engine = t.engine
+WHERE t.table_schema = ? AND t.table_name = ?";
+
+/// Lists the columns of the table behind an editable result with their primary key position.
+///
+/// Parameters are the database and table name, twice.
+pub const EDIT_COLUMNS: &str = "\
+SELECT c.column_name, c.data_type, c.column_type, c.is_nullable, c.extra, k.seq_in_index
+FROM information_schema.columns c
+LEFT JOIN information_schema.statistics k
+  ON k.table_schema = ? AND k.table_name = ?
+ AND k.index_name = 'PRIMARY' AND k.column_name = c.column_name
+WHERE c.table_schema = ? AND c.table_name = ?
+ORDER BY c.ordinal_position";
+
 /// Converts a catalog `table_type` to the kind shown in the explorer.
 pub fn table_kind(table_type: &str) -> &'static str {
     match table_type {

@@ -46,6 +46,16 @@ impl MySqlConfig {
         self.opts.db_name()
     }
 
+    /// Returns the configuration with `UPDATE` reporting matched instead of changed rows.
+    pub(crate) fn with_found_rows(self) -> Self {
+        Self {
+            opts: OptsBuilder::from_opts(self.opts)
+                .client_found_rows(true)
+                .into(),
+            tls: self.tls,
+        }
+    }
+
     /// Returns the configuration with another start database.
     pub fn with_database(self, database: &str) -> Self {
         Self {

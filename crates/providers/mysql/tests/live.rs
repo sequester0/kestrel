@@ -12,9 +12,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kestrel_core::{
-    AuthMethod, CancellationToken, CellValue, ConnectionProfile, ConnectionProvider, CoreError,
-    CoreResult, Editability, Environment, InMemorySecretStore, ProviderFactory, QueryRequest,
-    SecretKey, SecretStore, ServiceKind, SqlProvider, TableRef, TabularResult, TlsMode,
+    AuthMethod, CancellationToken, CellEdit, CellValue, ConnectionProfile, ConnectionProvider,
+    CoreError, CoreResult, EditBatch, EditTarget, EditValue, Editability, Environment,
+    InMemorySecretStore, ProviderFactory, QueryRequest, RowEdit, SecretKey, SecretStore,
+    ServiceKind, SqlProvider, TableRef, TabularResult, TlsMode,
 };
 use kestrel_provider_mysql::MySqlProviderFactory;
 use mysql_async::Opts;
@@ -632,4 +633,392 @@ async fn wrong_credentials_are_an_authentication_error() {
         Err(err) => panic!("expected an authentication error, got {err}"),
         Ok(_) => panic!("an unknown user must be rejected"),
     }
+}
+
+/// Runs `sql` the way the console does and returns the result with its editability.
+async fn run_for_edit(live: &Live, sql: impl Into<String>) -> TabularResult {
+    let request = QueryRequest::new(sql).with_resolve_edit_target(true);
+    live.sql.execute(request).await.expect("query for editing")
+}
+
+fn editable(result: &TabularResult) -> Arc<EditTarget> {
+    match &result.editability {
+        Editability::Editable(target) => Arc::clone(target),
+        other => panic!("expected an editable result, got {other:?}"),
+    }
+}
+
+async fn refusal(live: &Live, sql: impl Into<String>) -> String {
+    match run_for_edit(live, sql).await.editability {
+        Editability::Unavailable(reason) => reason,
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+/// Result column and its new value; `None` sets `NULL`.
+type Change<'a> = (usize, Option<&'a str>);
+
+/// Edits cells of the given result rows.
+fn batch(result: &TabularResult, rows: &[(usize, &[Change<'_>])]) -> EditBatch {
+    let target = editable(result);
+    let rows = rows
+        .iter()
+        .map(|(row, cells)| RowEdit {
+            key: target
+                .key
+                .iter()
+                .map(|&column| result.rows[*row][column].clone())
+                .collect(),
+            cells: cells
+                .iter()
+                .map(|(column, value)| CellEdit {
+                    col: *column,
+                    old: result.rows[*row][*column].clone(),
+                    new: value.map_or(EditValue::Null, |value| EditValue::Text(value.into())),
+                })
+                .collect(),
+        })
+        .collect();
+    EditBatch {
+        target,
+        rows,
+        read_only: false,
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires KESTREL_MYSQL_URL"]
+async fn edits_every_supported_type_and_reads_it_back() {
+    let Some(live) = connect().await else { return };
+    let table = unique("edit");
+    live.run(format!(
+        "CREATE TABLE {table} (
+             id BIGINT UNSIGNED, code VARCHAR(20) CHARACTER SET latin1, day DATE, amount DECIMAL(40,10),
+             n INT, flag BIT(1), price DECIMAL(40,10), ratio DOUBLE, born DATE, seen DATETIME(3),
+             stamp TIMESTAMP NULL, clock TIME, made YEAR, name VARCHAR(20) CHARACTER SET utf8mb4,
+             note TEXT CHARACTER SET latin5, doc JSON, kind ENUM('a','b'), tags SET('x','y'),
+             padded INT(5) ZEROFILL, raw BLOB, twice INT AS (n * 2) STORED,
+             PRIMARY KEY (id, code, day, amount)
+         ) ENGINE=InnoDB"
+    ))
+    .await;
+    let key = "'it''s \\\\ é', '2026-12-26', 12345678901234567890.0123456789";
+    for id in ["18446744073709551614", "18446744073709551615"] {
+        live.run(format!(
+            "INSERT INTO {table} (id, code, day, amount, n, flag, price, ratio, born, seen, stamp,
+                 clock, made, name, note, doc, kind, tags, padded, raw)
+             VALUES ({id}, {key}, 1, b'0', 12345678901234567890.0123456789, 0.1, '2026-01-01',
+                 '2026-01-01 10:00:00.125', '2026-01-01 10:00:00', '-10:11:12', 2025, 'Ayşe 🦅',
+                 'ğüş', '{{\"a\": 1}}', 'a', 'x', 42, x'00ff')"
+        ))
+        .await;
+    }
+
+    let result = run_for_edit(&live, format!("SELECT * FROM {table} ORDER BY id")).await;
+    let edits = [
+        (4, "-7"),
+        (5, "1"),
+        (6, "-12345678901234567890.0123456788"),
+        (7, "2.5"),
+        (8, "2026-12-27"),
+        (9, "2026-12-27 11:12:13.456"),
+        (10, "2026-12-27 11:12:13"),
+        (11, "100:00:01"),
+        (12, "2026"),
+        (13, "O'Brien \\ 🦅?"),
+        (14, "şıĞ; -- x"),
+        (15, "{\"b\": 2}"),
+        (16, "b"),
+        (17, "x,y"),
+        (18, "7"),
+    ];
+    let cells: Vec<Change<'_>> = edits
+        .iter()
+        .map(|(column, value)| (*column, Some(*value)))
+        .collect();
+    let outcome = live
+        .sql
+        .apply_edits(batch(&result, &[(0, &cells)]))
+        .await
+        .expect("apply edits");
+    let after = run_for_edit(&live, format!("SELECT * FROM {table} ORDER BY id")).await;
+    for (index, (column, value)) in edits.iter().enumerate() {
+        let expected = match column {
+            4 | 5 | 12 => CellValue::Int(value.parse().expect("integer")),
+            7 => CellValue::Float(2.5),
+            18 => text("00007"),
+            _ => text(value),
+        };
+        assert_eq!(outcome.rows[0][index], expected, "column {column}");
+        assert_eq!(after.rows[0][*column], expected, "column {column}");
+    }
+    assert_eq!(after.rows[0][20], CellValue::Int(-14));
+    // The neighbouring key must stay untouched.
+    assert_eq!(after.rows[1], result.rows[1]);
+
+    let target = editable(&after);
+    for column in [0, 19, 20] {
+        assert!(
+            target.columns[column]
+                .as_ref()
+                .expect("column")
+                .editable
+                .is_err()
+        );
+    }
+
+    // Every new value is a valid old value; writing the same value again is not a conflict.
+    let same = batch(&after, &[(0, &cells)]);
+    live.sql.apply_edits(same).await.expect("unchanged values");
+    let nulls: Vec<Change<'_>> = (4..19).map(|column| (column, None)).collect();
+    let outcome = live
+        .sql
+        .apply_edits(batch(&after, &[(0, &nulls)]))
+        .await
+        .expect("set NULL");
+    assert!(outcome.rows[0].iter().all(CellValue::is_null));
+
+    live.run(format!("DROP TABLE {table}")).await;
+}
+
+#[tokio::test]
+#[ignore = "requires KESTREL_MYSQL_URL"]
+async fn conflicting_and_invalid_edits_change_nothing() {
+    let Some(live) = connect().await else { return };
+    let table = unique("conflict");
+    live.run(format!(
+        "CREATE TABLE {table} (id INT PRIMARY KEY, n INT, name VARCHAR(3), d DATE) ENGINE=InnoDB"
+    ))
+    .await;
+    live.run(format!(
+        "INSERT INTO {table} VALUES (1, 1, 'a', NULL), (2, 2, 'b', NULL)"
+    ))
+    .await;
+    let select = format!("SELECT * FROM {table} ORDER BY id");
+    let result = run_for_edit(&live, select.clone()).await;
+
+    // Another client changes the second row, so the first one has to be rolled back too.
+    live.run(format!("UPDATE {table} SET n = 20 WHERE id = 2"))
+        .await;
+    let edits = batch(&result, &[(0, &[(1, Some("10"))]), (1, &[(1, Some("30"))])]);
+    match live.sql.apply_edits(edits).await {
+        Err(CoreError::EditConflict { row: 1, matched: 0 }) => {}
+        other => panic!("expected a conflict, got {other:?}"),
+    }
+    let unchanged = run_for_edit(&live, select.clone()).await;
+    assert_eq!(unchanged.rows[0], result.rows[0]);
+    assert_eq!(unchanged.rows[1][1], CellValue::Int(20));
+
+    // Case, accents and trailing spaces count, although the collation ignores them.
+    for name in ["A", "á", "a "] {
+        live.run(format!("UPDATE {table} SET name = '{name}' WHERE id = 1"))
+            .await;
+        let edits = batch(&unchanged, &[(0, &[(2, Some("z"))])]);
+        assert!(
+            matches!(
+                live.sql.apply_edits(edits).await,
+                Err(CoreError::EditConflict { row: 0, matched: 0 })
+            ),
+            "{name}"
+        );
+    }
+    live.run(format!("UPDATE {table} SET name = 'a' WHERE id = 1"))
+        .await;
+
+    // The console accepts these with a warning when the server is not strict; edits never do.
+    for (column, value) in [
+        (1, "99999999999"),
+        (1, "1.5"),
+        (2, "long"),
+        (3, "2026-13-01"),
+        (3, "soon"),
+    ] {
+        let edits = batch(&unchanged, &[(0, &[(column, Some(value))])]);
+        assert!(live.sql.apply_edits(edits).await.is_err(), "{value}");
+    }
+
+    // A row locked by another session fails after a short wait instead of hanging.
+    let other = live.sql.clone().open_session().expect("session");
+    run(&other, "START TRANSACTION").await;
+    run(&other, format!("UPDATE {table} SET n = 5 WHERE id = 1")).await;
+    let started = Instant::now();
+    let edits = batch(&unchanged, &[(0, &[(2, Some("x"))])]);
+    match live.sql.apply_edits(edits).await {
+        Err(CoreError::Query(message)) => assert!(message.contains("1205"), "{message}"),
+        other => panic!("expected a lock timeout, got {other:?}"),
+    }
+    assert!(started.elapsed() < Duration::from_secs(15));
+    run(&other, "ROLLBACK").await;
+    assert_eq!(live.run(select).await.rows, unchanged.rows);
+
+    live.run(format!("DROP TABLE {table}")).await;
+}
+
+#[tokio::test]
+#[ignore = "requires KESTREL_MYSQL_URL"]
+async fn results_that_edits_could_miss_are_refused() {
+    let Some(live) = connect().await else { return };
+    let table = unique("target");
+    let view = unique("target_view");
+    let plain = unique("no_key");
+    let engine = unique("no_transactions");
+    live.run(format!(
+        "CREATE TABLE {table} (id INT PRIMARY KEY, name VARCHAR(20), stamp TIMESTAMP NULL)
+             ENGINE=InnoDB;
+         INSERT INTO {table} VALUES (1, 'real', NULL);
+         CREATE VIEW {view} AS SELECT * FROM {table};
+         CREATE TABLE {plain} (id INT NOT NULL UNIQUE) ENGINE=InnoDB;
+         CREATE TABLE {engine} (id INT PRIMARY KEY) ENGINE=MyISAM"
+    ))
+    .await;
+
+    let aliased =
+        format!("SELECT t.name AS n, id, UPPER(name) FROM {table} t WHERE id < 5 LIMIT 3");
+    let target = editable(&run_for_edit(&live, aliased).await);
+    assert_eq!(target.key, [1]);
+    assert_eq!(target.columns[0].as_ref().expect("column").name, "name");
+    assert!(target.columns[2].is_none());
+
+    for (sql, expected) in [
+        (format!("SELECT name FROM {table}"), "not included"),
+        (format!("SELECT * FROM {view}"), "only tables"),
+        (format!("SELECT * FROM {plain}"), "no primary key"),
+        (format!("SELECT * FROM {engine}"), "transaction support"),
+        (
+            format!("SELECT DEFAULT(name) AS name, id FROM {table}"),
+            "DEFAULT",
+        ),
+    ] {
+        let reason = refusal(&live, sql.clone()).await;
+        assert!(reason.contains(expected), "`{sql}`: {reason}");
+    }
+    // The reason depends on how the server builds its catalog views.
+    refusal(&live, "SELECT * FROM information_schema.tables LIMIT 1").await;
+
+    // Resolving an edit target must not disturb what the next statement can ask for.
+    live.run(format!("INSERT INTO {plain} VALUES (1), (2), (3)"))
+        .await;
+    for sql in [
+        format!("SELECT * FROM {plain}"),
+        format!("SELECT SQL_CALC_FOUND_ROWS * FROM {plain} LIMIT 1"),
+    ] {
+        run_for_edit(&live, sql.clone()).await;
+        let found = live.run("SELECT FOUND_ROWS()").await;
+        assert_eq!(int(&found), 3, "{sql}");
+    }
+
+    let select = format!("SELECT * FROM {table}");
+    live.run("START TRANSACTION").await;
+    assert!(
+        refusal(&live, select.clone())
+            .await
+            .contains("open transaction")
+    );
+    live.run("COMMIT").await;
+
+    // A session time zone shifts TIMESTAMP values; other columns are not affected.
+    live.run("SET time_zone = '+07:00'").await;
+    let target = editable(&run_for_edit(&live, select.clone()).await);
+    assert!(target.columns[1].as_ref().expect("name").editable.is_ok());
+    assert!(target.columns[2].as_ref().expect("stamp").editable.is_err());
+    live.run("SET time_zone = DEFAULT").await;
+    editable(&run_for_edit(&live, select.clone()).await);
+
+    // Other character sets garble text, so a key could match another row.
+    live.run("SET NAMES latin1").await;
+    assert!(refusal(&live, select.clone()).await.contains("utf8mb4"));
+    live.run("SET NAMES utf8mb4").await;
+
+    // The engine is checked again when the edit is applied.
+    let edits = batch(
+        &run_for_edit(&live, select.clone()).await,
+        &[(0, &[(1, Some("x"))])],
+    );
+    live.run(format!(
+        "DROP VIEW {view}; ALTER TABLE {table} ENGINE=MyISAM"
+    ))
+    .await;
+    match live.sql.apply_edits(edits).await {
+        Err(CoreError::Query(message)) => assert!(message.contains("transaction"), "{message}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    live.run(format!("ALTER TABLE {table} ENGINE=InnoDB")).await;
+    assert_eq!(live.run(select.clone()).await.rows[0][1], text("real"));
+
+    // So is the primary key: the old one may name another row by now.
+    let edits = batch(
+        &run_for_edit(&live, select.clone()).await,
+        &[(0, &[(1, Some("x"))])],
+    );
+    live.run(format!(
+        "ALTER TABLE {table} DROP PRIMARY KEY, ADD PRIMARY KEY (id, name)"
+    ))
+    .await;
+    match live.sql.apply_edits(edits).await {
+        Err(CoreError::Query(message)) => {
+            assert!(message.contains("table has changed"), "{message}")
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    live.run(format!(
+        "ALTER TABLE {table} DROP PRIMARY KEY, ADD PRIMARY KEY (id)"
+    ))
+    .await;
+
+    // A temporary table hides the regular one, which an edit would change instead.
+    live.run(format!(
+        "CREATE TEMPORARY TABLE {table} (id INT PRIMARY KEY, name VARCHAR(20))"
+    ))
+    .await;
+    assert!(refusal(&live, select.clone()).await.contains("temporary"));
+    live.run(format!("DROP TEMPORARY TABLE {table}")).await;
+
+    // Read-only connections neither offer nor accept edits.
+    let edits = batch(
+        &run_for_edit(&live, select.clone()).await,
+        &[(0, &[(1, Some("x"))])],
+    );
+    let read_only = connect_with(|profile| profile.read_only = true)
+        .await
+        .expect("read-only connection");
+    let result = run_for_edit(&read_only, select).await;
+    assert_eq!(result.editability, Editability::Unknown);
+    assert!(matches!(
+        read_only.sql.apply_edits(edits).await,
+        Err(CoreError::ReadOnlyViolation(_))
+    ));
+
+    live.run(format!("DROP TABLE {table}, {plain}, {engine}"))
+        .await;
+}
+
+#[tokio::test]
+#[ignore = "requires KESTREL_MYSQL_URL"]
+async fn edits_reach_the_table_that_was_read() {
+    let Some(live) = connect().await else { return };
+    let table = unique("order şema`x");
+    let quoted = format!("`{}`", table.replace('`', "``"));
+    live.run(format!(
+        "CREATE TABLE {quoted} (`se``lect` INT PRIMARY KEY, `ş` VARCHAR(20) CHARACTER SET utf8mb4,
+             born DATE) ENGINE=InnoDB"
+    ))
+    .await;
+    live.run(format!(
+        "SET SESSION sql_mode = ''; INSERT INTO {quoted} VALUES (0, 'a', '0000-00-00')"
+    ))
+    .await;
+
+    // The session moves to another database; the edit still has to find the table.
+    let database = match &live.run("SELECT DATABASE()").await.rows[0][0] {
+        CellValue::Text(name) => name.to_string(),
+        other => panic!("the URL must name a database, got {other:?}"),
+    };
+    live.run("USE information_schema").await;
+    let result = run_for_edit(&live, format!("SELECT * FROM `{database}`.{quoted}")).await;
+    let edits = batch(&result, &[(0, &[(1, Some("ğ")), (2, Some("2026-12-27"))])]);
+    let outcome = live.sql.apply_edits(edits).await.expect("apply edits");
+    assert_eq!(outcome.rows, vec![vec![text("ğ"), text("2026-12-27")]]);
+
+    live.run(format!("USE `{database}`")).await;
+    live.run(format!("DROP TABLE {quoted}")).await;
 }
