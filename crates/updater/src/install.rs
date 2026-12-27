@@ -74,6 +74,7 @@ impl GithubUpdater {
             &self.endpoints,
             &self.current_version,
             &self.current_exe,
+            &self.cache_dir,
         )
         .await
     }
@@ -266,6 +267,11 @@ pub(crate) fn install_dir_writable_for(current_exe: &Path) -> bool {
     }
 }
 
+/// Ensures the cache directory exists and accepts new files.
+pub(crate) fn cache_dir_writable_for(cache_dir: &Path) -> bool {
+    std::fs::create_dir_all(cache_dir).is_ok() && probe_directory_writable(cache_dir)
+}
+
 pub(crate) fn probe_directory_writable(dir: &Path) -> bool {
     let probe_path = unique_staging_path(dir, "-probe");
     match OpenOptions::new()
@@ -451,12 +457,17 @@ fn cleanup_staging_files(dir: &Path, include_dmgs: bool) {
 mod tests {
     use super::*;
     use crate::STAGING_PREFIX;
+    #[cfg(target_os = "linux")]
     use flate2::Compression;
+    #[cfg(target_os = "linux")]
     use flate2::write::GzEncoder;
+    #[cfg(target_os = "linux")]
     use std::io::Cursor;
+    #[cfg(target_os = "linux")]
     use tar::{Builder, Header};
     use tempfile::TempDir;
 
+    #[cfg(target_os = "linux")]
     fn staging_entries(dir: &Path) -> Vec<PathBuf> {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return Vec::new();
@@ -477,7 +488,7 @@ mod tests {
         file.set_modified(SystemTime::now() - age).unwrap();
     }
 
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(target_os = "linux")]
     fn build_linux_archive(entry: &str, data: &[u8]) -> Vec<u8> {
         let encoder = GzEncoder::new(Vec::new(), Compression::default());
         let mut builder = Builder::new(encoder);
@@ -554,7 +565,7 @@ mod tests {
         assert!(!backup.exists(), "backup must be rolled back into place");
     }
 
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(target_os = "linux")]
     #[test]
     fn linux_apply_extracts_replaces_and_sets_0755() {
         use std::os::unix::fs::PermissionsExt;

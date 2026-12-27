@@ -132,6 +132,7 @@ pub(crate) async fn check(
     endpoints: &Endpoints,
     current_version: &Version,
     current_exe: &Path,
+    cache_dir: &Path,
 ) -> CoreResult<Option<AvailableUpdate>> {
     let response = client
         .get(endpoints.latest_url.clone())
@@ -174,6 +175,9 @@ pub(crate) async fn check(
     if install == InstallMode::RestartInPlace
         && !crate::install::install_dir_writable_for(current_exe)
     {
+        install = InstallMode::BrowserOnly;
+    }
+    if install == InstallMode::OpenInstaller && !crate::install::cache_dir_writable_for(cache_dir) {
         install = InstallMode::BrowserOnly;
     }
 
@@ -475,7 +479,8 @@ mod tests {
         let blocker = temp.path().join("not-a-directory");
         std::fs::write(&blocker, b"file").unwrap();
         let exe = blocker.join("kestrel");
-        let updater = test_updater("0.1.0", &exe, &temp.path().join("cache"), &server.base_url);
+        let cache = blocker.join("cache");
+        let updater = test_updater("0.1.0", &exe, &cache, &server.base_url);
         let update = updater.check().await.unwrap().expect("update available");
         assert_eq!(update.install, InstallMode::BrowserOnly);
     }
@@ -541,7 +546,12 @@ mod tests {
                 .to_string_lossy()
                 .starts_with(STAGING_PREFIX)
         );
-        assert_eq!(staging_files(temp.path()).len(), 1);
+        let staging_dir = match staged.install {
+            InstallMode::RestartInPlace => exe.parent().unwrap(),
+            InstallMode::OpenInstaller => cache.as_path(),
+            InstallMode::BrowserOnly => unreachable!("downloaded update is never browser-only"),
+        };
+        assert_eq!(staging_files(staging_dir).len(), 1);
 
         let progress = *progress_rx.borrow();
         assert_eq!(progress.received, body.len() as u64);
