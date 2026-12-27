@@ -456,6 +456,7 @@ fn cleanup_staging_files(dir: &Path, include_dmgs: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
     use crate::STAGING_PREFIX;
     #[cfg(target_os = "linux")]
     use flate2::Compression;
