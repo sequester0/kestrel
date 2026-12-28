@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- macOS: the packaged app is signed as a whole bundle. Before, macOS could report downloaded copies as damaged. The app is not notarized, so the first launch may still need **Open Anyway** in System Settings.
 - macOS: `Cmd+C` and `Cmd+V` work in the embedded Kubernetes terminal.
 - The gap between the tab bar and the panel no longer appears when a second tab opens.
 - MongoDB views stay read-only after their tab is restored.

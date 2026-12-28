@@ -176,6 +176,9 @@ jobs:
           </plist>
           EOF
 
+          # Ad-hoc signature over the whole bundle. Without it macOS can report downloaded copies as damaged.
+          codesign --force --sign - "$APP_DIR"
+
           DMG_STAGE="dist/dmg-stage"
           mkdir -p "$DMG_STAGE"
           cp -R "$APP_DIR" "$DMG_STAGE/Kestrel.app"
@@ -187,6 +190,15 @@ jobs:
             -size 256m \
             -ov -format UDZO \
             "dist/kestrel-macos-${ARCH}.dmg"
+
+      - name: Verify app signature inside the .dmg
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          MOUNT_DIR="$(mktemp -d)"
+          hdiutil attach "dist/kestrel-macos-${ARCH}.dmg" -nobrowse -readonly -mountpoint "$MOUNT_DIR"
+          trap 'hdiutil detach "$MOUNT_DIR" || true' EXIT
+          codesign --verify --deep --strict --verbose=2 "$MOUNT_DIR/Kestrel.app"
 
       - name: Upload macOS asset
         uses: actions/upload-artifact@v4
