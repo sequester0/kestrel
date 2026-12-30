@@ -135,15 +135,22 @@ impl Default for ActiveThemeState {
 
 impl Global for ActiveThemeState {}
 
+/// The app's configuration directory. Unit tests get none, so they never touch the real settings.
+fn config_dir() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    directories::ProjectDirs::from("dev", "kestrel", "kestrel")
+        .map(|project_dirs| project_dirs.config_dir().to_path_buf())
+}
+
 /// The user's custom themes directory: `<config_dir>/themes`.
 pub fn themes_dir() -> Option<PathBuf> {
-    directories::ProjectDirs::from("dev", "kestrel", "kestrel")
-        .map(|project_dirs| project_dirs.config_dir().join("themes"))
+    config_dir().map(|dir| dir.join("themes"))
 }
 
 fn settings_path() -> Option<PathBuf> {
-    directories::ProjectDirs::from("dev", "kestrel", "kestrel")
-        .map(|project_dirs| project_dirs.config_dir().join(SETTINGS_FILE))
+    config_dir().map(|dir| dir.join(SETTINGS_FILE))
 }
 
 fn parse_settings(raw: &str) -> Option<UiSettings> {

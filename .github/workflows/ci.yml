@@ -101,8 +101,8 @@ jobs:
       - name: Run updater library tests
         run: cargo test -p kestrel-updater --lib
 
-  updater-macos:
-    name: Updater library tests and app check (macOS)
+  check-macos:
+    name: Lint and tests (macOS)
     runs-on: macos-latest
     steps:
       - name: Checkout repository
@@ -110,12 +110,14 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Run updater library tests
-        run: cargo test -p kestrel-updater --lib
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Check desktop app
-        run: cargo check -p kestrel
+      - name: Run library and app tests
+        run: cargo test --workspace --lib --bins

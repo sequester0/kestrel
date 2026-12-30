@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- macOS: `Cmd+W` asks before it closes a terminal tab whose shell is still running.
 - SSH tunnel support for PostgreSQL, MySQL / MariaDB, SQL Server, and Redis: configure a bastion per connection with password, private key (with optional stored passphrase), or SSH agent authentication. Unknown host keys are confirmed on first use with their algorithm and SHA-256 fingerprint before being saved to Kestrel's managed `known_hosts`, and changed or revoked keys are refused. The connection dialog validates tunnel settings and tests connections with unsaved tunnel credentials, and the explorer marks tunneled connections with an `SSH` badge.
 - MySQL and MariaDB: the explorer shows primary keys, indexes, foreign keys, and triggers, object info (`Alt+F1`) works and also lists column defaults and referencing tables of the same database, and foreign keys can be followed from the results.
 - Redis and MongoDB: connect without a password. Redis profiles can use no `AUTH` password, and MongoDB profiles connect unauthenticated when the username is empty. Editing a profile can clear a previously saved password from the keyring.

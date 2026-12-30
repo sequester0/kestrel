@@ -50,8 +50,8 @@ use crate::panels::sql_panel::{SqlPanel, SqlResultIslandView};
 use crate::panels::{
     BucketPanel, BucketPanelEvent, CiCdPanel, CiCdPanelEvent, ConnectionPanel,
     ConnectionPanelEvent, DiagramPanel, DiagramPanelEvent, K8sTerminalEvent, K8sTerminalPanel,
-    KvPanel, KvPanelEvent, LogPanel, LogPanelEvent, LogSource, MongoPanel, MongoPanelEvent,
-    QueuePanel, QueuePanelEvent, ResourcePanel, ResourcePanelEvent, SqlPanelEvent,
+    K8sTerminalState, KvPanel, KvPanelEvent, LogPanel, LogPanelEvent, LogSource, MongoPanel,
+    MongoPanelEvent, QueuePanel, QueuePanelEvent, ResourcePanel, ResourcePanelEvent, SqlPanelEvent,
     TerminalServices,
 };
 use crate::runtime;
@@ -4390,11 +4390,57 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Closes the active center tab and focuses the next one, so the shortcut can be repeated.
+    /// Closes the active center tab, asking first while it runs a shell.
     fn close_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(panel_id) = self.center_tabs(Some(window), cx).1 else {
             return;
         };
+        let runs_shell = self.terminal_panels.values().any(|tab| {
+            tab.panel_id() == panel_id
+                && matches!(&tab.panel, OpenPanel::Terminal(panel) if matches!(
+                    panel.read(cx).state(),
+                    K8sTerminalState::Starting | K8sTerminalState::Running
+                ))
+        });
+        if !runs_shell {
+            self.close_tab_and_focus_next(panel_id, window, cx);
+            return;
+        }
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let workspace = cx.weak_entity();
+        window.open_alert_dialog(cx, move |alert, _window, _cx| {
+            let workspace = workspace.clone();
+            alert
+                .confirm()
+                .title("Close terminal")
+                .description("The shell is still running. Closing the tab ends it.")
+                .ok_text("Close")
+                .ok_variant(ButtonVariant::Danger)
+                .on_ok(move |_, window, cx| {
+                    let workspace = workspace.clone();
+                    // The dialog has to let go of the focus before the next tab can take it.
+                    window.defer(cx, move |window, cx| {
+                        let _ = workspace.update(cx, |this, cx| {
+                            let open = |tab: &OpenTab| tab.panel_id() == panel_id;
+                            if this.terminal_panels.values().any(open) {
+                                this.close_tab_and_focus_next(panel_id, window, cx);
+                            }
+                        });
+                    });
+                    true
+                })
+        });
+    }
+
+    /// Closes a center tab and focuses the next one, so the shortcut can be repeated.
+    fn close_tab_and_focus_next(
+        &mut self,
+        panel_id: PanelId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let group = panel_group(self.dock_area.read(cx), panel_id);
         self.close_tab(panel_id, window, cx);
         // Stay in the same split group; the dock moves focus itself when that was its last tab.
@@ -12356,6 +12402,59 @@ mod tests {
             0,
             "an external terminal does not open an embedded tab"
         );
+    }
+
+    #[gpui_kit::test]
+    fn close_tab_action_asks_before_it_ends_a_running_shell(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+
+        let profile = test_kube_profile("dev-cluster", Environment::Dev, false);
+        let id = profile.id;
+        let sql = test_profile("local");
+        let sql_id = sql.id;
+        let (workspace, vcx) = build_workspace(cx, vec![profile, sql]);
+        // Focus events only reach an active window.
+        vcx.update(|window, _| window.activate_window());
+        let (backend, _spawns, shutdowns) = TrackingBackend::new(false);
+        install_terminal_services(vcx, backend, Arc::new(NoopLauncher));
+        open_new_console(&workspace, vcx, sql_id, None);
+        render_workspace(vcx);
+        let console = workspace
+            .read_with(vcx, |this, cx| this.center_tabs(None, cx).1)
+            .expect("console tab");
+        open_terminal_event(&workspace, vcx, id, None, false);
+        wait_for_running_terminal(&workspace, vcx);
+        render_workspace(vcx);
+        workspace.update_in(vcx, |this, window, cx| this.select_tab(1, window, cx));
+        render_workspace(vcx);
+
+        let terminals = |vcx: &mut VisualTestContext| {
+            workspace.read_with(vcx, |this, _| this.terminal_panels.len())
+        };
+        let press_close = |vcx: &mut VisualTestContext| {
+            vcx.update(|window, cx| window.dispatch_action(Box::new(CloseTab), cx));
+            render_workspace(vcx);
+        };
+        let asks =
+            |vcx: &mut VisualTestContext| vcx.update(|window, cx| window.has_active_dialog(cx));
+
+        press_close(vcx);
+        press_close(vcx);
+        assert!(asks(vcx));
+        assert_eq!(terminals(vcx), 1);
+        vcx.simulate_keystrokes("escape");
+        render_workspace(vcx);
+        assert!(!asks(vcx), "one dialog is open at most");
+        assert_eq!(terminals(vcx), 1);
+        assert_eq!(shutdowns.load(Ordering::SeqCst), 0);
+
+        press_close(vcx);
+        assert!(asks(vcx));
+        vcx.simulate_keystrokes("enter");
+        render_workspace(vcx);
+        assert_eq!(terminals(vcx), 0);
+        settle(vcx, |_| shutdowns.load(Ordering::SeqCst) == 1);
+        assert_console_in_use(&workspace, vcx, console);
     }
 
     #[gpui_kit::test]
