@@ -3243,6 +3243,7 @@ mod tests {
         (panel, calls, vcx)
     }
 
+    #[track_caller]
     fn settle(cx: &mut VisualTestContext, mut ready: impl FnMut(&mut VisualTestContext) -> bool) {
         for _ in 0..600 {
             cx.run_until_parked();
@@ -3477,9 +3478,10 @@ mod tests {
         assert!(vcx.debug_bounds("prod-query-confirm-dialog").is_some());
         click_id(vcx, "prod-query-confirm");
         click_id(vcx, "prod-query-execute");
+        // A successful insert also reloads the page, and Edit and Delete ignore clicks meanwhile.
         settle(vcx, |vcx| {
             !calls.inserts.lock().unwrap().is_empty()
-                && panel.read_with(vcx, |panel, _| !panel.mutating)
+                && panel.read_with(vcx, |panel, _| !panel.mutating && !panel.running)
         });
         assert_eq!(calls.inserts.lock().unwrap().len(), 1);
 
