@@ -93,6 +93,7 @@ pub mod services {
     /// Asset path of the Redis stacked layers.
     pub const REDIS_PATH: &str = "icons/services/redis.svg";
     /// Asset path of the RabbitMQ rabbit badge.
+    pub const KAFKA_PATH: &str = "icons/services/kafka.svg";
     pub const RABBITMQ_PATH: &str = "icons/services/rabbitmq.svg";
     /// Asset path of the Kubernetes ship's wheel.
     pub const KUBERNETES_PATH: &str = "icons/services/kubernetes.svg";
@@ -114,6 +115,7 @@ pub mod services {
     /// Raw bytes of the Redis mark.
     pub const REDIS_SVG: &[u8] = include_bytes!("../assets/services/redis.svg");
     /// Raw bytes of the RabbitMQ mark.
+    pub const KAFKA_SVG: &[u8] = include_bytes!("../assets/services/kafka.svg");
     pub const RABBITMQ_SVG: &[u8] = include_bytes!("../assets/services/rabbitmq.svg");
     /// Raw bytes of the Kubernetes mark.
     pub const KUBERNETES_SVG: &[u8] = include_bytes!("../assets/services/kubernetes.svg");
@@ -127,12 +129,13 @@ pub mod services {
     pub const ELASTICSEARCH_SVG: &[u8] = include_bytes!("../assets/services/elasticsearch.svg");
 
     /// Every service brand asset paired with its path, in [`ServiceKind::ALL`] order.
-    pub const ALL: [(&str, &[u8]); 10] = [
+    pub const ALL: [(&str, &[u8]); 11] = [
         (POSTGRES_PATH, POSTGRES_SVG),
         (MSSQL_PATH, MSSQL_SVG),
         (MYSQL_PATH, MYSQL_SVG),
         (KUBERNETES_PATH, KUBERNETES_SVG),
         (REDIS_PATH, REDIS_SVG),
+        (KAFKA_PATH, KAFKA_SVG),
         (RABBITMQ_PATH, RABBITMQ_SVG),
         (MINIO_PATH, MINIO_SVG),
         (JENKINS_PATH, JENKINS_SVG),
@@ -186,7 +189,7 @@ pub fn service_icon(kind: ServiceKind) -> Lucide {
         }
         ServiceKind::Kubernetes => Lucide::Server,
         ServiceKind::Redis => Lucide::Zap,
-        ServiceKind::RabbitMq => Lucide::Network,
+        ServiceKind::Kafka | ServiceKind::RabbitMq => Lucide::Network,
         ServiceKind::Minio => Lucide::HardDrive,
         ServiceKind::Jenkins => Lucide::Bot,
         ServiceKind::Elasticsearch => Lucide::Search,
@@ -201,6 +204,7 @@ pub fn service_icon_path(kind: ServiceKind) -> &'static str {
         ServiceKind::MySql => services::MYSQL_PATH,
         ServiceKind::Redis => services::REDIS_PATH,
         ServiceKind::RabbitMq => services::RABBITMQ_PATH,
+        ServiceKind::Kafka => services::KAFKA_PATH,
         ServiceKind::Kubernetes => services::KUBERNETES_PATH,
         ServiceKind::Minio => services::MINIO_PATH,
         ServiceKind::Jenkins => services::JENKINS_PATH,

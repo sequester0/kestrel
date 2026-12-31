@@ -653,6 +653,13 @@ impl ConnectionManager {
         }
     }
 
+    pub fn kafka(&self, id: Uuid) -> Option<Arc<dyn kestrel_core::KafkaProvider>> {
+        match &self.sessions.get(&id)?.state {
+            SessionState::Ready { connection, .. } => connection.clone().as_kafka(),
+            _ => None,
+        }
+    }
+
     /// The message queue capability of a ready session.
     pub fn queues(&self, id: Uuid) -> Option<Arc<dyn QueueProvider>> {
         match &self.sessions.get(&id)?.state {
@@ -2215,6 +2222,7 @@ fn implicit_default_database(kind: ServiceKind) -> Option<&'static str> {
         ServiceKind::MySql
         | ServiceKind::Kubernetes
         | ServiceKind::Redis
+        | ServiceKind::Kafka
         | ServiceKind::RabbitMq
         | ServiceKind::Minio
         | ServiceKind::Jenkins

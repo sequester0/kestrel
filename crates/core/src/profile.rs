@@ -98,6 +98,8 @@ pub enum ServiceKind {
     Kubernetes,
     /// Redis.
     Redis,
+    /// Apache Kafka.
+    Kafka,
     /// RabbitMQ management API.
     RabbitMq,
     /// MinIO (S3 compatible object storage).
@@ -112,12 +114,13 @@ pub enum ServiceKind {
 
 impl ServiceKind {
     /// Every supported service kind.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Postgres,
         Self::Mssql,
         Self::MySql,
         Self::Kubernetes,
         Self::Redis,
+        Self::Kafka,
         Self::RabbitMq,
         Self::Minio,
         Self::Jenkins,
@@ -133,6 +136,7 @@ impl ServiceKind {
             Self::MySql => "MySQL / MariaDB",
             Self::Kubernetes => "Kubernetes",
             Self::Redis => "Redis",
+            Self::Kafka => "Kafka",
             Self::RabbitMq => "RabbitMQ",
             Self::Minio => "MinIO",
             Self::Jenkins => "Jenkins",
@@ -149,6 +153,7 @@ impl ServiceKind {
             Self::MySql => Some(3306),
             Self::Kubernetes => None,
             Self::Redis => Some(6379),
+            Self::Kafka => Some(9092),
             Self::RabbitMq => Some(15672),
             Self::Minio => Some(9000),
             Self::Jenkins => Some(8080),
@@ -159,12 +164,18 @@ impl ServiceKind {
 
     /// Whether profiles of this kind honor [`TlsMode`].
     ///
+    /// Kafka accepts only verified TLS or explicit plaintext.
     /// The other services either speak plaintext by design (Redis, RabbitMQ, MinIO) or use their
     /// own transport (Kubernetes, Jenkins), so the field is ignored for them.
     pub fn supports_tls_mode(&self) -> bool {
         matches!(
             *self,
-            Self::Postgres | Self::Mssql | Self::MySql | Self::MongoDb | Self::Elasticsearch
+            Self::Postgres
+                | Self::Mssql
+                | Self::MySql
+                | Self::MongoDb
+                | Self::Elasticsearch
+                | Self::Kafka
         )
     }
 
@@ -212,6 +223,7 @@ impl ServiceKind {
             Self::MySql => &[AuthKind::Credentials],
             Self::Kubernetes => &[AuthKind::Kubeconfig, AuthKind::ApiToken],
             Self::Redis => &[AuthKind::Credentials],
+            Self::Kafka => &[AuthKind::Kafka],
             Self::RabbitMq => &[AuthKind::Credentials],
             Self::Minio => &[AuthKind::Credentials],
             Self::Jenkins => &[AuthKind::ApiToken],
@@ -230,6 +242,8 @@ impl fmt::Display for ServiceKind {
 /// Discriminant of [`AuthMethod`], used for validation and UI selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthKind {
+    /// Kafka transport and SASL settings.
+    Kafka,
     /// Windows integrated authentication (SSPI/NTLM).
     WindowsAuth,
     /// Use an existing kubeconfig file/context.
@@ -244,6 +258,7 @@ impl AuthKind {
     /// Human readable label used by the UI.
     pub fn label(self) -> &'static str {
         match self {
+            Self::Kafka => "Kafka",
             Self::WindowsAuth => "Windows Authentication",
             Self::Kubeconfig => "Kubeconfig",
             Self::ApiToken => "API Token",
@@ -302,6 +317,8 @@ impl fmt::Display for SecretKey {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AuthMethod {
+    /// Kafka authentication, including optional TLS client identity.
+    Kafka { settings: Box<crate::KafkaSettings> },
     /// Windows integrated authentication (MSSQL SSPI).
     WindowsAuth,
     /// Use an existing kubeconfig file and context.
@@ -331,6 +348,7 @@ impl AuthMethod {
     /// Discriminant of this authentication method.
     pub fn kind(&self) -> AuthKind {
         match self {
+            Self::Kafka { .. } => AuthKind::Kafka,
             Self::WindowsAuth => AuthKind::WindowsAuth,
             Self::Kubeconfig { .. } => AuthKind::Kubeconfig,
             Self::ApiToken { .. } => AuthKind::ApiToken,
@@ -341,6 +359,7 @@ impl AuthMethod {
     /// Keyring entry holding the secret, if this method uses one.
     pub fn secret_key(&self) -> Option<&SecretKey> {
         match self {
+            Self::Kafka { settings } => settings.secret.as_ref(),
             Self::WindowsAuth | Self::Kubeconfig { .. } => None,
             Self::ApiToken { secret_key, .. } | Self::Credentials { secret_key, .. } => {
                 Some(secret_key)
@@ -517,14 +536,18 @@ impl ConnectionProfile {
             name: name.into(),
             kind,
             environment,
-            read_only: environment.default_read_only(),
+            read_only: kind == ServiceKind::Kafka || environment.default_read_only(),
             host: host.into(),
             port: kind.default_port(),
             database: None,
             auth_source: None,
             visible_databases: None,
             auth,
-            tls: TlsMode::Prefer,
+            tls: if kind == ServiceKind::Kafka {
+                TlsMode::VerifyFull
+            } else {
+                TlsMode::Prefer
+            },
             tags: Vec::new(),
             color: None,
             ssh: None,
@@ -684,6 +707,7 @@ impl ConnectionProfile {
         }
 
         match &self.auth {
+            AuthMethod::Kafka { settings } => settings.validate(self)?,
             AuthMethod::WindowsAuth | AuthMethod::ApiToken { .. } => {}
             AuthMethod::Kubeconfig { context, .. } => {
                 if context.trim().is_empty() {
@@ -783,7 +807,7 @@ fn strip_redis_scheme(raw: &str) -> &str {
     }
 }
 
-fn split_network_host_port(authority: &str) -> CoreResult<(&str, Option<u16>)> {
+pub(crate) fn split_network_host_port(authority: &str) -> CoreResult<(&str, Option<u16>)> {
     if let Some(rest) = authority.strip_prefix('[') {
         let Some(closing) = rest.find(']') else {
             return Err(CoreError::InvalidProfile(
@@ -909,7 +933,7 @@ mod tests {
 
     #[test]
     fn service_kinds_expose_ports_and_auth() {
-        assert_eq!(ServiceKind::ALL.len(), 10);
+        assert_eq!(ServiceKind::ALL.len(), 11);
         assert_eq!(ServiceKind::Postgres.default_port(), Some(5432));
         assert_eq!(ServiceKind::Mssql.default_port(), Some(1433));
         assert_eq!(ServiceKind::MySql.default_port(), Some(3306));
@@ -1268,7 +1292,8 @@ mod tests {
     }
 
     #[test]
-    fn tls_support_is_limited_to_database_kinds() {
+    fn tls_support_includes_kafka_and_database_kinds() {
+        assert!(ServiceKind::Kafka.supports_tls_mode());
         assert!(ServiceKind::Postgres.supports_tls_mode());
         assert!(ServiceKind::Mssql.supports_tls_mode());
         assert!(ServiceKind::MySql.supports_tls_mode());

@@ -163,6 +163,7 @@ fn main() {
     providers.register(tunneled(Arc::new(
         kestrel_provider_redis::RedisProviderFactory,
     )));
+    providers.register(Arc::new(kestrel_provider_kafka::KafkaFactory));
     providers.register(Arc::new(kestrel_provider_rabbitmq::RabbitMqProviderFactory));
     providers.register(Arc::new(kestrel_provider_minio::MinioProviderFactory));
     providers.register(Arc::new(kestrel_provider_jenkins::JenkinsProviderFactory));

@@ -31,7 +31,11 @@ pub const SERVICE_GROUPS: [(&str, &[ServiceKind]); 3] = [
     ),
     (
         "Messaging & Cache",
-        &[ServiceKind::Redis, ServiceKind::RabbitMq],
+        &[
+            ServiceKind::Redis,
+            ServiceKind::RabbitMq,
+            ServiceKind::Kafka,
+        ],
     ),
     (
         "Storage & Platform",
@@ -142,7 +146,11 @@ mod tests {
         );
         assert_eq!(
             SERVICE_GROUPS[1].1,
-            &[ServiceKind::Redis, ServiceKind::RabbitMq]
+            &[
+                ServiceKind::Redis,
+                ServiceKind::RabbitMq,
+                ServiceKind::Kafka
+            ]
         );
         assert_eq!(
             SERVICE_GROUPS[2].1,

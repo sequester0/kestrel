@@ -50,9 +50,9 @@ use crate::panels::sql_panel::{SqlPanel, SqlResultIslandView};
 use crate::panels::{
     BucketPanel, BucketPanelEvent, CiCdPanel, CiCdPanelEvent, ConnectionPanel,
     ConnectionPanelEvent, DiagramPanel, DiagramPanelEvent, K8sTerminalEvent, K8sTerminalPanel,
-    KvPanel, KvPanelEvent, LogPanel, LogPanelEvent, LogSource, MongoPanel, MongoPanelEvent,
-    QueuePanel, QueuePanelEvent, ResourcePanel, ResourcePanelEvent, SqlPanelEvent,
-    TerminalServices,
+    KafkaPanel, KafkaPanelEvent, KvPanel, KvPanelEvent, LogPanel, LogPanelEvent, LogSource,
+    MongoPanel, MongoPanelEvent, QueuePanel, QueuePanelEvent, ResourcePanel, ResourcePanelEvent,
+    SqlPanelEvent, TerminalServices,
 };
 use crate::runtime;
 use crate::session::{
@@ -235,6 +235,8 @@ pub enum PanelFlavor {
     Sql,
     /// Key/value browser.
     Kv,
+    /// Kafka topic and partition browser.
+    Kafka,
     /// Queue and exchange browser.
     Queue,
     /// Object storage browser.
@@ -256,6 +258,7 @@ pub(crate) fn panel_flavor_for(kind: ServiceKind, provider_registered: bool) -> 
     match kind {
         ServiceKind::Postgres | ServiceKind::Mssql | ServiceKind::MySql => PanelFlavor::Sql,
         ServiceKind::Redis => PanelFlavor::Kv,
+        ServiceKind::Kafka => PanelFlavor::Kafka,
         ServiceKind::RabbitMq => PanelFlavor::Queue,
         ServiceKind::Minio => PanelFlavor::Bucket,
         ServiceKind::Jenkins => PanelFlavor::CiCd,
@@ -274,6 +277,8 @@ fn panel_flavor(profile: &ConnectionProfile, providers: &ProviderRegistry) -> Pa
 pub enum ResourceRoute {
     /// Focus the key/value browser on one Redis database index.
     KvDatabase(u32),
+    /// Focus a Kafka topic.
+    KafkaTopic(String),
     /// Focus the queue browser on one virtual host.
     QueueVHost(String),
     /// Focus the bucket browser on one bucket.
@@ -303,6 +308,7 @@ pub fn route_resource(flavor: PanelFlavor, reference: &ResourceRef) -> ResourceR
                 .unwrap_or(0);
             ResourceRoute::KvDatabase(index)
         }
+        (PanelFlavor::Kafka, "Topic") => ResourceRoute::KafkaTopic(reference.name.clone()),
         (PanelFlavor::Queue, "VHost") => {
             let vhost = reference.name.trim();
             ResourceRoute::QueueVHost(if vhost.is_empty() {
@@ -457,6 +463,8 @@ enum OpenPanel {
     Generic(Entity<ConnectionPanel>),
     /// Key/value browser for Redis.
     Kv(Entity<KvPanel>),
+    /// Kafka browser.
+    Kafka(Entity<KafkaPanel>),
     /// Queue and exchange browser for RabbitMQ.
     Queue(Entity<QueuePanel>),
     /// Object storage browser for MinIO.
@@ -480,6 +488,7 @@ impl OpenPanel {
         match self {
             Self::Generic(panel) => panel.entity_id(),
             Self::Kv(panel) => panel.entity_id(),
+            Self::Kafka(panel) => panel.entity_id(),
             Self::Queue(panel) => panel.entity_id(),
             Self::Bucket(panel) => panel.entity_id(),
             Self::CiCd(panel) => panel.entity_id(),
@@ -495,6 +504,7 @@ impl OpenPanel {
         match self {
             Self::Generic(panel) => panel_handle(panel.clone()),
             Self::Kv(panel) => panel_handle(panel.clone()),
+            Self::Kafka(panel) => panel_handle(panel.clone()),
             Self::Queue(panel) => panel_handle(panel.clone()),
             Self::Bucket(panel) => panel_handle(panel.clone()),
             Self::CiCd(panel) => panel_handle(panel.clone()),
@@ -511,6 +521,7 @@ impl OpenPanel {
         match self {
             Self::Generic(_) => Some(PanelFlavor::Generic),
             Self::Kv(_) => Some(PanelFlavor::Kv),
+            Self::Kafka(_) => Some(PanelFlavor::Kafka),
             Self::Queue(_) => Some(PanelFlavor::Queue),
             Self::Bucket(_) => Some(PanelFlavor::Bucket),
             Self::CiCd(_) => Some(PanelFlavor::CiCd),
@@ -1155,6 +1166,7 @@ impl WorkspaceView {
             match &tab.panel {
                 OpenPanel::Generic(panel) => Some(panel.read(cx).saved_tab(cx)),
                 OpenPanel::Kv(panel) => Some(panel.read(cx).saved_tab(cx)),
+                OpenPanel::Kafka(panel) => Some(panel.read(cx).saved_tab(cx)),
                 OpenPanel::Queue(panel) => Some(panel.read(cx).saved_tab(cx)),
                 OpenPanel::Bucket(panel) => Some(panel.read(cx).saved_tab(cx)),
                 OpenPanel::CiCd(panel) => Some(panel.read(cx).saved_tab(cx)),
@@ -1496,6 +1508,23 @@ impl WorkspaceView {
                 let view = self.build_domain_tab(connection_id, open, window, cx);
                 (panel_id, view)
             }
+            SavedTab::Kafka {
+                topic, partition, ..
+            } => {
+                let panel = cx.new(|cx| {
+                    KafkaPanel::new(
+                        profile,
+                        self.connections.clone(),
+                        Some((topic, partition)),
+                        window,
+                        cx,
+                    )
+                });
+                let open = OpenPanel::Kafka(panel);
+                let panel_id = PanelId::from(open.entity_id());
+                let view = self.build_domain_tab(connection_id, open, window, cx);
+                (panel_id, view)
+            }
             SavedTab::Queue {
                 vhost, exchanges, ..
             } => {
@@ -1700,13 +1729,14 @@ impl WorkspaceView {
             ("Completions", shortcuts::label(shortcuts::SHOW_COMPLETIONS)),
             ("Toggle theme", shortcuts::label(shortcuts::TOGGLE_THEME)),
         ];
-        const BRAND_STRIP: [ServiceKind; 10] = [
+        const BRAND_STRIP: [ServiceKind; 11] = [
             ServiceKind::Postgres,
             ServiceKind::Mssql,
             ServiceKind::MySql,
             ServiceKind::MongoDb,
             ServiceKind::Elasticsearch,
             ServiceKind::Redis,
+            ServiceKind::Kafka,
             ServiceKind::RabbitMq,
             ServiceKind::Kubernetes,
             ServiceKind::Minio,
@@ -3484,6 +3514,14 @@ impl WorkspaceView {
                     panel.update(cx, |panel, cx| panel.focus_database(index, window, cx));
                 }
             }
+            ResourceRoute::KafkaTopic(topic) => {
+                self.open_connection(connection_id, window, cx);
+                if let Some(tab) = self.connection_panels.get(&connection_id)
+                    && let OpenPanel::Kafka(panel) = &tab.panel
+                {
+                    panel.update(cx, |panel, cx| panel.focus_topic(topic, window, cx));
+                }
+            }
             ResourceRoute::QueueVHost(vhost) => {
                 self.open_connection(connection_id, window, cx);
                 if let Some(tab) = self.connection_panels.get(&connection_id)
@@ -3784,6 +3822,16 @@ impl WorkspaceView {
                     }
                 },
             ),
+            OpenPanel::Kafka(panel) => cx.subscribe_in(
+                panel,
+                window,
+                |this, panel, event: &KafkaPanelEvent, window, cx| match event {
+                    KafkaPanelEvent::Closed(id) => {
+                        this.forget_closed_panel(*id, panel.entity_id(), window, cx)
+                    }
+                    KafkaPanelEvent::SessionChanged => this.mark_session_dirty(cx),
+                },
+            ),
             OpenPanel::Queue(panel) => cx.subscribe_in(
                 panel,
                 window,
@@ -3963,6 +4011,10 @@ impl WorkspaceView {
             PanelFlavor::Kv => {
                 let panel = cx.new(|cx| KvPanel::new(profile, profiles, connections, window, cx));
                 OpenPanel::Kv(panel)
+            }
+            PanelFlavor::Kafka => {
+                let panel = cx.new(|cx| KafkaPanel::new(profile, connections, None, window, cx));
+                OpenPanel::Kafka(panel)
             }
             PanelFlavor::Queue => {
                 let panel =
@@ -4192,6 +4244,11 @@ impl WorkspaceView {
                 self.dock_area
                     .update(cx, |area, cx| area.remove_panel(panel, window, cx));
             }
+            OpenPanel::Kafka(panel) => {
+                panel.update(cx, |panel, cx| panel.mark_missing(cx));
+                self.dock_area
+                    .update(cx, |area, cx| area.remove_panel(panel, window, cx));
+            }
             OpenPanel::Queue(panel) => {
                 panel.update(cx, |panel, cx| panel.mark_missing(cx));
                 self.dock_area
@@ -4307,6 +4364,10 @@ impl WorkspaceView {
                             .update(cx, |area, cx| area.remove_panel(panel, window, cx));
                     }
                     OpenPanel::Kv(panel) => {
+                        self.dock_area
+                            .update(cx, |area, cx| area.remove_panel(panel, window, cx));
+                    }
+                    OpenPanel::Kafka(panel) => {
                         self.dock_area
                             .update(cx, |area, cx| area.remove_panel(panel, window, cx));
                     }
@@ -4654,6 +4715,10 @@ impl WorkspaceView {
                     panel.update(cx, |panel, cx| panel.set_profile(profile, cx));
                 }
                 OpenPanel::Kv(panel) => {
+                    let panel = panel.clone();
+                    panel.update(cx, |panel, cx| panel.set_profile(profile, cx));
+                }
+                OpenPanel::Kafka(panel) => {
                     let panel = panel.clone();
                     panel.update(cx, |panel, cx| panel.set_profile(profile, cx));
                 }
@@ -5111,6 +5176,11 @@ impl WorkspaceView {
                             None,
                             Some(panel.agent_focus()),
                         );
+                    }
+                    OpenPanel::Kafka(panel) => {
+                        let panel = panel.read(cx);
+                        let profile = panel.profile().clone();
+                        return (Some(profile.environment), Some(profile.id), None, None);
                     }
                     OpenPanel::Queue(panel) => {
                         let panel = panel.read(cx);
@@ -6004,6 +6074,7 @@ mod tests {
         assert!(is_sql_kind(ServiceKind::MySql));
         assert!(!is_sql_kind(ServiceKind::Kubernetes));
         assert!(!is_sql_kind(ServiceKind::Redis));
+        assert!(!is_sql_kind(ServiceKind::Kafka));
         assert!(!is_sql_kind(ServiceKind::RabbitMq));
         assert!(!is_sql_kind(ServiceKind::Minio));
         assert!(!is_sql_kind(ServiceKind::Jenkins));
@@ -6019,6 +6090,10 @@ mod tests {
         assert_eq!(panel_flavor_for(ServiceKind::Mssql, true), PanelFlavor::Sql);
         assert_eq!(panel_flavor_for(ServiceKind::MySql, true), PanelFlavor::Sql);
         assert_eq!(panel_flavor_for(ServiceKind::Redis, true), PanelFlavor::Kv);
+        assert_eq!(
+            panel_flavor_for(ServiceKind::Kafka, true),
+            PanelFlavor::Kafka
+        );
         assert_eq!(
             panel_flavor_for(ServiceKind::RabbitMq, true),
             PanelFlavor::Queue
@@ -6068,6 +6143,16 @@ mod tests {
         assert_eq!(
             route_resource(PanelFlavor::Kv, &database),
             ResourceRoute::KvDatabase(3)
+        );
+
+        let topic = ResourceRef {
+            kind: ResourceKind::Other("Topic".into()),
+            namespace: None,
+            name: "events".into(),
+        };
+        assert_eq!(
+            route_resource(PanelFlavor::Kafka, &topic),
+            ResourceRoute::KafkaTopic("events".into())
         );
 
         let vhost = ResourceRef {

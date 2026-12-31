@@ -6,6 +6,7 @@ pub mod connection_panel;
 pub mod diagram_panel;
 pub mod format_util;
 pub mod k8s_terminal_panel;
+pub mod kafka_panel;
 pub mod kv_panel;
 pub mod log_panel;
 pub mod mongo_panel;
@@ -34,6 +35,7 @@ pub use diagram_panel::{DiagramLoadState, DiagramPanel, DiagramPanelEvent};
 pub use k8s_terminal_panel::{
     K8sTerminalEvent, K8sTerminalPanel, K8sTerminalState, TerminalServices,
 };
+pub use kafka_panel::{KafkaPanel, KafkaPanelEvent};
 pub use kv_panel::{KvPanel, KvPanelEvent};
 pub use log_panel::{LogPanel, LogPanelEvent, LogSource};
 pub use mongo_panel::{MongoPanel, MongoPanelEvent};

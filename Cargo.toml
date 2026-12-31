@@ -14,6 +14,7 @@ members = [
     "crates/providers/kubernetes",
     "crates/providers/http",
     "crates/providers/redis",
+    "crates/providers/kafka",
     "crates/providers/rabbitmq",
     "crates/providers/minio",
     "crates/providers/jenkins",
@@ -39,6 +40,7 @@ kestrel-provider-mysql = { path = "crates/providers/mysql" }
 kestrel-provider-kubernetes = { path = "crates/providers/kubernetes" }
 kestrel-provider-http = { path = "crates/providers/http" }
 kestrel-provider-redis = { path = "crates/providers/redis" }
+kestrel-provider-kafka = { path = "crates/providers/kafka" }
 kestrel-provider-rabbitmq = { path = "crates/providers/rabbitmq" }
 kestrel-provider-minio = { path = "crates/providers/minio" }
 kestrel-provider-jenkins = { path = "crates/providers/jenkins" }

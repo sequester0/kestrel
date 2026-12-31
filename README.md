@@ -39,9 +39,12 @@
 | **Elasticsearch** | Browse indices, aliases & data streams, Query DSL search with sort, field selection & paging (read-only), password or API key sign-in |
 | **Redis** | Key browser, scanner, inspector, command runner |
 | **RabbitMQ** | Queues, exchanges, bindings, message peek/publish |
+| **Kafka** | Read-only topic and partition browser, latest records, offset and timestamp seeks, keys, headers and JSON or binary values |
 | **Kubernetes** | Resources, live pod logs, embedded ConPTY/PTY terminal with isolated `KUBECONFIG`, external terminal launcher |
 | **MinIO / S3** | Bucket/prefix browser, instant filter, structured CSV/TSV table preview, PDF/image/text preview with zoom/pan, upload/download |
 | **Jenkins** | Jobs, build history, live build console logs |
+
+Kafka connections accept comma-separated bootstrap brokers. Verified TLS is the default. Choose SASL PLAIN, SCRAM-SHA-256, SCRAM-SHA-512, OAuth bearer or client credentials. For long bearer tokens, choose OAuth token file and supply a path to a file containing only the token. Mutual TLS uses paths to the PEM certificate and private key.
 
 ## Native Performance
 

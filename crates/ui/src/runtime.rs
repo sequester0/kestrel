@@ -92,6 +92,32 @@ where
         .spawn(async move { receiver.await.unwrap_or_else(|_| Err(detached_error())) })
 }
 
+/// Cancel a read when its owning panel drops the task. Writes and disconnects
+/// use spawn_io so they finish even when the caller drops the completion signal.
+pub fn spawn_read<T, F>(cx: &App, future: F) -> Task<CoreResult<T>>
+where
+    T: Send + 'static,
+    F: Future<Output = CoreResult<T>> + Send + 'static,
+{
+    let Some(runtime) = cx.try_global::<TokioRuntime>() else {
+        return Task::ready(Err(CoreError::Cancelled));
+    };
+    let task = runtime.handle().spawn(future);
+    let abort = AbortOnDrop(task.abort_handle());
+    cx.background_executor().spawn(async move {
+        let _abort = abort;
+        task.await.unwrap_or_else(|_| Err(detached_error()))
+    })
+}
+
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Runs a blocking operation on Tokio's blocking pool and resolves it on GPUI's background
 /// executor.
 ///

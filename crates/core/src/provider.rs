@@ -522,6 +522,11 @@ pub trait ConnectionProvider: Send + Sync + 'static {
         None
     }
 
+    /// Read-only Kafka topic and partition access.
+    fn as_kafka(self: Arc<Self>) -> Option<Arc<dyn crate::KafkaProvider>> {
+        None
+    }
+
     /// Returns the queue capability, when the provider implements it.
     fn as_queue(self: Arc<Self>) -> Option<Arc<dyn QueueProvider>> {
         None

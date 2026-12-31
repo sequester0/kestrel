@@ -382,6 +382,7 @@ fn service_kind_segment(kind: ServiceKind) -> &'static str {
         ServiceKind::MySql => "mysql",
         ServiceKind::Kubernetes => "kubernetes",
         ServiceKind::Redis => "redis",
+        ServiceKind::Kafka => "kafka",
         ServiceKind::RabbitMq => "rabbitmq",
         ServiceKind::Minio => "minio",
         ServiceKind::Jenkins => "jenkins",
@@ -395,6 +396,7 @@ fn root_kind_for_service(kind: ServiceKind) -> ResourceKind {
     match kind {
         ServiceKind::Kubernetes => ResourceKind::Namespace,
         ServiceKind::Redis => ResourceKind::Other("Database".to_string()),
+        ServiceKind::Kafka => ResourceKind::Other("Topic".into()),
         ServiceKind::RabbitMq => ResourceKind::Other("VHost".to_string()),
         ServiceKind::Minio => ResourceKind::Other("Bucket".to_string()),
         ServiceKind::Jenkins => ResourceKind::Other("Job".to_string()),
@@ -1028,7 +1030,8 @@ pub fn visible_databases<'a>(
 /// providers that do not set the catalog flag); the catalog flag keeps the tree available for any
 /// future cluster provider that implements [`kestrel_core::ResourceProvider`].
 pub fn is_resource_connection(profile: &ConnectionProfile, catalog: &Catalog) -> bool {
-    profile.kind == ServiceKind::Kubernetes || catalog.supports_resources
+    matches!(profile.kind, ServiceKind::Kubernetes | ServiceKind::Kafka)
+        || catalog.supports_resources
 }
 
 /// The namespace a Kubernetes profile opens on, when it configured one.

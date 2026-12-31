@@ -20,6 +20,7 @@ kestrel-provider-mssql.workspace = true
 kestrel-provider-mysql.workspace = true
 kestrel-provider-kubernetes.workspace = true
 kestrel-provider-redis.workspace = true
+kestrel-provider-kafka.workspace = true
 kestrel-provider-rabbitmq.workspace = true
 kestrel-provider-minio.workspace = true
 kestrel-provider-jenkins.workspace = true

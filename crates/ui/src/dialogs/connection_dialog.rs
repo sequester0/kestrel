@@ -21,9 +21,9 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use kestrel_core::mongo_uri;
 use kestrel_core::{
-    AuthKind, AuthMethod, ConnectionColor, ConnectionProfile, CoreError, Environment,
-    OverlaySecretStore, ProfileField, ProfileSecretChanges, ProviderRegistry, SecretChange,
-    SecretKey, SecretStore, ServiceKind, SshAuth, SshHostKey, SshTunnel, TlsMode,
+    AuthKind, AuthMethod, ConnectionColor, ConnectionProfile, CoreError, Environment, KafkaAuth,
+    KafkaSettings, OverlaySecretStore, ProfileField, ProfileSecretChanges, ProviderRegistry,
+    SecretChange, SecretKey, SecretStore, ServiceKind, SshAuth, SshHostKey, SshTunnel, TlsMode,
 };
 use uuid::Uuid;
 
@@ -145,6 +145,7 @@ impl SshAuthKind {
 /// Pure, window-independent state of the add/edit form.
 #[derive(Clone)]
 pub struct ConnectionFormData {
+    pub kafka: KafkaSettings,
     /// Profile id. Preserved in edit mode and pre-generated in add mode.
     pub id: Uuid,
     /// Display name.
@@ -235,6 +236,7 @@ impl fmt::Debug for ConnectionFormData {
             .field("environment", &self.environment)
             .field("host", &self.host)
             .field("port", &self.port)
+            .field("kafka", &self.kafka)
             .field("database", &self.database)
             .field("auth_source", &self.auth_source)
             .field("auth_kind", &self.auth_kind)
@@ -299,6 +301,7 @@ impl ConnectionFormData {
                 .unwrap_or_default(),
             database: String::new(),
             auth_source: String::new(),
+            kafka: KafkaSettings::default(),
             auth_kind: AuthKind::Credentials,
             username: String::new(),
             secret: String::new(),
@@ -342,6 +345,9 @@ impl ConnectionFormData {
     /// Form pre-filled from an existing profile. The secret input is intentionally left empty.
     pub fn from_profile(profile: &ConnectionProfile) -> Self {
         let (username, kubeconfig_path, kube_context) = match &profile.auth {
+            AuthMethod::Kafka { settings } => {
+                (settings.username.clone(), String::new(), String::new())
+            }
             AuthMethod::WindowsAuth => (String::new(), String::new(), String::new()),
             AuthMethod::Kubeconfig { path, context } => (
                 String::new(),
@@ -422,6 +428,10 @@ impl ConnectionFormData {
                 .unwrap_or_default(),
             database: profile.database.clone().unwrap_or_default(),
             auth_source: profile.auth_source.clone().unwrap_or_default(),
+            kafka: match &profile.auth {
+                AuthMethod::Kafka { settings } => (**settings).clone(),
+                _ => KafkaSettings::default(),
+            },
             auth_kind: profile.auth.kind(),
             username,
             secret: String::new(),
@@ -472,6 +482,10 @@ impl ConnectionFormData {
         let port_untouched =
             self.port.trim().is_empty() || Some(self.port.trim().to_string()) == previous_default;
 
+        if kind == ServiceKind::Kafka {
+            self.tls = TlsMode::VerifyFull;
+            self.read_only = true;
+        }
         self.kind = kind;
         // A database whitelist belongs to one service kind; switching kinds invalidates it.
         self.visible_databases = None;
@@ -510,6 +524,9 @@ impl ConnectionFormData {
             self.read_only = self.read_only_user_override.unwrap_or(false);
         }
 
+        if self.kind == ServiceKind::Kafka {
+            self.read_only = true;
+        }
         self.environment = environment;
         self.write_confirmation = false;
     }
@@ -709,7 +726,15 @@ impl ConnectionFormData {
             ));
         }
 
-        let uses_secret = matches!(self.auth_kind, AuthKind::Credentials | AuthKind::ApiToken);
+        let uses_secret = matches!(self.auth_kind, AuthKind::Credentials | AuthKind::ApiToken)
+            || self.auth_kind == AuthKind::Kafka && self.kafka.mechanism.needs_secret();
+        if cfg!(windows)
+            && self.kind == ServiceKind::Kafka
+            && uses_secret
+            && self.secret.encode_utf16().count() > 1280
+        {
+            errors.push(FieldError::new(FormField::Secret, "This credential exceeds the Windows credential limit. For long bearer tokens, select OAuth token file."));
+        }
         let clears_stored_secret = self.clears_stored_secret();
         let has_secret =
             !self.secret.is_empty() || (self.has_stored_secret() && !clears_stored_secret);
@@ -816,6 +841,25 @@ impl ConnectionFormData {
             .unwrap_or_else(|| SecretKey::for_profile(self.id));
 
         let auth = match self.auth_kind {
+            AuthKind::Kafka => {
+                let mut settings = self.kafka.clone();
+                settings.username = if settings.mechanism.needs_username() {
+                    username.into()
+                } else {
+                    String::new()
+                };
+                settings.secret = uses_secret.then_some(secret_key);
+                if settings.mechanism != KafkaAuth::ClientCredentials {
+                    settings.token_endpoint.clear();
+                    settings.scope.clear();
+                }
+                if settings.mechanism != KafkaAuth::BearerFile {
+                    settings.bearer_path.clear();
+                }
+                AuthMethod::Kafka {
+                    settings: Box::new(settings),
+                }
+            }
             AuthKind::WindowsAuth => AuthMethod::WindowsAuth,
             AuthKind::Kubeconfig => AuthMethod::Kubeconfig {
                 path: non_empty(&self.kubeconfig_path),
@@ -887,7 +931,7 @@ impl ConnectionFormData {
             name: name.to_string(),
             kind: self.kind,
             environment: self.environment,
-            read_only: self.read_only,
+            read_only: self.kind == ServiceKind::Kafka || self.read_only,
             host: host.to_string(),
             port,
             database,
@@ -1021,7 +1065,114 @@ enum TestState {
     HostKeyUnknown(Box<SshHostKey>),
 }
 
+struct KafkaInputs {
+    ca_path: Entity<InputState>,
+    certificate_path: Entity<InputState>,
+    client_key_path: Entity<InputState>,
+    bearer_path: Entity<InputState>,
+    token_endpoint: Entity<InputState>,
+    scope: Entity<InputState>,
+}
+
+impl KafkaInputs {
+    fn new(
+        settings: &KafkaSettings,
+        window: &mut Window,
+        cx: &mut Context<ConnectionDialogView>,
+    ) -> Self {
+        let mut input =
+            |value: &str| cx.new(|cx| InputState::new(window, cx).default_value(value.to_owned()));
+        Self {
+            ca_path: input(&settings.ca_path),
+            certificate_path: input(&settings.certificate_path),
+            client_key_path: input(&settings.client_key_path),
+            bearer_path: input(&settings.bearer_path),
+            token_endpoint: input(&settings.token_endpoint),
+            scope: input(&settings.scope),
+        }
+    }
+
+    fn fields(&self) -> impl Iterator<Item = Entity<InputState>> {
+        [
+            self.ca_path.clone(),
+            self.certificate_path.clone(),
+            self.client_key_path.clone(),
+            self.bearer_path.clone(),
+            self.token_endpoint.clone(),
+            self.scope.clone(),
+        ]
+        .into_iter()
+    }
+
+    fn sync(&self, settings: &mut KafkaSettings, cx: &App) {
+        settings.ca_path = self.ca_path.read(cx).value().trim().to_owned();
+        settings.certificate_path = self.certificate_path.read(cx).value().trim().to_owned();
+        settings.client_key_path = self.client_key_path.read(cx).value().trim().to_owned();
+        settings.bearer_path = self.bearer_path.read(cx).value().trim().to_owned();
+        settings.token_endpoint = self.token_endpoint.read(cx).value().trim().to_owned();
+        settings.scope = self.scope.read(cx).value().trim().to_owned();
+    }
+}
+
+impl ConnectionDialogView {
+    fn kafka_fields(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mechanism = self.form.kafka.mechanism;
+        let inputs = &self.inputs.kafka;
+        let mut fields = v_flex().gap_2().w_full();
+        let field = |label: &'static str, input: &Entity<InputState>| {
+            labeled(label, Input::new(input).w_full(), None, cx)
+        };
+        if mechanism.needs_username() {
+            fields = fields.child(field(
+                if mechanism == KafkaAuth::ClientCredentials {
+                    "Client ID"
+                } else {
+                    "Username"
+                },
+                &self.inputs.username,
+            ));
+        }
+        if mechanism.needs_secret() {
+            fields = fields.child(labeled(
+                match mechanism {
+                    KafkaAuth::ClientCredentials => "Client secret",
+                    KafkaAuth::Bearer => "Bearer token",
+                    _ => "Password",
+                },
+                Input::new(&self.inputs.secret).w_full(),
+                self.error_for(FormField::Secret),
+                cx,
+            ));
+        }
+        match mechanism {
+            KafkaAuth::ClientCredentials => {
+                fields = fields
+                    .child(field("HTTPS token endpoint", &inputs.token_endpoint))
+                    .child(field("Scope (optional)", &inputs.scope));
+            }
+            KafkaAuth::BearerFile => {
+                fields = fields.child(field("Bearer token file path", &inputs.bearer_path));
+            }
+            _ => {}
+        }
+        if self.form.tls == TlsMode::VerifyFull {
+            fields = fields
+                .child(field("CA certificate PEM path (optional)", &inputs.ca_path))
+                .child(field(
+                    "Client certificate PEM path (optional)",
+                    &inputs.certificate_path,
+                ))
+                .child(field(
+                    "Client private key PEM path (optional)",
+                    &inputs.client_key_path,
+                ));
+        }
+        fields.into_any_element()
+    }
+}
+
 struct ConnectionInputs {
+    kafka: KafkaInputs,
     name: Entity<InputState>,
     host: Entity<InputState>,
     port: Entity<InputState>,
@@ -1055,6 +1206,7 @@ impl ConnectionInputs {
         let ssh_passphrase_placeholder = form.ssh_passphrase_placeholder();
 
         Self {
+            kafka: KafkaInputs::new(&form.kafka, window, cx),
             name: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("Connection name")
@@ -1231,7 +1383,12 @@ impl ConnectionDialogView {
             (this.inputs.ssh_password.clone(), FormField::SshSecret),
             (this.inputs.ssh_key_path.clone(), FormField::SshKeyPath),
         ];
-        for (input, field) in field_inputs {
+        for (input, field) in field_inputs.into_iter().chain(
+            this.inputs
+                .kafka
+                .fields()
+                .map(|input| (input, FormField::Profile)),
+        ) {
             this._subscriptions.push(cx.subscribe(
                 &input,
                 move |this, _, event: &InputEvent, cx| {
@@ -1622,6 +1779,12 @@ impl ConnectionDialogView {
     }
 
     fn sync_form(&mut self, cx: &App) {
+        self.inputs.kafka.sync(&mut self.form.kafka, cx);
+        if self.form.kind == ServiceKind::Kafka && self.form.tls == TlsMode::Disable {
+            self.form.kafka.ca_path.clear();
+            self.form.kafka.certificate_path.clear();
+            self.form.kafka.client_key_path.clear();
+        }
         self.form.name = self.inputs.name.read(cx).value().to_string();
         self.form.host = self.inputs.host.read(cx).value().to_string();
         self.form.port = self.inputs.port.read(cx).value().to_string();
@@ -1944,6 +2107,7 @@ fn service_subtitle(kind: ServiceKind) -> &'static str {
         ServiceKind::MongoDb => "MongoDB · Document Store",
         ServiceKind::Elasticsearch => "Elasticsearch · Search Engine",
         ServiceKind::Redis => "Redis · Key-Value Store",
+        ServiceKind::Kafka => "Kafka · Event Streaming",
         ServiceKind::RabbitMq => "RabbitMQ · Message Broker",
         ServiceKind::Minio => "MinIO · Object Storage",
         ServiceKind::Kubernetes => "Kubernetes · Cluster & Terminal",
@@ -2095,7 +2259,31 @@ impl Render for ConnectionDialogView {
         }
 
         let mut auth_row = h_flex().flex_wrap().items_center().gap_2();
-        for auth in kind.supported_auth() {
+        if kind == ServiceKind::Kafka {
+            for mechanism in KafkaAuth::ALL {
+                auth_row = auth_row.child(
+                    Button::new(format!("kafka-{}", mechanism.label()))
+                        .label(mechanism.label())
+                        .small()
+                        .when(self.form.kafka.mechanism == mechanism, |b| b.primary())
+                        .when(self.form.kafka.mechanism != mechanism, |b| b.outline())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.form.kafka.mechanism = mechanism;
+                            if mechanism.needs_secret() {
+                                this.form.tls = TlsMode::VerifyFull;
+                            }
+                            this.invalidate_test_state(cx);
+                            this.clear_field_error(FormField::Profile, cx);
+                            cx.notify();
+                        })),
+                );
+            }
+        }
+        for auth in kind
+            .supported_auth()
+            .iter()
+            .filter(|a| **a != AuthKind::Kafka)
+        {
             auth_row = auth_row.child(
                 Button::new(format!("auth-{}", auth.label()))
                     .label(auth.label())
@@ -2115,6 +2303,12 @@ impl Render for ConnectionDialogView {
 
         let mut tls_row = h_flex().flex_wrap().items_center().gap_2();
         for tls in TlsMode::ALL {
+            if kind == ServiceKind::Kafka
+                && (matches!(tls, TlsMode::Prefer | TlsMode::Require)
+                    || tls == TlsMode::Disable && self.form.kafka.mechanism.needs_secret())
+            {
+                continue;
+            }
             tls_row = tls_row.child(
                 Button::new(format!(
                     "tls-{}",
@@ -2340,6 +2534,7 @@ impl Render for ConnectionDialogView {
             });
 
         let auth_fields: AnyElement = match auth_kind {
+            AuthKind::Kafka => self.kafka_fields(cx),
             AuthKind::Credentials => {
                 let mut fields = v_flex().gap_2().w_full().min_w_0().child(
                     h_flex()
@@ -2474,7 +2669,9 @@ impl Render for ConnectionDialogView {
                 .w_full()
                 .min_w_0()
                 .child(div().flex_1().min_w_0().child(labeled(
-                    if kind == ServiceKind::Kubernetes {
+                    if kind == ServiceKind::Kafka {
+                        "Bootstrap brokers (comma-separated)"
+                    } else if kind == ServiceKind::Kubernetes {
                         "API server URL"
                     } else {
                         "Host"
@@ -2582,6 +2779,7 @@ impl Render for ConnectionDialogView {
 
         if kind.supports_tls_mode() {
             let tls_hint = match kind {
+                ServiceKind::Kafka => "Verify Full checks every broker certificate and hostname.",
                 ServiceKind::MongoDb => {
                     "Prefer uses verified TLS for mongodb+srv:// URIs and plaintext for plain \
                      hosts. Require encrypts the connection; Verify Full also checks the \
@@ -2686,7 +2884,13 @@ impl Render for ConnectionDialogView {
                     )
                 })
                 .into_any_element(),
-            safety_row,
+            if kind == ServiceKind::Kafka {
+                div()
+                    .child("Read-only topic and record browsing")
+                    .into_any_element()
+            } else {
+                safety_row
+            },
         ];
         if needs_confirmation {
             auth_children.push(
@@ -3065,9 +3269,9 @@ mod tests {
     use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext, px, size};
     use kestrel_core::{
         AuthKind, AuthMethod, ConnectionColor, ConnectionProfile, ConnectionProvider, CoreError,
-        CoreResult, Environment, InMemoryProfileStore, InMemorySecretStore, ProfileSecretChanges,
-        ProfileService, ProviderFactory, ProviderRegistry, SecretChange, SecretKey, SecretStore,
-        ServiceKind, SshAuth, SshHostKey, SshTunnel, TlsMode,
+        CoreResult, Environment, InMemoryProfileStore, InMemorySecretStore, KafkaAuth,
+        ProfileSecretChanges, ProfileService, ProviderFactory, ProviderRegistry, SecretChange,
+        SecretKey, SecretStore, ServiceKind, SshAuth, SshHostKey, SshTunnel, TlsMode,
     };
     use tokio::sync::Semaphore;
     use uuid::Uuid;
@@ -3132,6 +3336,7 @@ mod tests {
                 | ServiceKind::Minio
                 | ServiceKind::MongoDb
                 | ServiceKind::Elasticsearch => AuthKind::Credentials,
+                ServiceKind::Kafka => AuthKind::Kafka,
                 ServiceKind::Kubernetes => AuthKind::Kubeconfig,
                 ServiceKind::Jenkins => AuthKind::ApiToken,
             };
@@ -3140,6 +3345,30 @@ mod tests {
                 "default authentication for {kind:?}"
             );
         }
+    }
+
+    #[test]
+    fn kafka_client_key_and_password_are_separate_and_redacted() {
+        let mut form = ConnectionFormData::for_kind(ServiceKind::Kafka);
+        form.name = "Kafka".into();
+        form.host = "localhost".into();
+        form.kafka.mechanism = KafkaAuth::ScramSha512;
+        form.username = "user".into();
+        form.secret = "password-value".into();
+        form.kafka.certificate_path = "test.pem".into();
+        form.kafka.client_key_path = "key.pem".into();
+        let (profile, changes) = form.to_profile_with_secret_changes().unwrap();
+        assert!(profile.read_only);
+        assert_eq!(profile.secret_keys().len(), 1);
+        let serialized = serde_json::to_string(&profile).unwrap();
+        assert!(serialized.contains("key.pem"));
+        assert!(!serialized.contains(&form.secret));
+        assert!(!format!("{form:?} {changes:?}").contains(&form.secret));
+        let (edited, changes) = ConnectionFormData::from_profile(&profile)
+            .to_profile_with_secret_changes()
+            .unwrap();
+        assert_eq!(edited, profile);
+        assert_eq!(changes.primary, SecretChange::Keep);
     }
 
     #[test]

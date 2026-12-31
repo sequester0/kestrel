@@ -290,6 +290,12 @@ pub enum SavedTab {
         /// Selected logical database index.
         db_index: u32,
     },
+    /// Kafka browser selection. Record payloads stay in memory.
+    Kafka {
+        connection_id: Uuid,
+        topic: Option<String>,
+        partition: Option<i32>,
+    },
     /// RabbitMQ queue browser.
     Queue {
         /// Connection profile the panel belongs to.
@@ -359,6 +365,7 @@ impl SavedTab {
         match self {
             Self::Sql { connection_id, .. }
             | Self::Kv { connection_id, .. }
+            | Self::Kafka { connection_id, .. }
             | Self::Queue { connection_id, .. }
             | Self::Bucket { connection_id, .. }
             | Self::CiCd { connection_id, .. }
@@ -372,6 +379,7 @@ impl SavedTab {
         match self {
             Self::Sql { .. } => PanelFlavor::Sql,
             Self::Kv { .. } => PanelFlavor::Kv,
+            Self::Kafka { .. } => PanelFlavor::Kafka,
             Self::Queue { .. } => PanelFlavor::Queue,
             Self::Bucket { .. } => PanelFlavor::Bucket,
             Self::CiCd { .. } => PanelFlavor::CiCd,
@@ -1034,6 +1042,20 @@ mod tests {
                 secret_key: SecretKey::for_profile(Uuid::new_v4()),
             },
         )
+    }
+
+    #[test]
+    fn kafka_tab_round_trips_only_the_selected_topic_and_partition() {
+        let profile = profile(ServiceKind::Kafka);
+        let tab = SavedTab::Kafka {
+            connection_id: profile.id,
+            topic: Some("events".into()),
+            partition: Some(7),
+        };
+        let json = serde_json::to_value(&tab).unwrap();
+        assert_eq!(json.as_object().unwrap().len(), 4);
+        assert_eq!(serde_json::from_value::<SavedTab>(json).unwrap(), tab);
+        assert_eq!(tab.flavor(), super::PanelFlavor::Kafka);
     }
 
     #[test]

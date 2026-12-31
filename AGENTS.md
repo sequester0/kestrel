@@ -23,6 +23,7 @@ Kestrel is a native Rust + GPUI desktop client for databases, queues, caches, ob
 | `kestrel-provider-elasticsearch` | `crates/providers/elasticsearch` | Elasticsearch browse and search provider (read-only) |
 | `kestrel-provider-redis` | `crates/providers/redis` | Redis key/value provider |
 | `kestrel-provider-rabbitmq` | `crates/providers/rabbitmq` | RabbitMQ queue provider |
+| `kestrel-provider-kafka` | `crates/providers/kafka` | Read-only Kafka topic, partition and record browser |
 | `kestrel-provider-minio` | `crates/providers/minio` | MinIO / S3 object storage provider |
 | `kestrel-provider-kubernetes` | `crates/providers/kubernetes` | Kubernetes resources, logs, and kubeconfig handling |
 | `kestrel-provider-jenkins` | `crates/providers/jenkins` | Jenkins jobs, builds, and console logs |

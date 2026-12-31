@@ -70,7 +70,7 @@ impl Credentials {
                 header.set_sensitive(true);
                 (key, header)
             }
-            AuthMethod::WindowsAuth | AuthMethod::Kubeconfig { .. } => {
+            AuthMethod::Kafka { .. } | AuthMethod::WindowsAuth | AuthMethod::Kubeconfig { .. } => {
                 return Err(CoreError::InvalidProfile(
                     "unsupported Elasticsearch sign-in method".to_string(),
                 ));
