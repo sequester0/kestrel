@@ -159,6 +159,10 @@ fn main() {
     providers.register(tunneled(Arc::new(
         kestrel_provider_mysql::MySqlProviderFactory,
     )));
+    // ClickHouse does not support SSH tunnels yet, so it is registered directly.
+    providers.register(Arc::new(
+        kestrel_provider_clickhouse::ClickHouseProviderFactory,
+    ));
     providers.register(Arc::new(kestrel_provider_kubernetes::KubeProviderFactory));
     providers.register(tunneled(Arc::new(
         kestrel_provider_redis::RedisProviderFactory,
@@ -173,6 +177,7 @@ fn main() {
     if demo {
         // Registered last so the in-process factories replace the real ones for the demo run.
         providers.register(Arc::new(demo::DemoPostgresFactory::default()));
+        providers.register(Arc::new(demo::DemoClickHouseFactory));
         providers.register(Arc::new(demo::DemoKubeFactory));
         providers.register(Arc::new(demo::DemoRedisFactory));
         providers.register(Arc::new(demo::DemoRabbitMqFactory));
@@ -325,6 +330,14 @@ fn main() {
                             window,
                             cx,
                         ),
+                        "clickhouse" => {
+                            workspace.open_demo_connection(
+                                "analytics-dev",
+                                demo::DEMO_CLICKHOUSE_QUERY,
+                                window,
+                                cx,
+                            );
+                        }
                         _ => {
                             workspace.open_demo_connection("score", demo::DEMO_QUERY, window, cx);
                             workspace.open_demo_logs_with_focus(

@@ -25,6 +25,7 @@ pub const SERVICE_GROUPS: [(&str, &[ServiceKind]); 3] = [
             ServiceKind::Postgres,
             ServiceKind::Mssql,
             ServiceKind::MySql,
+            ServiceKind::ClickHouse,
             ServiceKind::MongoDb,
             ServiceKind::Elasticsearch,
         ],
@@ -136,6 +137,7 @@ mod tests {
                 ServiceKind::Postgres,
                 ServiceKind::Mssql,
                 ServiceKind::MySql,
+                ServiceKind::ClickHouse,
                 ServiceKind::MongoDb,
                 ServiceKind::Elasticsearch
             ]

@@ -23,7 +23,7 @@ use crate::syntax::highlight_text;
 pub fn highlight_language(dialect: Dialect) -> &'static str {
     match dialect {
         Dialect::TSql => "tsql",
-        Dialect::Postgres | Dialect::MySql => "sql",
+        Dialect::Postgres | Dialect::MySql | Dialect::ClickHouse => "sql",
     }
 }
 

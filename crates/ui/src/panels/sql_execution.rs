@@ -6,6 +6,7 @@
 
 use std::ops::Range;
 
+use kestrel_core::clickhouse_lex::{ClickHouseSpanKind, scan_clickhouse_span};
 use kestrel_core::mysql_lex::{MySqlSpanKind, scan_mysql_span};
 use serde::{Deserialize, Serialize};
 
@@ -290,6 +291,9 @@ fn skip_non_code(bytes: &[u8], index: usize, end: usize, dialect: SqlDialect) ->
     if dialect == SqlDialect::MySql {
         return scan_mysql_span(&bytes[..end], index).map(|span| span.end);
     }
+    if dialect == SqlDialect::ClickHouse {
+        return scan_clickhouse_span(&bytes[..end], index).map(|span| span.end);
+    }
     match bytes[index] {
         b'\'' => Some(skip_quoted(bytes, index, end, b'\'')),
         b'"' => Some(skip_quoted(bytes, index, end, b'"')),
@@ -317,6 +321,15 @@ fn skip_ws_and_comments(bytes: &[u8], start: usize, end: usize, dialect: SqlDial
             // Executable comments such as `/*!40101 SET ... */` are statements.
             match scan_mysql_span(&bytes[..end], index) {
                 Some(span) if span.kind == MySqlSpanKind::Comment => {
+                    index = span.end;
+                    continue;
+                }
+                _ => break,
+            }
+        }
+        if dialect == SqlDialect::ClickHouse {
+            match scan_clickhouse_span(&bytes[..end], index) {
+                Some(span) if span.kind == ClickHouseSpanKind::Comment => {
                     index = span.end;
                     continue;
                 }
@@ -537,6 +550,20 @@ mod tests {
             split("/* note */ /*!40101 SET NAMES utf8mb4 */;\nSELECT 1;"),
             ["/*!40101 SET NAMES utf8mb4 */", "SELECT 1"]
         );
+    }
+
+    #[test]
+    fn clickhouse_scripts_split_by_clickhouse_rules() {
+        let split = |sql: &str| split_execution_statements(sql, SqlDialect::ClickHouse);
+        assert_eq!(
+            split("SELECT 'a\\'; b'; # x; y\nSELECT `;` FROM t; -- done"),
+            ["SELECT 'a\\'; b'", "SELECT `;` FROM t"]
+        );
+        assert_eq!(
+            split("SELECT \"a;b\" FROM t; SELECT 2"),
+            ["SELECT \"a;b\" FROM t", "SELECT 2"]
+        );
+        assert_eq!(split("SELECT 1;\nSELECT 2;"), ["SELECT 1", "SELECT 2"]);
     }
 
     fn resolve(

@@ -18,6 +18,7 @@ kestrel-ssh.workspace = true
 kestrel-provider-postgres.workspace = true
 kestrel-provider-mssql.workspace = true
 kestrel-provider-mysql.workspace = true
+kestrel-provider-clickhouse.workspace = true
 kestrel-provider-kubernetes.workspace = true
 kestrel-provider-redis.workspace = true
 kestrel-provider-rabbitmq.workspace = true

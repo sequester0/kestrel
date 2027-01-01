@@ -15,6 +15,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use kestrel_core::clickhouse_lex::scan_clickhouse_span;
 use kestrel_core::mysql_lex::{MySqlSpanKind, scan_mysql_span};
 use kestrel_core::{Dialect, Environment};
 
@@ -161,9 +162,34 @@ fn tokenize_mysql_statements(sql: &str) -> Vec<Vec<String>> {
     statements
 }
 
+fn tokenize_clickhouse_statements(sql: &str) -> Vec<Vec<String>> {
+    let mut statements = Vec::new();
+    let mut current = String::new();
+    let mut index = 0;
+    while let Some(character) = sql[index..].chars().next() {
+        if let Some(span) = scan_clickhouse_span(sql.as_bytes(), index) {
+            current.push(' ');
+            index = span.end;
+            continue;
+        }
+        if character == ';' {
+            push_statement(&mut statements, &current);
+            current.clear();
+        } else {
+            current.push(character);
+        }
+        index += character.len_utf8();
+    }
+    push_statement(&mut statements, &current);
+    statements
+}
+
 fn tokenize_statements(sql: &str, dialect: Dialect) -> Vec<Vec<String>> {
     if dialect == Dialect::MySql {
         return tokenize_mysql_statements(sql);
+    }
+    if dialect == Dialect::ClickHouse {
+        return tokenize_clickhouse_statements(sql);
     }
 
     let chars: Vec<char> = sql.chars().collect();

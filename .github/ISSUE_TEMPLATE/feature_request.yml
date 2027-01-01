@@ -16,6 +16,7 @@ body:
         - PostgreSQL
         - SQL Server / MSSQL
         - MySQL / MariaDB
+        - ClickHouse
         - MongoDB
         - Elasticsearch
         - Redis

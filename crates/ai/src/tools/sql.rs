@@ -200,6 +200,19 @@ fn qualified_name(schema: &str, name: &str) -> String {
 }
 
 fn escape_like_literal(term: &str, dialect: Dialect) -> String {
+    if dialect == Dialect::ClickHouse {
+        // ClickHouse has no LIKE ... ESCAPE clause; the caller uses a literal substring search
+        // (`positionCaseInsensitive`) instead, so only string-literal escaping is needed here.
+        let mut escaped = String::new();
+        for ch in term.to_lowercase().chars() {
+            match ch {
+                '\\' => escaped.push_str("\\\\"),
+                '\'' => escaped.push_str("''"),
+                other => escaped.push(other),
+            }
+        }
+        return escaped;
+    }
     let mut escaped = String::new();
     for ch in term.to_lowercase().chars() {
         match ch {
@@ -230,6 +243,10 @@ fn column_search_sql(dialect: Dialect, terms: &[String]) -> String {
                     "(LOWER(TABLE_NAME) LIKE N'%{literal}%' ESCAPE '!' OR \
                      LOWER(COLUMN_NAME) LIKE N'%{literal}%' ESCAPE '!')"
                 ),
+                Dialect::ClickHouse => format!(
+                    "(positionCaseInsensitive(table, '{literal}') > 0 OR \
+                     positionCaseInsensitive(name, '{literal}') > 0)"
+                ),
             }
         })
         .collect::<Vec<_>>()
@@ -255,6 +272,14 @@ fn column_search_sql(dialect: Dialect, terms: &[String]) -> String {
              WHERE LOWER(TABLE_SCHEMA) NOT IN (N'pg_catalog', N'information_schema', N'sys') \
              AND ({conditions}) \
              ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION"
+        ),
+        Dialect::ClickHouse => format!(
+            "SELECT database AS table_schema, table AS table_name, name AS column_name, \
+             type AS data_type \
+             FROM system.columns \
+             WHERE database = currentDatabase() \
+             AND ({conditions}) \
+             ORDER BY table, position LIMIT 200"
         ),
     }
 }
@@ -647,6 +672,14 @@ fn safe_activity_sql(dialect: Dialect) -> &'static str {
              ORDER BY time DESC \
              LIMIT 50"
         }
+        Dialect::ClickHouse => {
+            "SELECT query_id AS session_id, elapsed AS query_age, read_rows, read_bytes, \
+             memory_usage \
+             FROM system.processes \
+             WHERE query <> '' \
+             ORDER BY elapsed DESC \
+             LIMIT 50"
+        }
     }
 }
 
@@ -680,6 +713,14 @@ fn activity_sql(dialect: Dialect, include_query_text: bool) -> &'static str {
              FROM information_schema.processlist \
              WHERE id <> CONNECTION_ID() AND command NOT IN ('Sleep', 'Daemon') \
              ORDER BY time DESC \
+             LIMIT 50"
+        }
+        Dialect::ClickHouse => {
+            "SELECT query_id AS session_id, user AS login_name, elapsed AS query_age, \
+             read_rows, read_bytes, memory_usage, substring(query, 1, 300) AS query_text \
+             FROM system.processes \
+             WHERE query <> '' \
+             ORDER BY elapsed DESC \
              LIMIT 50"
         }
     }
@@ -891,6 +932,16 @@ mod tests {
             assert!(sql.contains("!%"), "{sql}");
             assert!(sql.contains("!!"), "{sql}");
         }
+        let clickhouse = column_search_sql(Dialect::ClickHouse, &terms);
+        ensure_read_only_dialect(&clickhouse, Dialect::ClickHouse).unwrap();
+        assert!(clickhouse.contains("system.columns"), "{clickhouse}");
+        assert!(clickhouse.contains("currentDatabase()"), "{clickhouse}");
+        assert!(clickhouse.contains("LIMIT 200"), "{clickhouse}");
+        assert!(
+            clickhouse.contains("positionCaseInsensitive(table, 'player_name%!') > 0"),
+            "{clickhouse}"
+        );
+        assert!(!clickhouse.contains("ESCAPE"), "{clickhouse}");
         let postgres = column_search_sql(Dialect::Postgres, &terms);
         assert!(
             postgres.contains("information_schema.columns"),
@@ -913,6 +964,14 @@ mod tests {
         ensure_read_only_dialect(&mysql, Dialect::MySql).unwrap();
         assert!(!mysql.contains('\\'), "{mysql}");
         assert!(mysql.contains("'%_'' or 1=1 -- %'"), "{mysql}");
+
+        let clickhouse = column_search_sql(Dialect::ClickHouse, &hostile);
+        ensure_read_only_dialect(&clickhouse, Dialect::ClickHouse).unwrap();
+        assert!(!clickhouse.contains("ESCAPE"), "{clickhouse}");
+        assert!(
+            clickhouse.contains(r"positionCaseInsensitive(table, '\\'' or 1=1 -- ')"),
+            "{clickhouse}"
+        );
     }
 
     #[test]
@@ -926,5 +985,26 @@ mod tests {
         }
         let safe = safe_activity_sql(Dialect::MySql);
         assert!(!safe.contains("info,") && !safe.contains("user"), "{safe}");
+    }
+
+    #[test]
+    fn clickhouse_activity_is_read_only_and_hides_users_and_query_text() {
+        for include_query_text in [false, true] {
+            ensure_read_only_dialect(
+                activity_sql(Dialect::ClickHouse, include_query_text),
+                Dialect::ClickHouse,
+            )
+            .unwrap();
+        }
+        let safe = safe_activity_sql(Dialect::ClickHouse);
+        assert!(safe.contains("system.processes"), "{safe}");
+        assert!(!safe.contains("query_start_time"), "{safe}");
+        assert!(
+            !safe.contains("user AS") && !safe.contains("query_text"),
+            "{safe}"
+        );
+        let detailed = activity_sql(Dialect::ClickHouse, true);
+        assert!(detailed.contains("system.processes"), "{detailed}");
+        assert!(!detailed.contains("query_start_time"), "{detailed}");
     }
 }

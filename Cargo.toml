@@ -11,6 +11,7 @@ members = [
     "crates/providers/postgres",
     "crates/providers/mssql",
     "crates/providers/mysql",
+    "crates/providers/clickhouse",
     "crates/providers/kubernetes",
     "crates/providers/http",
     "crates/providers/redis",
@@ -36,6 +37,7 @@ kestrel-terminal = { path = "crates/terminal" }
 kestrel-provider-postgres = { path = "crates/providers/postgres" }
 kestrel-provider-mssql = { path = "crates/providers/mssql" }
 kestrel-provider-mysql = { path = "crates/providers/mysql" }
+kestrel-provider-clickhouse = { path = "crates/providers/clickhouse" }
 kestrel-provider-kubernetes = { path = "crates/providers/kubernetes" }
 kestrel-provider-http = { path = "crates/providers/http" }
 kestrel-provider-redis = { path = "crates/providers/redis" }

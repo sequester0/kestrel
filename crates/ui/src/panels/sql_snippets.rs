@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::ops::Range;
 
-use kestrel_core::{ColumnMeta, ServiceKind, TableRef, quote_mysql_ident};
+use kestrel_core::{ColumnMeta, ServiceKind, TableRef, quote_clickhouse_ident, quote_mysql_ident};
 
 /// SQL dialect used when quoting identifiers and classifying completion context.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -20,6 +20,8 @@ pub enum SqlDialect {
     TSql,
     /// MySQL and MariaDB identifiers use backticks when necessary.
     MySql,
+    /// ClickHouse identifiers use backticks when necessary.
+    ClickHouse,
 }
 
 impl SqlDialect {
@@ -28,6 +30,7 @@ impl SqlDialect {
         match kind {
             ServiceKind::Mssql => Self::TSql,
             ServiceKind::MySql => Self::MySql,
+            ServiceKind::ClickHouse => Self::ClickHouse,
             _ => Self::Postgres,
         }
     }
@@ -107,6 +110,13 @@ pub fn quote_identifier(ident: &str, dialect: SqlDialect) -> String {
                 ident.to_string()
             } else {
                 quote_mysql_ident(ident)
+            }
+        }
+        SqlDialect::ClickHouse => {
+            if is_word_identifier(ident) {
+                ident.to_string()
+            } else {
+                quote_clickhouse_ident(ident)
             }
         }
     }
@@ -382,8 +392,8 @@ pub fn in_string_or_comment(text_before_caret: &str) -> bool {
 
 /// The identifier quote delimiter left open at the caret, if any.
 ///
-/// Double quotes delimit identifiers in PostgreSQL and T-SQL, brackets in T-SQL and backticks in
-/// MySQL, where double quotes delimit strings.
+/// Double quotes delimit identifiers in PostgreSQL, T-SQL and ClickHouse, brackets in T-SQL and
+/// backticks in MySQL (where double quotes delimit strings) and ClickHouse.
 /// Returns `None` while the caret is inside a string literal or a comment, so callers can still
 /// suppress completion there while allowing `"Con` and `[OBOP` identifier prefixes.
 pub fn open_identifier_quote(text_before_caret: &str, dialect: SqlDialect) -> Option<char> {
@@ -416,12 +426,17 @@ pub fn open_identifier_quote(text_before_caret: &str, dialect: SqlDialect) -> Op
                 } else if byte == b'[' && dialect == SqlDialect::TSql {
                     state = State::Bracket;
                     index += 1;
-                } else if byte == b'`' && dialect == SqlDialect::MySql {
+                } else if byte == b'`'
+                    && matches!(dialect, SqlDialect::MySql | SqlDialect::ClickHouse)
+                {
                     state = State::Backtick;
                     index += 1;
                 } else if byte == b'-' && bytes.get(index + 1) == Some(&b'-') {
                     state = State::LineComment;
                     index += 2;
+                } else if byte == b'#' && dialect == SqlDialect::ClickHouse {
+                    state = State::LineComment;
+                    index += 1;
                 } else if byte == b'/' && bytes.get(index + 1) == Some(&b'*') {
                     state = State::BlockComment;
                     block_depth = 1;
@@ -3214,9 +3229,42 @@ mod tests {
         assert_eq!(quote_identifier("we]ird", SqlDialect::TSql), "[we]]ird]");
         assert_eq!(quote_identifier("Orders", SqlDialect::MySql), "Orders");
         assert_eq!(quote_identifier("we`ird", SqlDialect::MySql), "`we``ird`");
+        assert_eq!(quote_identifier("Orders", SqlDialect::ClickHouse), "Orders");
+        assert_eq!(
+            quote_identifier("we`ird", SqlDialect::ClickHouse),
+            "`we``ird`"
+        );
         assert_eq!(
             quote_qualified_identifier("dbo.OBOP_ORDER", SqlDialect::TSql),
             "dbo.OBOP_ORDER"
+        );
+    }
+
+    #[test]
+    fn clickhouse_candidates_accept_backticks_and_double_quotes() {
+        let tables = vec![table("analytics", "Events", "table")];
+        let candidates =
+            complete_with_dialect("SELECT * FROM Ev", &tables, false, SqlDialect::ClickHouse);
+        assert_eq!(candidates[0].kind, CandidateKind::Table);
+        assert_eq!(candidates[0].label, "analytics.Events");
+        assert_eq!(candidates[0].insert_text, "analytics.Events");
+
+        let sql = "SELECT * FROM `Ev";
+        let candidates =
+            completion_candidates(sql, sql.len(), &tables, &[], false, SqlDialect::ClickHouse);
+        assert_eq!(candidates[0].insert_text, "Events`");
+
+        assert_eq!(
+            open_identifier_quote("SELECT * FROM `Ev", SqlDialect::ClickHouse),
+            Some('`')
+        );
+        assert_eq!(
+            open_identifier_quote("SELECT * FROM \"Ev", SqlDialect::ClickHouse),
+            Some('"')
+        );
+        assert_eq!(
+            open_identifier_quote("SELECT 1 # `Ev", SqlDialect::ClickHouse),
+            None
         );
     }
 

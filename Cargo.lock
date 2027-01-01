@@ -5311,6 +5311,7 @@ dependencies = [
  "gpui-kit",
  "kestrel-ai",
  "kestrel-core",
+ "kestrel-provider-clickhouse",
  "kestrel-provider-elasticsearch",
  "kestrel-provider-jenkins",
  "kestrel-provider-kubernetes",
@@ -5366,6 +5367,20 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "kestrel-provider-clickhouse"
+version = "0.2.1"
+dependencies = [
+ "async-trait",
+ "kestrel-core",
+ "kestrel-provider-http",
+ "serde",
+ "serde_json",
+ "tokio",
  "tracing",
  "uuid",
 ]

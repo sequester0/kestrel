@@ -91,8 +91,12 @@ fn non_empty(value: &str) -> Option<String> {
 ///
 /// Redis may run without authentication and MongoDB connects unauthenticated when no username is
 /// supplied, so both allow an empty password only while the username field is empty. A non-empty
-/// username (a Redis ACL user or a MongoDB user) always requires a password.
+/// username (a Redis ACL user or a MongoDB user) always requires a password. ClickHouse's default
+/// user commonly has no password, so any ClickHouse username may leave the password empty.
 fn password_is_optional_for(kind: ServiceKind, username: &str) -> bool {
+    if kind == ServiceKind::ClickHouse {
+        return kind.allows_empty_password();
+    }
     kind.allows_empty_password() && username.trim().is_empty()
 }
 
@@ -673,6 +677,16 @@ impl ConnectionFormData {
         if !uses_kubeconfig && host.is_empty() {
             errors.push(FieldError::new(FormField::Host, "Host is required."));
         }
+        if !uses_kubeconfig
+            && !host.is_empty()
+            && self.kind != ServiceKind::MongoDb
+            && (host.contains('?') || host.contains('#'))
+        {
+            errors.push(FieldError::new(
+                FormField::Host,
+                "Host must not contain '?' or '#'.",
+            ));
+        }
 
         let port = if self.kind == ServiceKind::MongoDb && mongo_uri::is_mongo_uri(host) {
             None
@@ -836,6 +850,7 @@ impl ConnectionFormData {
             ServiceKind::Postgres
             | ServiceKind::Mssql
             | ServiceKind::MySql
+            | ServiceKind::ClickHouse
             | ServiceKind::MongoDb => non_empty(&self.database),
             // Kubernetes reuses the field as the default namespace.
             ServiceKind::Kubernetes => non_empty(&self.database),
@@ -1941,6 +1956,7 @@ fn service_subtitle(kind: ServiceKind) -> &'static str {
         ServiceKind::Postgres => "PostgreSQL · Relational Database",
         ServiceKind::Mssql => "MSSQL · Relational Database",
         ServiceKind::MySql => "MySQL / MariaDB · Relational Database",
+        ServiceKind::ClickHouse => "ClickHouse · Analytics Database",
         ServiceKind::MongoDb => "MongoDB · Document Store",
         ServiceKind::Elasticsearch => "Elasticsearch · Search Engine",
         ServiceKind::Redis => "Redis · Key-Value Store",
@@ -2547,12 +2563,18 @@ impl Render for ConnectionDialogView {
                     )))
                     .into_any_element(),
             ),
-            ServiceKind::Postgres | ServiceKind::Mssql | ServiceKind::MySql => {
+            ServiceKind::Postgres
+            | ServiceKind::Mssql
+            | ServiceKind::MySql
+            | ServiceKind::ClickHouse => {
                 let db_hint = match kind {
                     ServiceKind::Postgres => {
                         "Defaults to \"postgres\". Specify a database if your role cannot connect to \"postgres\"."
                     }
                     ServiceKind::MySql => "Defaults to the first database your account can access.",
+                    ServiceKind::ClickHouse => {
+                        "Defaults to \"default\". TLS Require and Verify Full use HTTPS on port 8443."
+                    }
                     _ => {
                         "Defaults to your login's default database. Specify a database if your account cannot open it."
                     }
@@ -2586,6 +2608,11 @@ impl Render for ConnectionDialogView {
                     "Prefer uses verified TLS for mongodb+srv:// URIs and plaintext for plain \
                      hosts. Require encrypts the connection; Verify Full also checks the \
                      certificate chain and host name."
+                }
+                ServiceKind::ClickHouse => {
+                    "Disable and Prefer use plaintext HTTP. Require and Verify Full use HTTPS \
+                     (port 8443 by default); Verify Full also checks the certificate chain and \
+                     host name."
                 }
                 ServiceKind::Elasticsearch => {
                     "Prefer and Verify Full use HTTPS and check the certificate. Require uses \
@@ -3127,6 +3154,7 @@ mod tests {
                 ServiceKind::Postgres
                 | ServiceKind::Mssql
                 | ServiceKind::MySql
+                | ServiceKind::ClickHouse
                 | ServiceKind::Redis
                 | ServiceKind::RabbitMq
                 | ServiceKind::Minio
@@ -3698,6 +3726,30 @@ mod tests {
             errors.iter().any(|error| error.field == FormField::Secret),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn clickhouse_defaults_to_port_8123_and_allows_an_empty_password() {
+        let mut form = ConnectionFormData::for_kind(ServiceKind::ClickHouse);
+        assert_eq!(form.port, "8123");
+        assert_eq!(form.tls, TlsMode::Prefer);
+        form.name = "analytics".to_string();
+        form.host = "127.0.0.1".to_string();
+        form.database = "analytics".to_string();
+        form.username = "default".to_string();
+        form.secret = String::new();
+
+        assert!(form.password_is_optional());
+        let (profile, secret) = form.to_profile().expect("passwordless clickhouse form");
+        assert_eq!(secret, None);
+        assert_eq!(profile.kind, ServiceKind::ClickHouse);
+        assert_eq!(profile.port, Some(8123));
+        assert_eq!(profile.database.as_deref(), Some("analytics"));
+
+        // Any ClickHouse username may use an empty password, unlike Redis or MongoDB.
+        form.username = "bi_reader".to_string();
+        assert!(form.password_is_optional());
+        assert!(form.to_profile().is_ok());
     }
 
     #[test]

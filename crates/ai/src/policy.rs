@@ -1,5 +1,6 @@
 //! Agent-scope resolution, read-only SQL validation, function allowlist and policy helpers.
 
+use kestrel_core::clickhouse_lex::{ClickHouseSpanKind, scan_clickhouse_span};
 use kestrel_core::mysql_lex::{MySqlSpanKind, MySqlWordKind, scan_mysql_span, scan_mysql_word};
 use kestrel_core::{
     AgentPolicy, AgentScope, Dialect, Environment, ScopedConnection, ServiceKind,
@@ -49,6 +50,7 @@ pub(crate) fn dialect_for_kind(kind: ServiceKind) -> Option<Dialect> {
         ServiceKind::Postgres => Some(Dialect::Postgres),
         ServiceKind::Mssql => Some(Dialect::TSql),
         ServiceKind::MySql => Some(Dialect::MySql),
+        ServiceKind::ClickHouse => Some(Dialect::ClickHouse),
         _ => None,
     }
 }
@@ -163,8 +165,20 @@ pub(crate) fn validate_probe_sql(sql: &str, dialect: Dialect) -> Result<(), Stri
     ensure_read_only_dialect(sql, dialect)
         .map_err(|err| format!("SQL is not allowed in read-only probes: {err}"))?;
     validate_qualified_names(&tokens)?;
-    if dialect == Dialect::MySql {
-        validate_mysql_table_names(&tokens)?;
+    match dialect {
+        Dialect::MySql => {
+            validate_unqualified_table_names(&tokens, &["information_schema"], None, "MySQL")?
+        }
+        Dialect::ClickHouse => {
+            validate_unqualified_table_names(
+                &tokens,
+                &["system"],
+                Some(CLICKHOUSE_SAFE_SYSTEM_TABLES),
+                "ClickHouse",
+            )?;
+            validate_clickhouse_references(&tokens)?;
+        }
+        _ => {}
     }
     validate_functions(&tokens, dialect)?;
     Ok(())
@@ -203,32 +217,86 @@ fn validate_qualified_names(tokens: &[Token]) -> Result<(), String> {
     Ok(())
 }
 
-/// Rejects `database.table` references in MySQL probes.
+/// ClickHouse system tables that Copilot probes may read.
 ///
-/// MySQL has no schema level, so a two-part table name already leaves the active database, which
-/// is what the three-part rule prevents for the other dialects. Two-part column names such as
-/// `orders.id` stay allowed, and so is the metadata in `information_schema`.
-fn validate_mysql_table_names(tokens: &[Token]) -> Result<(), String> {
+/// Query/event log tables (`query_log`, `processes`, `session_log`, ...) can contain SQL text and
+/// values from other databases, so they are intentionally absent.
+const CLICKHOUSE_SAFE_SYSTEM_TABLES: &[&str] = &[
+    "TABLES",
+    "COLUMNS",
+    "DATABASES",
+    "PARTS",
+    "PARTITIONS",
+    "DICTIONARIES",
+    "FUNCTIONS",
+    "SETTINGS",
+    "FORMATS",
+    "DATA_TYPE_FAMILIES",
+    "ENGINES",
+    "TABLE_ENGINES",
+    "MERGERTREE_SETTINGS",
+    "USERS",
+    "ROLES",
+    "QUOTAS",
+    "ROW_POLICIES",
+    "GRANTS",
+];
+
+/// Rejects table references that leave the active database in engines without a schema level.
+///
+/// MySQL and ClickHouse have no schema level, so a two-part table name already leaves the active
+/// database, which is what the three-part rule prevents for the other dialects. Two-part column
+/// names such as `orders.id` stay allowed, and so are the metadata schemas in `metadata_schemas`;
+/// when `allowed_tables` is set, metadata tables outside that allowlist are rejected too.
+fn validate_unqualified_table_names(
+    tokens: &[Token],
+    metadata_schemas: &[&str],
+    allowed_tables: Option<&[&str]>,
+    dialect_name: &str,
+) -> Result<(), String> {
     /// Parsing state of one parenthesis level.
     #[derive(Clone, Copy, Default)]
     struct Level {
         in_select: bool,
         in_from: bool,
         expects_table: bool,
+        after_in_paren: bool,
+        has_comma: bool,
     }
 
     let mut outer = Vec::new();
-    let mut level = Level::default();
+    let mut level = Level {
+        // Probes start with SELECT or WITH. Starting in select mode also lets ClickHouse
+        // `WITH ... FROM ... SELECT ...` and parenthesized `(FROM ...)` queries be checked.
+        in_select: true,
+        ..Level::default()
+    };
     let mut index = 0usize;
     while let Some(token) = tokens.get(index) {
         index += 1;
         match token.kind {
             TokenKind::LParen => {
+                let previous = index.checked_sub(2).and_then(|before| tokens.get(before));
+                let is_from_function = previous.is_some_and(|previous| {
+                    previous.kind == TokenKind::Ident
+                        && !previous.quoted
+                        && matches!(
+                            previous.text.to_ascii_uppercase().as_str(),
+                            "EXTRACT" | "TRIM" | "SUBSTRING" | "POSITION" | "OVERLAY"
+                        )
+                });
+                let after_in = previous.is_some_and(|previous| {
+                    previous.kind == TokenKind::Ident
+                        && !previous.quoted
+                        && previous.text.eq_ignore_ascii_case("IN")
+                });
                 outer.push(level);
                 level = Level {
-                    in_select: false,
+                    in_select: level.in_select && !is_from_function,
                     in_from: level.expects_table,
                     expects_table: level.expects_table,
+                    after_in_paren: after_in || level.after_in_paren,
+                    has_comma: false,
                 };
                 continue;
             }
@@ -239,6 +307,7 @@ fn validate_mysql_table_names(tokens: &[Token]) -> Result<(), String> {
             }
             TokenKind::Comma => {
                 level.expects_table = level.in_from;
+                level.has_comma = true;
                 continue;
             }
             // The ODBC form `{ OJ database.table ... }` hides a table reference.
@@ -267,6 +336,17 @@ fn validate_mysql_table_names(tokens: &[Token]) -> Result<(), String> {
                     level.expects_table = true;
                     continue;
                 }
+                // `WHERE id IN database.table` names a table after IN; expressions after IN are
+                // parenthesized and handled without treating their columns as table names.
+                "IN" => {
+                    if tokens
+                        .get(index)
+                        .is_some_and(|next| next.kind == TokenKind::Ident)
+                    {
+                        level.expects_table = true;
+                    }
+                    continue;
+                }
                 // The index hint `USE INDEX FOR ORDER BY (...)` does not end the table list.
                 "GROUP" | "ORDER"
                     if previous.is_some_and(|token| {
@@ -284,6 +364,37 @@ fn validate_mysql_table_names(tokens: &[Token]) -> Result<(), String> {
             }
         }
 
+        if level.after_in_paren
+            && !level.has_comma
+            && token.kind == TokenKind::Ident
+            && !is_member
+            && tokens
+                .get(index)
+                .is_some_and(|next| next.kind == TokenKind::Dot)
+        {
+            let mut cursor = index;
+            while tokens
+                .get(cursor)
+                .is_some_and(|next| next.kind == TokenKind::Dot)
+            {
+                cursor += 1;
+                if tokens
+                    .get(cursor)
+                    .is_some_and(|next| next.kind == TokenKind::Ident)
+                {
+                    cursor += 1;
+                } else {
+                    break;
+                }
+            }
+            if tokens
+                .get(cursor)
+                .is_some_and(|next| next.kind == TokenKind::RParen)
+            {
+                level.expects_table = true;
+            }
+        }
+
         if !level.expects_table || token.kind != TokenKind::Ident {
             continue;
         }
@@ -291,15 +402,250 @@ fn validate_mysql_table_names(tokens: &[Token]) -> Result<(), String> {
         let qualified = tokens
             .get(index)
             .is_some_and(|next| next.kind == TokenKind::Dot);
-        if qualified && !token.text.eq_ignore_ascii_case("information_schema") {
+        let is_metadata = metadata_schemas
+            .iter()
+            .any(|schema| token.text.eq_ignore_ascii_case(schema));
+        if qualified && !is_metadata {
             return Err(format!(
-                "`{}` names another database; use unqualified table names and pass the \
-                 `database` argument to query a different database",
+                "`{}` names another database in {dialect_name}; use unqualified table names and \
+                 pass the `database` argument to query a different database",
                 token.text
+            ));
+        }
+        if qualified && let Some(allowed) = allowed_tables {
+            let table = tokens
+                .get(index + 1)
+                .map(|next| next.text.as_str())
+                .unwrap_or_default();
+            if !allowed
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(table))
+            {
+                return Err(format!(
+                    "`{}.{table}` is not an allowed metadata table in {dialect_name} read-only \
+                     SQL probes",
+                    token.text
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_clickhouse_whitespace(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{180E}' | '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{FEFF}'
+    )
+}
+
+/// Fails closed for ClickHouse probes: every `a.b` reference must use a table name, table alias,
+/// or CTE defined by the probe, or an allowlisted `system` table. This rejects cross-database
+/// references hidden behind clause-keyword aliases, nested `FROM`-first subqueries, or function
+/// calls such as `in(...)` without relying on tracking every table-list position.
+fn validate_clickhouse_references(tokens: &[Token]) -> Result<(), String> {
+    let mut known = Vec::new();
+    collect_clickhouse_cte_names(tokens, &mut known);
+    collect_clickhouse_relation_names(tokens, &mut known);
+    for window in tokens.windows(3) {
+        if window[0].kind != TokenKind::Ident
+            || window[1].kind != TokenKind::Dot
+            || window[2].kind != TokenKind::Ident
+        {
+            continue;
+        }
+        let qualifier = &window[0].text;
+        let member = &window[2].text;
+        let known_relation = known
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(qualifier));
+        let safe_system = qualifier.eq_ignore_ascii_case("system")
+            && CLICKHOUSE_SAFE_SYSTEM_TABLES
+                .iter()
+                .any(|table| table.eq_ignore_ascii_case(member));
+        if !known_relation && !safe_system {
+            return Err(format!(
+                "`{qualifier}.{member}` is not allowed in ClickHouse read-only SQL probes; qualify \
+                 columns only through table aliases, CTEs, or allowed system tables"
             ));
         }
     }
     Ok(())
+}
+
+fn collect_clickhouse_cte_names(tokens: &[Token], known: &mut Vec<String>) {
+    for index in 2..tokens.len().saturating_sub(1) {
+        let token = &tokens[index];
+        if token.kind != TokenKind::Ident || token.quoted || !token.text.eq_ignore_ascii_case("AS")
+        {
+            continue;
+        }
+        if tokens.get(index + 1).map(|next| next.kind) != Some(TokenKind::LParen) {
+            continue;
+        }
+        let Some(name) = tokens.get(index - 1) else {
+            continue;
+        };
+        if name.kind != TokenKind::Ident {
+            continue;
+        }
+        let Some(introducer) = tokens.get(index - 2) else {
+            continue;
+        };
+        let introduced = introducer.kind == TokenKind::Comma
+            || (introducer.kind == TokenKind::Ident
+                && !introducer.quoted
+                && introducer.text.eq_ignore_ascii_case("WITH"));
+        if introduced {
+            known.push(name.text.clone());
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ClickHouseRelationLevel {
+    in_from: bool,
+    expect_table: bool,
+    after_table: bool,
+}
+
+fn is_clickhouse_relation_boundary(token: &Token) -> bool {
+    if token.quoted {
+        return false;
+    }
+    matches!(
+        token.text.to_ascii_uppercase().as_str(),
+        "WHERE"
+            | "PREWHERE"
+            | "GROUP"
+            | "HAVING"
+            | "ORDER"
+            | "LIMIT"
+            | "OFFSET"
+            | "SETTINGS"
+            | "FORMAT"
+            | "UNION"
+            | "QUALIFY"
+            | "WINDOW"
+            | "SAMPLE"
+            | "JOIN"
+            | "STRAIGHT_JOIN"
+            | "INNER"
+            | "LEFT"
+            | "RIGHT"
+            | "FULL"
+            | "CROSS"
+            | "OUTER"
+            | "ARRAY"
+            | "ASOF"
+            | "ANY"
+            | "ALL"
+            | "ON"
+            | "USING"
+            | "FINAL"
+            | "AS"
+            | "SELECT"
+            | "FROM"
+    )
+}
+
+fn collect_clickhouse_relation_names(tokens: &[Token], known: &mut Vec<String>) {
+    let mut stack: Vec<ClickHouseRelationLevel> = Vec::new();
+    let mut level = ClickHouseRelationLevel::default();
+    let mut index = 0usize;
+    while let Some(token) = tokens.get(index) {
+        match token.kind {
+            TokenKind::LParen => {
+                stack.push(ClickHouseRelationLevel {
+                    in_from: level.in_from,
+                    expect_table: false,
+                    after_table: level.after_table || level.expect_table,
+                });
+                level = ClickHouseRelationLevel::default();
+                index += 1;
+                continue;
+            }
+            TokenKind::RParen => {
+                level = stack.pop().unwrap_or_default();
+                index += 1;
+                continue;
+            }
+            TokenKind::Comma => {
+                if level.in_from {
+                    level.expect_table = true;
+                    level.after_table = false;
+                }
+                index += 1;
+                continue;
+            }
+            _ => {}
+        }
+        let previous_is_dot = index
+            .checked_sub(1)
+            .and_then(|previous| tokens.get(previous))
+            .is_some_and(|previous| previous.kind == TokenKind::Dot);
+        if level.expect_table && token.kind == TokenKind::Ident {
+            let qualified = tokens
+                .get(index + 1)
+                .is_some_and(|next| next.kind == TokenKind::Dot)
+                && tokens
+                    .get(index + 2)
+                    .is_some_and(|next| next.kind == TokenKind::Ident);
+            if qualified {
+                index += 3;
+            } else {
+                known.push(token.text.clone());
+                index += 1;
+            }
+            level.expect_table = false;
+            level.after_table = true;
+            continue;
+        }
+        if level.after_table && token.kind == TokenKind::Ident && !previous_is_dot {
+            if !token.quoted && token.text.eq_ignore_ascii_case("AS") {
+                if let Some(alias) = tokens.get(index + 1)
+                    && alias.kind == TokenKind::Ident
+                {
+                    known.push(alias.text.clone());
+                    index += 2;
+                } else {
+                    index += 1;
+                }
+                level.after_table = false;
+                continue;
+            }
+            if !is_clickhouse_relation_boundary(token) {
+                known.push(token.text.clone());
+                level.after_table = false;
+                index += 1;
+                continue;
+            }
+            level.after_table = false;
+        }
+        if token.kind == TokenKind::Ident && !token.quoted && !previous_is_dot {
+            match token.text.to_ascii_uppercase().as_str() {
+                "FROM" | "JOIN" | "STRAIGHT_JOIN" => {
+                    if !level.expect_table {
+                        level.in_from = true;
+                        level.expect_table = true;
+                        level.after_table = false;
+                    }
+                }
+                "WHERE" | "PREWHERE" | "GROUP" | "HAVING" | "ORDER" | "LIMIT" | "OFFSET"
+                | "SETTINGS" | "FORMAT" | "UNION" | "QUALIFY" | "WINDOW" | "SAMPLE" => {
+                    level.in_from = false;
+                    level.expect_table = false;
+                    level.after_table = false;
+                }
+                "ON" | "USING" => {
+                    level.expect_table = false;
+                    level.after_table = false;
+                }
+                _ => {}
+            }
+        }
+        index += 1;
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -358,9 +704,45 @@ fn tokenize(sql: &str, dialect: Dialect) -> Vec<Token> {
             index = offsets.partition_point(|offset| *offset < end);
             continue;
         }
-        if current.is_whitespace() {
+        if current.is_whitespace()
+            || (dialect == Dialect::ClickHouse && is_clickhouse_whitespace(current))
+        {
             index += 1;
             continue;
+        }
+        if dialect == Dialect::ClickHouse
+            && let Some(span) = scan_clickhouse_span(sql.as_bytes(), offsets[index])
+        {
+            let start = offsets[index];
+            match span.kind {
+                ClickHouseSpanKind::Comment => {
+                    // Broken or ambiguous regions are rejected by the read-only guard.
+                    if span.end <= start {
+                        index += 1;
+                    } else {
+                        index = offsets.partition_point(|offset| *offset < span.end);
+                    }
+                    continue;
+                }
+                ClickHouseSpanKind::String => {
+                    index = offsets.partition_point(|offset| *offset < span.end);
+                    continue;
+                }
+                ClickHouseSpanKind::QuotedIdent => {
+                    let content_end = span.end.saturating_sub(usize::from(span.closed));
+                    let content = sql
+                        .get(start + 1..content_end)
+                        .unwrap_or_default()
+                        .to_string();
+                    tokens.push(Token {
+                        kind: TokenKind::Ident,
+                        text: content,
+                        quoted: true,
+                    });
+                    index = offsets.partition_point(|offset| *offset < span.end);
+                    continue;
+                }
+            }
         }
         if dialect == Dialect::MySql
             && let Some(span) = scan_mysql_span(sql.as_bytes(), offsets[index])
@@ -492,7 +874,8 @@ fn tokenize(sql: &str, dialect: Dialect) -> Vec<Token> {
             while index < chars.len()
                 && (chars[index].is_alphanumeric()
                     || matches!(chars[index], '_' | '$' | '@')
-                    || (chars[index] == '#' && dialect != Dialect::MySql))
+                    || (chars[index] == '#'
+                        && !matches!(dialect, Dialect::MySql | Dialect::ClickHouse)))
             {
                 index += 1;
             }
@@ -691,7 +1074,9 @@ fn validate_functions(tokens: &[Token], dialect: Dialect) -> Result<(), String> 
 
         let allowed_function = ALLOWED_FUNCTIONS.contains(&function_upper.as_str())
             || (dialect == Dialect::MySql
-                && MYSQL_ALLOWED_FUNCTIONS.contains(&function_upper.as_str()));
+                && MYSQL_ALLOWED_FUNCTIONS.contains(&function_upper.as_str()))
+            || (dialect == Dialect::ClickHouse
+                && CLICKHOUSE_ALLOWED_FUNCTIONS.contains(&function_upper.as_str()));
         let safe_qualifier = chain.len() == 1
             || chain[..chain.len() - 1].iter().all(|part| {
                 SAFE_FUNCTION_SCHEMAS.contains(&part.text.to_ascii_uppercase().as_str())
@@ -1082,6 +1467,84 @@ const ALLOWED_FUNCTIONS: &[&str] = &[
     "GEN_RANDOM_UUID",
 ];
 
+/// Read-only built-ins that only exist in ClickHouse.
+///
+/// Functions with external side effects (`file`, `url`, `remote`, `jdbc`, `sleep`) are left out
+/// on purpose.
+const CLICKHOUSE_ALLOWED_FUNCTIONS: &[&str] = &[
+    "TOSTRING",
+    "TOINT8",
+    "TOINT16",
+    "TOINT32",
+    "TOINT64",
+    "TOINT128",
+    "TOUINT8",
+    "TOUINT16",
+    "TOUINT32",
+    "TOUINT64",
+    "TOFLOAT32",
+    "TOFLOAT64",
+    "TODECIMAL",
+    "TOUUID",
+    "TODATE",
+    "TODATETIME",
+    "TODATETIME64",
+    "TOYYYYMM",
+    "TOYYYYMMDD",
+    "TOSTARTOFDAY",
+    "TOSTARTOFHOUR",
+    "TOSTARTOFWEEK",
+    "TOSTARTOFMONTH",
+    "TOSTARTOFQUARTER",
+    "TOSTARTOFYEAR",
+    "TOSTARTOFINTERVAL",
+    "TOTIMEZONE",
+    "TOTYPENAME",
+    "FORMATDATETIME",
+    "PARSEDATETIMEBESTEFFORT",
+    "DATEDIFF",
+    "DATESUB",
+    "DATEADD",
+    "TUNIXTIMESTAMP",
+    "FROMUNIXTIMESTAMP",
+    "UNIX_TIMESTAMP",
+    "GROUPARRAY",
+    "UNIQ",
+    "UNIQEXACT",
+    "UNIQCOMBINED",
+    "ARGMAX",
+    "ARGMIN",
+    "ANY",
+    "ANYLAST",
+    "MEDIAN",
+    "QUANTILE",
+    "COUNTIF",
+    "SUMIF",
+    "AVGIF",
+    "MINIF",
+    "MAXIF",
+    "MULTIIF",
+    "ARRAYJOIN",
+    "ARRAYMAP",
+    "ARRAYFILTER",
+    "SPLITBYCHAR",
+    "SPLITBYSTRING",
+    "HAS",
+    "EMPTY",
+    "NOTEMPTY",
+    "POSITIONCASEINSENSITIVE",
+    "MATCH",
+    "ACCURATECAST",
+    "STARTSWITH",
+    "ENDSWITH",
+    "VERSION",
+    "CURRENTDATABASE",
+    "HOSTNAME",
+    "JSONEXTRACTSTRING",
+    "JSONEXTRACTINT",
+    "FORMATREADABLESIZE",
+];
+
 /// Read-only built-ins that only exist in MySQL and MariaDB.
 ///
 /// `SLEEP`, `BENCHMARK`, `GET_LOCK`, `LOAD_FILE` and similar functions are left out on purpose.
@@ -1401,6 +1864,82 @@ mod tests {
         assert!(is_permission_denied_error(
             "SELECT command denied to user 'app'@'%' for table 'users'"
         ));
+    }
+
+    #[test]
+    fn clickhouse_probes_follow_clickhouse_rules() {
+        let check = |sql: &str| validate_probe_sql(sql, Dialect::ClickHouse);
+        for sql in [
+            "SELECT id, `name` FROM events WHERE id = 1",
+            "SELECT count(), uniq(user_id), toStartOfHour(ts) FROM events GROUP BY toStartOfHour(ts)",
+            "SELECT * FROM system.tables WHERE database = currentDatabase()",
+            "SELECT * FROM system.columns WHERE database = currentDatabase()",
+            "SELECT * FROM system.parts LIMIT 10",
+            "SELECT * FROM system.settings",
+            "SELECT * FROM \"events\" LIMIT 10",
+            "SELECT * FROM events WHERE id IN (events.id, 2)",
+            "SELECT EXTRACT(YEAR FROM events.created_at) FROM events",
+            "SELECT e.id FROM events AS e",
+            "SELECT t.name FROM system.tables AS t",
+            "SELECT 1 # SLEEP(3)",
+            "SELECT 1 -- comment\n",
+            "SELECT 'a\\'b' AS s",
+            "SELECT $$'DROP TABLE x'$$ AS s",
+            "SELECT $tag$sleep(3)$tag$ AS s",
+            "SELECT $1$abc$1$ AS s",
+            "SELECT $123$abc$123$ AS s",
+            "SELECT 1 // SLEEP(3)",
+            "WITH totals AS (SELECT team_id, count() AS n FROM events GROUP BY team_id) SELECT * FROM totals",
+        ] {
+            check(sql).unwrap_or_else(|err| panic!("expected `{sql}` to be allowed, got {err}"));
+        }
+        for sql in [
+            "SELECT * FROM other.events",
+            "SELECT * FROM `other` . `events`",
+            "SELECT * FROM events WHERE id IN other.events",
+            "SELECT * FROM events WHERE id IN (secret_db.users)",
+            "SELECT 1 IN (secret_db.t)",
+            "SELECT * FROM events WHERE id IN (secret_db.t)",
+            "SELECT * FROM t AS limit, secret_db.users",
+            "SELECT substring((FROM secret_db.t SELECT max(x)), 1, 50)",
+            "SELECT count() FROM t WHERE in(id, secret_db.users)",
+            "SELECT foo.id FROM events",
+            "SELECT 1 AS secret_db, secret_db.users FROM events",
+            "SELECT $a-b$'sleep(3)'$a-b$ AS s",
+            "SELECT $\n$'sleep(3)'$\n$ AS s",
+            "WITH 1 AS y FROM other.events SELECT y",
+            "SELECT (FROM other.events SELECT max(id))",
+            "SELECT * FROM system.query_log",
+            "SELECT * FROM system.processes",
+            "SELECT url\u{200B}('http://example.com')",
+            "SELECT * FROM secret_db\u{200B}.events",
+            "SELECT * FROM secret_db\u{FEFF}.events",
+            "SELECT 1; SELECT 2",
+            "SELECT * FROM events INTO OUTFILE '/tmp/x'",
+            "SELECT sleep(3)",
+            "SELECT * FROM db.tbl.extra",
+            "SELECT 1 /* outer /* inner */ */",
+            "UPDATE events SET value = 1",
+            "SELECT file('/etc/passwd')",
+            "SELECT $$'$$, sleep(3) --'",
+            "SELECT $$'$$ AS x FROM secret_db.t --'",
+            "SELECT $tag$'$tag$ AS x FROM secret_db.t --'",
+            "SELECT $1$'$1$ INTO OUTFILE '/tmp/x' --'",
+            "SELECT $1$'$1$; DROP TABLE t --'",
+            "SELECT $1$'$1$ AS x FROM secret_db.t --'",
+            "SELECT $1$'$1$, sleep(3) --'",
+            "SELECT $a-b$'$a-b$ AS x FROM secret_db.t --'",
+            "SELECT $a-b$'$a-b$, sleep(3) --'",
+            "SELECT $1$unterminated",
+            "SELECT $$unterminated",
+            "SELECT ‘x’ INTO OUTFILE '/tmp/x'",
+            "SELECT “x” INTO OUTFILE '/tmp/x'",
+            "SELECT 1 // comment\n; SELECT 2",
+            "SELECT * FROM events WHERE x = 'unterminated",
+        ] {
+            assert!(check(sql).is_err(), "expected `{sql}` to be rejected");
+        }
+        validate_single_statement("SELECT 'a\\'; b' # ; c", Dialect::ClickHouse).unwrap();
     }
 
     #[test]

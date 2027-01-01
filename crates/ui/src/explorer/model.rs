@@ -380,6 +380,7 @@ fn service_kind_segment(kind: ServiceKind) -> &'static str {
         ServiceKind::Postgres => "postgres",
         ServiceKind::Mssql => "mssql",
         ServiceKind::MySql => "mysql",
+        ServiceKind::ClickHouse => "clickhouse",
         ServiceKind::Kubernetes => "kubernetes",
         ServiceKind::Redis => "redis",
         ServiceKind::RabbitMq => "rabbitmq",
@@ -401,6 +402,7 @@ fn root_kind_for_service(kind: ServiceKind) -> ResourceKind {
         ServiceKind::Postgres
         | ServiceKind::Mssql
         | ServiceKind::MySql
+        | ServiceKind::ClickHouse
         | ServiceKind::MongoDb
         | ServiceKind::Elasticsearch => ResourceKind::Other("Resource".to_string()),
     }

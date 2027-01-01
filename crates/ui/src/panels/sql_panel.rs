@@ -41,8 +41,8 @@ use kestrel_core::{
     CsvOptions, Dialect, EditBatch, EditOutcome, EditTarget, Editability, Environment,
     ExecutionPlan, ExplainMode, ExplainRequest, ObjectDetails, QueryRequest, ServiceKind,
     SingleTableQuery, SqlAssistMode, SqlAssistRequest, SqlAssistResponse, SqlProvider, TableRef,
-    TabularResult, compose_filter, key_predicate, parse_single_table_query, quote_ident,
-    quote_mysql_ident, quote_tsql_ident, select_preview_dialect,
+    TabularResult, compose_filter, key_predicate, parse_single_table_query, quote_clickhouse_ident,
+    quote_ident, quote_mysql_ident, quote_tsql_ident, select_preview_dialect,
 };
 use uuid::Uuid;
 
@@ -483,6 +483,7 @@ pub(crate) fn quote_object_parts(schema: &str, name: &str, dialect: Dialect) -> 
         Dialect::Postgres => quote_ident(part),
         Dialect::TSql => quote_tsql_ident(part),
         Dialect::MySql => quote_mysql_ident(part),
+        Dialect::ClickHouse => quote_clickhouse_ident(part),
     };
     if schema.trim().is_empty() {
         quote(name)
@@ -3809,6 +3810,7 @@ impl SqlPanel {
         match self.profile.kind {
             ServiceKind::Mssql => Dialect::TSql,
             ServiceKind::MySql => Dialect::MySql,
+            ServiceKind::ClickHouse => Dialect::ClickHouse,
             _ => Dialect::Postgres,
         }
     }
@@ -4774,9 +4776,10 @@ impl SqlPanel {
             .gap_1p5()
             .items_center()
             .child(run_control)
-            // The MySQL provider has no execution plans yet.
+            // The MySQL and ClickHouse providers have no execution plans yet.
             .children(
-                (self.dialect() != Dialect::MySql).then(|| self.render_explain_menu(can_run, cx)),
+                (!matches!(self.dialect(), Dialect::MySql | Dialect::ClickHouse))
+                    .then(|| self.render_explain_menu(can_run, cx)),
             )
             .child(self.render_execution_mode_menu(cx))
             .child(toolbar_divider(theme.border))

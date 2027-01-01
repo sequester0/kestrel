@@ -375,6 +375,8 @@ mod tests {
         state.move_down();
         assert_eq!(state.selected_kind(), ServiceKind::MySql);
         state.move_down();
+        assert_eq!(state.selected_kind(), ServiceKind::ClickHouse);
+        state.move_down();
         assert_eq!(state.selected_kind(), ServiceKind::MongoDb);
         state.move_down();
         assert_eq!(state.selected_kind(), ServiceKind::Elasticsearch);
@@ -384,7 +386,11 @@ mod tests {
         state.move_up();
         assert_eq!(state.selected_kind(), ServiceKind::MongoDb);
         state.move_up();
+        assert_eq!(state.selected_kind(), ServiceKind::ClickHouse);
         state.move_up();
+        assert_eq!(state.selected_kind(), ServiceKind::MySql);
+        state.move_up();
+        assert_eq!(state.selected_kind(), ServiceKind::Mssql);
         state.move_up();
         assert_eq!(state.selected_kind(), ServiceKind::Postgres);
         state.move_up();
@@ -396,13 +402,13 @@ mod tests {
     #[test]
     fn select_highlights_the_chosen_index_and_ignores_out_of_range() {
         let mut state = ServicePickerState::new();
-        state.select(7);
-        assert!(state.is_selected(7));
+        state.select(8);
+        assert!(state.is_selected(8));
         assert_eq!(state.selected_kind(), ServiceKind::Minio);
         state.select(99);
-        assert_eq!(state.selected(), 7);
+        assert_eq!(state.selected(), 8);
 
         state.select(3);
-        assert_eq!(state.selected_kind(), ServiceKind::MongoDb);
+        assert_eq!(state.selected_kind(), ServiceKind::ClickHouse);
     }
 }

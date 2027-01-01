@@ -2189,6 +2189,7 @@ fn context_items(
                     ServiceKind::Postgres
                         | ServiceKind::Mssql
                         | ServiceKind::MySql
+                        | ServiceKind::ClickHouse
                         | ServiceKind::MongoDb
                 )
             {

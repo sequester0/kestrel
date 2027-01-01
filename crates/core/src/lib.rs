@@ -6,6 +6,7 @@
 
 pub mod agent;
 pub mod ai;
+pub mod clickhouse_lex;
 pub mod diagram;
 pub mod document;
 pub mod error;
@@ -103,8 +104,8 @@ pub use sql_guard::{
     ensure_read_only_dialect, is_read_only_dialect, split_batches,
 };
 pub use sql_util::{
-    identifier_at, parse_object_name, quote_ident, quote_mysql_ident, quote_tsql_ident,
-    select_preview, select_preview_dialect,
+    identifier_at, parse_object_name, quote_clickhouse_ident, quote_ident, quote_mysql_ident,
+    quote_tsql_ident, select_preview, select_preview_dialect,
 };
 pub use ssh::{SshHostKey, SshHostKeyStore, SshStage};
 pub use storage::{

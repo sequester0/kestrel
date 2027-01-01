@@ -7,11 +7,12 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::clickhouse_lex::{ClickHouseSpanKind, scan_clickhouse_span};
 use crate::error::{CoreError, CoreResult};
 use crate::mysql_lex::{MySqlSpanKind, scan_mysql_span};
 use crate::provider::CellValue;
 use crate::sql_guard::{Dialect, ensure_read_only_dialect};
-use crate::sql_util::{quote_ident, quote_mysql_ident, quote_tsql_ident};
+use crate::sql_util::{quote_clickhouse_ident, quote_ident, quote_mysql_ident, quote_tsql_ident};
 
 /// Coarse value classification used to choose safe SQL rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,6 +194,35 @@ fn tokenize_gate_sql(sql: &str, dialect: Dialect) -> Result<Vec<SpannedToken>, S
 
         if current.is_whitespace() {
             index += 1;
+            continue;
+        }
+
+        if dialect == Dialect::ClickHouse
+            && let Some(span) = scan_clickhouse_span(sql.as_bytes(), offsets[index])
+        {
+            let start = offsets[index];
+            if !span.closed {
+                return Err("unterminated string, identifier or comment".to_string());
+            }
+            if span.ambiguous {
+                return Err("nested block comments are not supported".to_string());
+            }
+            let token = match span.kind {
+                ClickHouseSpanKind::String => Some(Token::Literal),
+                ClickHouseSpanKind::QuotedIdent => Some(Token::QuotedIdent(
+                    sql[start + 1..span.end - 1]
+                        .replace("``", "`")
+                        .replace("\"\"", "\""),
+                )),
+                ClickHouseSpanKind::Comment => None,
+            };
+            if let Some(token) = token {
+                tokens.push(SpannedToken {
+                    token,
+                    span: start..span.end,
+                });
+            }
+            index = offsets.partition_point(|offset| *offset < span.end);
             continue;
         }
 
@@ -536,6 +566,9 @@ pub struct SingleTableQuery {
 
 /// Parses a fail-closed allow-listed single-table `SELECT` and records splice offsets.
 pub fn parse_single_table_query(sql: &str, dialect: Dialect) -> Result<SingleTableQuery, String> {
+    if dialect == Dialect::ClickHouse {
+        return Err("inline editing is not supported for ClickHouse".to_string());
+    }
     let mut tokens = tokenize_gate_sql(sql, dialect)?;
     if tokens.is_empty() {
         return Err("query is empty".to_string());
@@ -889,6 +922,9 @@ pub fn key_predicate(
     pairs: &[(&str, &str, &CellValue)],
     dialect: Dialect,
 ) -> Result<String, String> {
+    if dialect == Dialect::ClickHouse {
+        return Err("inline editing is not supported for ClickHouse".to_string());
+    }
     let mut predicates = Vec::with_capacity(pairs.len());
     for (column, sql_type, value) in pairs {
         let literal = match value {
@@ -901,7 +937,7 @@ pub fn key_predicate(
                         "'false'".to_string()
                     }
                 }
-                Dialect::TSql | Dialect::MySql => {
+                Dialect::TSql | Dialect::MySql | Dialect::ClickHouse => {
                     if *value {
                         "1".to_string()
                     } else {
@@ -935,6 +971,7 @@ pub fn key_predicate(
                         Some(number) => number.to_string(),
                         None => mysql_literal(text),
                     },
+                    Dialect::ClickHouse => pg_literal(text),
                 }
             }
             CellValue::Null => return Err("NULL key values are not supported".to_string()),
@@ -1175,6 +1212,11 @@ fn old_cell_text(cell: &CellValue) -> CoreResult<Arc<str>> {
 
 /// Builds the parameterized `UPDATE` for one row edit.
 pub fn build_update(target: &EditTarget, row: &RowEdit) -> CoreResult<UpdateStatement> {
+    if target.dialect == Dialect::ClickHouse {
+        return Err(CoreError::Unsupported(
+            "inline editing is not supported for ClickHouse",
+        ));
+    }
     validate_row_shape(target, row)?;
 
     let mut assignments = Vec::with_capacity(row.cells.len());
@@ -1252,6 +1294,8 @@ pub fn build_update(target: &EditTarget, row: &RowEdit) -> CoreResult<UpdateStat
         // A MySQL schema is the database itself; without one the current database applies.
         Dialect::MySql if target.schema.is_empty() => vec![target.table.clone()],
         Dialect::MySql => vec![target.schema.clone(), target.table.clone()],
+        Dialect::ClickHouse if target.schema.is_empty() => vec![target.table.clone()],
+        Dialect::ClickHouse => vec![target.schema.clone(), target.table.clone()],
     };
 
     Ok(UpdateStatement {
@@ -1273,14 +1317,14 @@ impl Renderer<'_> {
             Self::Preview => match value {
                 CellValue::Null => "NULL".to_string(),
                 CellValue::Text(text) | CellValue::Other(text) => match dialect {
-                    Dialect::Postgres => pg_literal(text),
+                    Dialect::Postgres | Dialect::ClickHouse => pg_literal(text),
                     Dialect::TSql => tsql_literal(text),
                     Dialect::MySql => mysql_literal(text),
                 },
                 other => {
                     let text = other.to_string();
                     match dialect {
-                        Dialect::Postgres => pg_literal(&text),
+                        Dialect::Postgres | Dialect::ClickHouse => pg_literal(&text),
                         Dialect::TSql => tsql_literal(&text),
                         Dialect::MySql => mysql_literal(&text),
                     }
@@ -1292,7 +1336,7 @@ impl Renderer<'_> {
                 match dialect {
                     Dialect::Postgres => format!("${index}"),
                     Dialect::TSql => format!("@P{index}"),
-                    Dialect::MySql => "?".to_string(),
+                    Dialect::MySql | Dialect::ClickHouse => "?".to_string(),
                 }
             }
         }
@@ -1487,6 +1531,7 @@ fn quote_identifier(dialect: Dialect, identifier: &str) -> String {
         Dialect::Postgres => quote_ident(identifier),
         Dialect::TSql => quote_tsql_ident(identifier),
         Dialect::MySql => quote_mysql_ident(identifier),
+        Dialect::ClickHouse => quote_clickhouse_ident(identifier),
     }
 }
 
