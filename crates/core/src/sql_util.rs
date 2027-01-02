@@ -5,6 +5,7 @@
 
 use crate::mysql_lex::{MySqlSpanKind, scan_mysql_span};
 use crate::provider::TableRef;
+use crate::snowflake_lex::{SnowflakeSpanKind, scan_snowflake_span};
 use crate::sql_guard::Dialect;
 
 /// Quotes a SQL identifier with double quotes, doubling any embedded double quote.
@@ -61,7 +62,7 @@ pub fn select_preview(table: &TableRef, limit: usize) -> String {
 /// its own way.
 pub fn select_preview_dialect(table: &TableRef, limit: usize, dialect: Dialect) -> String {
     match dialect {
-        Dialect::Postgres => select_preview(table, limit),
+        Dialect::Postgres | Dialect::Snowflake => select_preview(table, limit),
         Dialect::TSql => match &table.schema {
             Some(schema) => format!(
                 "SELECT TOP ({limit}) * FROM {}.{}",
@@ -139,6 +140,7 @@ fn parse_identifier_part(input: &str, dialect: Dialect) -> Option<(String, &str)
             let part = &input[..end];
             let part = match dialect {
                 Dialect::Postgres => part.to_lowercase(),
+                Dialect::Snowflake => part.to_ascii_uppercase(),
                 Dialect::TSql | Dialect::MySql => part.to_string(),
             };
             Some((part, &input[end..]))
@@ -182,7 +184,7 @@ fn is_bare_identifier_start(ch: char, dialect: Dialect) -> bool {
 fn is_bare_identifier_continue(ch: char, dialect: Dialect) -> bool {
     ch.is_alphanumeric()
         || matches!(ch, '_' | '$')
-        || (dialect != Dialect::MySql && ch == '#')
+        || (!matches!(dialect, Dialect::MySql | Dialect::Snowflake) && ch == '#')
         || (dialect == Dialect::TSql && ch == '@')
 }
 
@@ -216,6 +218,21 @@ pub fn identifier_at(
             && let Some(span) = scan_mysql_span(bytes, index)
         {
             if span.kind == MySqlSpanKind::QuotedIdent && span.closed {
+                tokens.push(IdentToken {
+                    start: index,
+                    end: span.end,
+                });
+            } else {
+                forbidden.push(index..span.end);
+            }
+            index = span.end;
+            continue;
+        }
+
+        if dialect == Dialect::Snowflake
+            && let Some(span) = scan_snowflake_span(bytes, index)
+        {
+            if span.kind == SnowflakeSpanKind::QuotedIdent && span.closed {
                 tokens.push(IdentToken {
                     start: index,
                     end: span.end,
@@ -739,5 +756,31 @@ mod tests {
             None
         );
         assert_eq!(identifier_at(sql, sql.len() - 1, Dialect::MySql), None);
+    }
+
+    #[test]
+    fn snowflake_identifiers_use_double_quotes_and_fold_unquoted_names() {
+        assert_eq!(
+            select_preview_dialect(&table(Some("Public"), "Orders"), 25, Dialect::Snowflake),
+            r#"SELECT * FROM "Public"."Orders" LIMIT 25"#
+        );
+        assert_eq!(
+            parse_object_name("app.orders", Dialect::Snowflake),
+            Some(vec!["APP".to_string(), "ORDERS".to_string()])
+        );
+        assert_eq!(
+            parse_object_name("\"app\".\"orders\"", Dialect::Snowflake),
+            Some(vec!["app".to_string(), "orders".to_string()])
+        );
+        assert_eq!(parse_object_name("`orders`", Dialect::Snowflake), None);
+        let sql = "SELECT 1 // users\n, $$users$$, \"users\" FROM shop.users";
+        assert_eq!(
+            identifier_at(sql, sql.rfind("shop").unwrap() + 1, Dialect::Snowflake),
+            Some(sql.rfind("shop").unwrap()..sql.len())
+        );
+        assert_eq!(
+            identifier_at(sql, sql.find("users").unwrap() + 1, Dialect::Snowflake),
+            None
+        );
     }
 }

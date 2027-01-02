@@ -1,0 +1,20 @@
+[package]
+name = "kestrel-provider-snowflake"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kestrel-core.workspace = true
+kestrel-provider-http.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "time", "sync"] }
+async-trait.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ring.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "net", "io-util"] }

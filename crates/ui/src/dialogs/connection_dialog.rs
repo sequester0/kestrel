@@ -98,7 +98,7 @@ fn password_is_optional_for(kind: ServiceKind, username: &str) -> bool {
 
 /// Whether token sign-in of `kind` has no use for a username.
 fn hides_token_username(kind: ServiceKind) -> bool {
-    kind == ServiceKind::Elasticsearch
+    matches!(kind, ServiceKind::Elasticsearch | ServiceKind::Snowflake)
 }
 
 /// Whether the keyring entry referenced by an edited profile is known to exist.
@@ -1943,6 +1943,7 @@ fn service_subtitle(kind: ServiceKind) -> &'static str {
         ServiceKind::MySql => "MySQL / MariaDB · Relational Database",
         ServiceKind::MongoDb => "MongoDB · Document Store",
         ServiceKind::Elasticsearch => "Elasticsearch · Search Engine",
+        ServiceKind::Snowflake => "Snowflake · Cloud Data Warehouse",
         ServiceKind::Redis => "Redis · Key-Value Store",
         ServiceKind::RabbitMq => "RabbitMQ · Message Broker",
         ServiceKind::Minio => "MinIO · Object Storage",
@@ -2060,7 +2061,9 @@ impl Render for ConnectionDialogView {
         let username_text = self.inputs.username.read(cx).value().to_string();
         let password_optional =
             auth_kind == AuthKind::Credentials && password_is_optional_for(kind, &username_text);
-        let password_label = if password_optional {
+        let password_label = if kind == ServiceKind::Snowflake {
+            "Private key (PEM)"
+        } else if password_optional {
             "Password (optional)"
         } else {
             "Password"
@@ -2403,6 +2406,8 @@ impl Render for ConnectionDialogView {
                 .child(labeled(
                     if kind == ServiceKind::Elasticsearch {
                         "API key"
+                    } else if kind == ServiceKind::Snowflake {
+                        "OAuth / PAT token"
                     } else {
                         "Token"
                     },
@@ -3131,7 +3136,8 @@ mod tests {
                 | ServiceKind::RabbitMq
                 | ServiceKind::Minio
                 | ServiceKind::MongoDb
-                | ServiceKind::Elasticsearch => AuthKind::Credentials,
+                | ServiceKind::Elasticsearch
+                | ServiceKind::Snowflake => AuthKind::Credentials,
                 ServiceKind::Kubernetes => AuthKind::Kubeconfig,
                 ServiceKind::Jenkins => AuthKind::ApiToken,
             };

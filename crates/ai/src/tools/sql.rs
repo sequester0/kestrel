@@ -210,6 +210,8 @@ fn escape_like_literal(term: &str, dialect: Dialect) -> String {
             '\'' => escaped.push_str("''"),
             // Whether a backslash escapes depends on the SQL mode, so match any character instead.
             '\\' if dialect == Dialect::MySql => escaped.push('_'),
+            // Snowflake string literals treat backslash as an escape.
+            '\\' if dialect == Dialect::Snowflake => escaped.push_str("\\\\"),
             other => escaped.push(other),
         }
     }
@@ -229,6 +231,10 @@ fn column_search_sql(dialect: Dialect, terms: &[String]) -> String {
                 Dialect::TSql => format!(
                     "(LOWER(TABLE_NAME) LIKE N'%{literal}%' ESCAPE '!' OR \
                      LOWER(COLUMN_NAME) LIKE N'%{literal}%' ESCAPE '!')"
+                ),
+                Dialect::Snowflake => format!(
+                    "(lower(table_name) LIKE '%{literal}%' ESCAPE '!' OR \
+                     lower(column_name) LIKE '%{literal}%' ESCAPE '!')"
                 ),
             }
         })
@@ -255,6 +261,14 @@ fn column_search_sql(dialect: Dialect, terms: &[String]) -> String {
              WHERE LOWER(TABLE_SCHEMA) NOT IN (N'pg_catalog', N'information_schema', N'sys') \
              AND ({conditions}) \
              ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION"
+        ),
+        Dialect::Snowflake => format!(
+            "SELECT table_schema, table_name, column_name, data_type \
+             FROM information_schema.columns \
+             WHERE table_catalog = CURRENT_DATABASE() \
+             AND table_schema <> 'INFORMATION_SCHEMA' \
+             AND ({conditions}) \
+             ORDER BY table_schema, table_name, ordinal_position LIMIT 200"
         ),
     }
 }
@@ -647,6 +661,14 @@ fn safe_activity_sql(dialect: Dialect) -> &'static str {
              ORDER BY time DESC \
              LIMIT 50"
         }
+        Dialect::Snowflake => {
+            "SELECT query_id AS session_id, user_name AS login_name, \
+             total_elapsed_time AS query_age, execution_status AS status \
+             FROM information_schema.query_history \
+             WHERE database_name = CURRENT_DATABASE() \
+             ORDER BY start_time DESC \
+             LIMIT 50"
+        }
     }
 }
 
@@ -680,6 +702,15 @@ fn activity_sql(dialect: Dialect, include_query_text: bool) -> &'static str {
              FROM information_schema.processlist \
              WHERE id <> CONNECTION_ID() AND command NOT IN ('Sleep', 'Daemon') \
              ORDER BY time DESC \
+             LIMIT 50"
+        }
+        Dialect::Snowflake => {
+            "SELECT query_id AS session_id, user_name AS login_name, \
+             database_name, total_elapsed_time AS query_age, \
+             execution_status AS status, LEFT(query_text, 300) AS query_text \
+             FROM information_schema.query_history \
+             WHERE database_name = CURRENT_DATABASE() \
+             ORDER BY start_time DESC \
              LIMIT 50"
         }
     }

@@ -254,7 +254,10 @@ pub(crate) fn panel_flavor_for(kind: ServiceKind, provider_registered: bool) -> 
         return PanelFlavor::Generic;
     }
     match kind {
-        ServiceKind::Postgres | ServiceKind::Mssql | ServiceKind::MySql => PanelFlavor::Sql,
+        ServiceKind::Postgres
+        | ServiceKind::Mssql
+        | ServiceKind::MySql
+        | ServiceKind::Snowflake => PanelFlavor::Sql,
         ServiceKind::Redis => PanelFlavor::Kv,
         ServiceKind::RabbitMq => PanelFlavor::Queue,
         ServiceKind::Minio => PanelFlavor::Bucket,

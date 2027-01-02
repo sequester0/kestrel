@@ -17,6 +17,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::mysql_lex::{MySqlSpanKind, MySqlWordKind, scan_mysql_span, scan_mysql_word};
 use crate::plan::ExplainMode;
 use crate::provider::QueryRequest;
+use crate::snowflake_lex::{SnowflakeSpanKind, scan_snowflake_span};
 
 /// SQL dialect whose read-only rules the guard applies.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,6 +31,9 @@ pub enum Dialect {
     /// MySQL and MariaDB.
     #[serde(rename = "mysql")]
     MySql,
+    /// Snowflake.
+    #[serde(rename = "snowflake")]
+    Snowflake,
 }
 
 /// Keywords that may start a read-only PostgreSQL statement.
@@ -48,6 +52,50 @@ const TSQL_ALLOWED_PREFIXES: &[&str] = &["SELECT", "WITH", "DECLARE", "SET", "PR
 /// Keywords that may start a read-only MySQL statement.
 const MYSQL_ALLOWED_PREFIXES: &[&str] = &[
     "SELECT", "WITH", "SHOW", "EXPLAIN", "DESCRIBE", "DESC", "VALUES", "TABLE",
+];
+
+/// Keywords that may start a read-only Snowflake statement.
+const SNOWFLAKE_ALLOWED_PREFIXES: &[&str] = &[
+    "SELECT", "WITH", "SHOW", "EXPLAIN", "DESCRIBE", "DESC", "VALUES",
+];
+
+/// Keywords that must never appear as standalone tokens in a read-only Snowflake statement.
+///
+/// Snowflake has no session-level read-only switch, so the guard is deliberately strict: writes,
+/// DDL, stage transfers, session/role changes, procedure execution and transaction control are
+/// rejected. `SYSTEM$...` functions are rejected separately by prefix.
+const SNOWFLAKE_FORBIDDEN_KEYWORDS: &[&str] = &[
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "MERGE",
+    "COPY",
+    "PUT",
+    "GET",
+    "REMOVE",
+    "CREATE",
+    "ALTER",
+    "DROP",
+    "TRUNCATE",
+    "RENAME",
+    "UNDROP",
+    "GRANT",
+    "REVOKE",
+    "USE",
+    "SET",
+    "UNSET",
+    "CALL",
+    "EXECUTE",
+    "EXEC",
+    "BEGIN",
+    "COMMIT",
+    "ROLLBACK",
+    "SAVEPOINT",
+    "TRANSACTION",
+    "INTO",
+    "CANCEL",
+    "SUSPEND",
+    "RESUME",
 ];
 
 /// Keywords that must never appear as standalone tokens in a read-only MySQL statement.
@@ -273,6 +321,18 @@ pub fn ensure_read_only_dialect(sql: &str, dialect: Dialect) -> CoreResult<()> {
     let cleaned = strip_literals_and_comments(sql, dialect, true)?;
     match dialect {
         Dialect::Postgres | Dialect::MySql => check_script(&cleaned, dialect),
+        Dialect::Snowflake => {
+            let statements = cleaned
+                .split(';')
+                .filter(|statement| !statement.trim().is_empty())
+                .count();
+            if statements > 1 {
+                return Err(CoreError::ReadOnlyViolation(
+                    "Snowflake statements must be submitted one at a time".into(),
+                ));
+            }
+            check_script(&cleaned, dialect)
+        }
         Dialect::TSql => split_batches(&cleaned)
             .into_iter()
             .try_for_each(|batch| check_script(batch, dialect)),
@@ -307,7 +367,7 @@ pub fn ensure_explainable(
     }
 
     match dialect {
-        Dialect::Postgres | Dialect::MySql => Ok(()),
+        Dialect::Postgres | Dialect::MySql | Dialect::Snowflake => Ok(()),
         Dialect::TSql => {
             if has_go_separator_line(sql) {
                 return Err(CoreError::Query(
@@ -474,6 +534,7 @@ fn check_script(cleaned: &str, dialect: Dialect) -> CoreResult<()> {
             Dialect::Postgres => POSTGRES_ALLOWED_PREFIXES,
             Dialect::TSql => TSQL_ALLOWED_PREFIXES,
             Dialect::MySql => MYSQL_ALLOWED_PREFIXES,
+            Dialect::Snowflake => SNOWFLAKE_ALLOWED_PREFIXES,
         };
         if !allowed.contains(&first.as_str()) {
             return Err(CoreError::ReadOnlyViolation(
@@ -485,6 +546,7 @@ fn check_script(cleaned: &str, dialect: Dialect) -> CoreResult<()> {
             Dialect::Postgres => check_postgres_statement(&tokens)?,
             Dialect::TSql => check_tsql_statement(&tokens)?,
             Dialect::MySql => check_mysql_statement(&tokens)?,
+            Dialect::Snowflake => check_snowflake_statement(&tokens)?,
         }
     }
 
@@ -526,6 +588,23 @@ fn check_postgres_statement(tokens: &[String]) -> CoreResult<()> {
         ));
     }
 
+    Ok(())
+}
+
+/// Applies the Snowflake-specific token rules.
+fn check_snowflake_statement(tokens: &[String]) -> CoreResult<()> {
+    for token in tokens {
+        if SNOWFLAKE_FORBIDDEN_KEYWORDS.contains(&token.as_str()) {
+            return Err(CoreError::ReadOnlyViolation(
+                "statement is not read-only".into(),
+            ));
+        }
+        if token.starts_with("SYSTEM$") {
+            return Err(CoreError::ReadOnlyViolation(
+                "statement is not read-only".into(),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -744,6 +823,9 @@ fn strip_literals_and_comments(sql: &str, dialect: Dialect, strict: bool) -> Cor
     if dialect == Dialect::MySql {
         return strip_mysql_literals_and_comments(sql);
     }
+    if dialect == Dialect::Snowflake {
+        return strip_snowflake_literals_and_comments(sql);
+    }
 
     let chars: Vec<char> = sql.chars().collect();
     let mut cleaned = String::with_capacity(sql.len());
@@ -898,6 +980,37 @@ fn strip_literals_and_comments(sql: &str, dialect: Dialect, strict: bool) -> Cor
         }
     }
 
+    Ok(cleaned)
+}
+
+/// Snowflake counterpart of [`strip_literals_and_comments`].
+///
+/// Comments and string literals become spaces; quoted identifiers become `__QIDENT__` so a quoted
+/// keyword cannot trip the forbidden-token list while a quoted first identifier is still visible.
+/// Unterminated regions, nested block comments and ambiguous Unicode quotes are rejected.
+fn strip_snowflake_literals_and_comments(sql: &str) -> CoreResult<String> {
+    let bytes = sql.as_bytes();
+    let mut cleaned = String::with_capacity(sql.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if let Some(span) = scan_snowflake_span(bytes, index) {
+            if !span.closed || span.ambiguous {
+                return Err(CoreError::ReadOnlyViolation(
+                    "statement is not read-only".into(),
+                ));
+            }
+            match span.kind {
+                SnowflakeSpanKind::Comment => cleaned.push(' '),
+                SnowflakeSpanKind::String => cleaned.push_str("''"),
+                SnowflakeSpanKind::QuotedIdent => cleaned.push_str("__QIDENT__"),
+            }
+            index = span.end;
+            continue;
+        }
+        let character = sql[index..].chars().next().expect("valid utf-8");
+        cleaned.push(character);
+        index += character.len_utf8();
+    }
     Ok(cleaned)
 }
 
@@ -1948,5 +2061,61 @@ mod tests {
             vec!["/* nested /* GO */ GO */ SELECT 1", "SELECT 2"]
         );
         assert_eq!(split_batches("-- GO\nSELECT 1"), vec!["-- GO\nSELECT 1"]);
+    }
+
+    #[test]
+    fn snowflake_allows_reads_and_blocks_writes_admin_and_stage_transfers() {
+        for sql in [
+            "SELECT * FROM PUBLIC.ORDERS",
+            "SHOW TABLES",
+            "DESCRIBE TABLE ORDERS",
+        ] {
+            assert!(
+                ensure_read_only_dialect(sql, Dialect::Snowflake).is_ok(),
+                "{sql}"
+            );
+        }
+        assert!(
+            ensure_read_only_dialect(
+                "SELECT 'DROP TABLE x; INSERT' AS text -- DELETE FROM x\n",
+                Dialect::Snowflake
+            )
+            .is_ok()
+        );
+        assert!(ensure_read_only_dialect("SELECT $$DROP TABLE x$$", Dialect::Snowflake).is_ok());
+        for sql in [
+            "INSERT INTO t VALUES (1)",
+            "UPDATE t SET x = 1",
+            "DELETE FROM t",
+            "CREATE TABLE t (x INT)",
+            "DROP TABLE t",
+            "COPY INTO t FROM @stage",
+            "PUT file:///tmp/a @stage",
+            "GET @stage file:///tmp",
+            "CALL my_procedure()",
+            "EXECUTE IMMEDIATE 'DROP TABLE t'",
+            "USE ROLE ACCOUNTADMIN",
+            "SET x = 1",
+            "SELECT 1; SELECT 2",
+            "SELECT * INTO new_table FROM t",
+            "SELECT SYSTEM$CANCEL_QUERY('abc')",
+        ] {
+            assert!(
+                ensure_read_only_dialect(sql, Dialect::Snowflake).is_err(),
+                "`{sql}` should be blocked"
+            );
+        }
+    }
+
+    #[test]
+    fn snowflake_rejects_ambiguous_lexical_regions() {
+        assert!(ensure_read_only_dialect("SELECT 'unterminated", Dialect::Snowflake).is_err());
+        assert!(
+            ensure_read_only_dialect("SELECT /* nested /* x */ y */ 1", Dialect::Snowflake)
+                .is_err()
+        );
+        assert!(
+            ensure_read_only_dialect("SELECT $bad-tag$x$bad-tag$", Dialect::Snowflake).is_err()
+        );
     }
 }

@@ -19,6 +19,7 @@ members = [
     "crates/providers/jenkins",
     "crates/providers/mongodb",
     "crates/providers/elasticsearch",
+    "crates/providers/snowflake",
 ]
 
 [workspace.package]
@@ -44,6 +45,7 @@ kestrel-provider-minio = { path = "crates/providers/minio" }
 kestrel-provider-jenkins = { path = "crates/providers/jenkins" }
 kestrel-provider-mongodb = { path = "crates/providers/mongodb" }
 kestrel-provider-elasticsearch = { path = "crates/providers/elasticsearch" }
+kestrel-provider-snowflake = { path = "crates/providers/snowflake" }
 gpui-kit = "1.0"
 gpui-component = { version = "1.0.0", default-features = false }
 hayro = "0.10"

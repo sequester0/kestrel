@@ -27,6 +27,7 @@ pub const SERVICE_GROUPS: [(&str, &[ServiceKind]); 3] = [
             ServiceKind::MySql,
             ServiceKind::MongoDb,
             ServiceKind::Elasticsearch,
+            ServiceKind::Snowflake,
         ],
     ),
     (
@@ -137,7 +138,8 @@ mod tests {
                 ServiceKind::Mssql,
                 ServiceKind::MySql,
                 ServiceKind::MongoDb,
-                ServiceKind::Elasticsearch
+                ServiceKind::Elasticsearch,
+                ServiceKind::Snowflake
             ]
         );
         assert_eq!(

@@ -33,6 +33,7 @@ body:
         - MySQL / MariaDB
         - MongoDB
         - Elasticsearch
+        - Snowflake
         - Redis
         - RabbitMQ
         - Kubernetes

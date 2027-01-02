@@ -25,6 +25,7 @@ kestrel-provider-minio.workspace = true
 kestrel-provider-jenkins.workspace = true
 kestrel-provider-mongodb.workspace = true
 kestrel-provider-elasticsearch.workspace = true
+kestrel-provider-snowflake.workspace = true
 gpui-kit.workspace = true
 async-trait.workspace = true
 tokio = { workspace = true, features = ["rt", "time", "sync", "macros"] }

@@ -37,6 +37,7 @@
 | **MySQL / MariaDB** | SQL console, database and table browser, inline cell editing, read-only mode, query cancellation |
 | **MongoDB** | Find & aggregation pipelines, table & Extended JSON views, document CRUD, Atlas SRV & replica sets |
 | **Elasticsearch** | Browse indices, aliases & data streams, Query DSL search with sort, field selection & paging (read-only), password or API key sign-in |
+| **Snowflake** | SQL console, database/schema/table/column explorer, key-pair JWT or token sign-in, read-only guard, query cancellation, Copilot metadata (read-only) |
 | **Redis** | Key browser, scanner, inspector, command runner |
 | **RabbitMQ** | Queues, exchanges, bindings, message peek/publish |
 | **Kubernetes** | Resources, live pod logs, embedded ConPTY/PTY terminal with isolated `KUBECONFIG`, external terminal launcher |
@@ -89,7 +90,7 @@ Open a specific demo view with `KESTREL_DEMO_VIEW`:
 KESTREL_DEMO_VIEW=mongodb cargo run -p kestrel -- --demo
 ```
 
-Supported views: `mongodb`, `terminal`, `logs`, `redis`, `rabbitmq`, `minio`, `jenkins`.
+Supported views: `mongodb`, `snowflake`, `terminal`, `logs`, `redis`, `rabbitmq`, `minio`, `jenkins`.
 
 ## Building from Source
 

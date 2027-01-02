@@ -1,9 +1,9 @@
 //! Demo providers used by `KESTREL_DEMO=1`.
 //!
 //! The demo mode replaces the network providers with deterministic in-process factories so the UI
-//! can be inspected without a live service. It seeds two Postgres profiles, one Kubernetes
-//! profile, the four Phase 2 services (Redis, RabbitMQ, MinIO and Jenkins) and MongoDB, and can
-//! stream realistic pod and build logs.
+//! can be inspected without a live service. It seeds two Postgres profiles, one Snowflake
+//! profile, one Kubernetes profile, the four Phase 2 services (Redis, RabbitMQ, MinIO and
+//! Jenkins) and MongoDB, and can stream realistic pod and build logs.
 
 pub mod ai;
 pub mod jenkins;
@@ -13,6 +13,7 @@ pub mod mongodb;
 pub mod postgres;
 pub mod rabbitmq;
 pub mod redis;
+pub mod snowflake;
 pub mod terminal;
 
 pub use ai::DemoAiAssistant;
@@ -23,6 +24,7 @@ pub use mongodb::DemoMongoDbFactory;
 pub use postgres::{DEMO_QUERY, DemoPostgresFactory};
 pub use rabbitmq::DemoRabbitMqFactory;
 pub use redis::DemoRedisFactory;
+pub use snowflake::{DEMO_QUERY as DEMO_SNOWFLAKE_QUERY, DemoSnowflakeFactory};
 pub use terminal::DemoTerminalBackend;
 
 use kestrel_core::ConnectionProfile;
@@ -36,6 +38,7 @@ pub fn profiles() -> Vec<ConnectionProfile> {
     profiles.push(minio::profile());
     profiles.push(jenkins::profile());
     profiles.push(mongodb::profile());
+    profiles.push(snowflake::profile());
     profiles
 }
 
@@ -48,7 +51,7 @@ mod tests {
     #[test]
     fn demo_profiles_cover_every_service_and_validate() {
         let profiles = profiles();
-        assert_eq!(profiles.len(), 8);
+        assert_eq!(profiles.len(), 9);
         let names: BTreeSet<&str> = profiles
             .iter()
             .map(|profile| profile.name.as_str())
@@ -69,6 +72,7 @@ mod tests {
             "storage-dev",
             "ci-dev",
             "catalog-dev",
+            "warehouse-dev",
         ] {
             assert!(names.contains(expected), "missing demo profile {expected}");
         }

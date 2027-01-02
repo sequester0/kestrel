@@ -480,7 +480,7 @@ fn truncate_reason(reason: &str, max_chars: usize) -> String {
 /// Quotes an optional schema and object name for `describe_object`.
 pub(crate) fn quote_object_parts(schema: &str, name: &str, dialect: Dialect) -> String {
     let quote = |part: &str| match dialect {
-        Dialect::Postgres => quote_ident(part),
+        Dialect::Postgres | Dialect::Snowflake => quote_ident(part),
         Dialect::TSql => quote_tsql_ident(part),
         Dialect::MySql => quote_mysql_ident(part),
     };
@@ -3809,6 +3809,7 @@ impl SqlPanel {
         match self.profile.kind {
             ServiceKind::Mssql => Dialect::TSql,
             ServiceKind::MySql => Dialect::MySql,
+            ServiceKind::Snowflake => Dialect::Snowflake,
             _ => Dialect::Postgres,
         }
     }
@@ -4776,7 +4777,8 @@ impl SqlPanel {
             .child(run_control)
             // The MySQL provider has no execution plans yet.
             .children(
-                (self.dialect() != Dialect::MySql).then(|| self.render_explain_menu(can_run, cx)),
+                (!matches!(self.dialect(), Dialect::MySql | Dialect::Snowflake))
+                    .then(|| self.render_explain_menu(can_run, cx)),
             )
             .child(self.render_execution_mode_menu(cx))
             .child(toolbar_divider(theme.border))

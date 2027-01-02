@@ -170,6 +170,10 @@ fn main() {
     providers.register(Arc::new(
         kestrel_provider_elasticsearch::ElasticsearchFactory,
     ));
+    // Snowflake does not support SSH tunnels yet, so it is registered directly.
+    providers.register(Arc::new(
+        kestrel_provider_snowflake::SnowflakeProviderFactory,
+    ));
     if demo {
         // Registered last so the in-process factories replace the real ones for the demo run.
         providers.register(Arc::new(demo::DemoPostgresFactory::default()));
@@ -179,6 +183,7 @@ fn main() {
         providers.register(Arc::new(demo::DemoMinioFactory));
         providers.register(Arc::new(demo::DemoJenkinsFactory));
         providers.register(Arc::new(demo::DemoMongoDbFactory));
+        providers.register(Arc::new(demo::DemoSnowflakeFactory));
     }
     let ai: Arc<dyn AiAssistant> = if demo {
         Arc::new(demo::DemoAiAssistant::new())
@@ -325,6 +330,14 @@ fn main() {
                             window,
                             cx,
                         ),
+                        "snowflake" => {
+                            workspace.open_demo_connection(
+                                "warehouse-dev",
+                                demo::DEMO_SNOWFLAKE_QUERY,
+                                window,
+                                cx,
+                            );
+                        }
                         _ => {
                             workspace.open_demo_connection("score", demo::DEMO_QUERY, window, cx);
                             workspace.open_demo_logs_with_focus(

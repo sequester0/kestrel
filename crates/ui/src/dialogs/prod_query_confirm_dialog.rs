@@ -16,6 +16,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use kestrel_core::mysql_lex::{MySqlSpanKind, scan_mysql_span};
+use kestrel_core::snowflake_lex::scan_snowflake_span;
 use kestrel_core::{Dialect, Environment};
 
 use crate::env_style;
@@ -161,9 +162,48 @@ fn tokenize_mysql_statements(sql: &str) -> Vec<Vec<String>> {
     statements
 }
 
+fn tokenize_snowflake_statements(sql: &str) -> Vec<Vec<String>> {
+    let bytes = sql.as_bytes();
+    let mut statements = Vec::new();
+    let mut current = Vec::new();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if let Some(span) = scan_snowflake_span(bytes, index) {
+            index = span.end;
+            continue;
+        }
+        if bytes[index] == b';' {
+            if !current.is_empty() {
+                statements.push(std::mem::take(&mut current));
+            }
+            index += 1;
+            continue;
+        }
+        if bytes[index].is_ascii_alphabetic() || matches!(bytes[index], b'_' | b'$') {
+            let start = index;
+            index += 1;
+            while index < bytes.len()
+                && (bytes[index].is_ascii_alphanumeric() || matches!(bytes[index], b'_' | b'$'))
+            {
+                index += 1;
+            }
+            current.push(String::from_utf8_lossy(&bytes[start..index]).to_ascii_uppercase());
+            continue;
+        }
+        index += 1;
+    }
+    if !current.is_empty() {
+        statements.push(current);
+    }
+    statements
+}
+
 fn tokenize_statements(sql: &str, dialect: Dialect) -> Vec<Vec<String>> {
     if dialect == Dialect::MySql {
         return tokenize_mysql_statements(sql);
+    }
+    if dialect == Dialect::Snowflake {
+        return tokenize_snowflake_statements(sql);
     }
 
     let chars: Vec<char> = sql.chars().collect();

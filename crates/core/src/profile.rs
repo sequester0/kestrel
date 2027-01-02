@@ -108,11 +108,13 @@ pub enum ServiceKind {
     MongoDb,
     /// Elasticsearch search engine.
     Elasticsearch,
+    /// Snowflake cloud data warehouse.
+    Snowflake,
 }
 
 impl ServiceKind {
     /// Every supported service kind.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Postgres,
         Self::Mssql,
         Self::MySql,
@@ -123,6 +125,7 @@ impl ServiceKind {
         Self::Jenkins,
         Self::MongoDb,
         Self::Elasticsearch,
+        Self::Snowflake,
     ];
 
     /// Human readable label used by the UI.
@@ -138,6 +141,7 @@ impl ServiceKind {
             Self::Jenkins => "Jenkins",
             Self::MongoDb => "MongoDB",
             Self::Elasticsearch => "Elasticsearch",
+            Self::Snowflake => "Snowflake",
         }
     }
 
@@ -154,6 +158,7 @@ impl ServiceKind {
             Self::Jenkins => Some(8080),
             Self::MongoDb => Some(27017),
             Self::Elasticsearch => Some(9200),
+            Self::Snowflake => Some(443),
         }
     }
 
@@ -164,7 +169,12 @@ impl ServiceKind {
     pub fn supports_tls_mode(&self) -> bool {
         matches!(
             *self,
-            Self::Postgres | Self::Mssql | Self::MySql | Self::MongoDb | Self::Elasticsearch
+            Self::Postgres
+                | Self::Mssql
+                | Self::MySql
+                | Self::MongoDb
+                | Self::Elasticsearch
+                | Self::Snowflake
         )
     }
 
@@ -216,7 +226,7 @@ impl ServiceKind {
             Self::Minio => &[AuthKind::Credentials],
             Self::Jenkins => &[AuthKind::ApiToken],
             Self::MongoDb => &[AuthKind::Credentials],
-            Self::Elasticsearch => &[AuthKind::Credentials, AuthKind::ApiToken],
+            Self::Elasticsearch | Self::Snowflake => &[AuthKind::Credentials, AuthKind::ApiToken],
         }
     }
 }
@@ -672,6 +682,27 @@ impl ConnectionProfile {
             ));
         }
 
+        if self.kind == ServiceKind::Snowflake {
+            let host = self.host.trim().to_ascii_lowercase();
+            if host.contains(['@', '?', '#']) {
+                return Err(CoreError::InvalidProfile(
+                    "Snowflake hosts must not contain `@`, `?` or `#`; enter credentials in the \
+                     credential fields instead"
+                        .to_string(),
+                ));
+            }
+            if host.contains("://") && !host.starts_with("https://") {
+                return Err(CoreError::InvalidProfile(
+                    "Snowflake connections require HTTPS".to_string(),
+                ));
+            }
+            if self.tls == TlsMode::Disable {
+                return Err(CoreError::InvalidProfile(
+                    "Snowflake connections require TLS".to_string(),
+                ));
+            }
+        }
+
         // Kubernetes API tokens are bearer credentials: sending one over plaintext would leak it
         // to anyone on the path and lets a man-in-the-middle impersonate the API server.
         if self.kind == ServiceKind::Kubernetes
@@ -909,7 +940,7 @@ mod tests {
 
     #[test]
     fn service_kinds_expose_ports_and_auth() {
-        assert_eq!(ServiceKind::ALL.len(), 10);
+        assert_eq!(ServiceKind::ALL.len(), 11);
         assert_eq!(ServiceKind::Postgres.default_port(), Some(5432));
         assert_eq!(ServiceKind::Mssql.default_port(), Some(1433));
         assert_eq!(ServiceKind::MySql.default_port(), Some(3306));
@@ -927,6 +958,12 @@ mod tests {
         assert_eq!(ServiceKind::Elasticsearch.default_port(), Some(9200));
         assert_eq!(
             ServiceKind::Elasticsearch.supported_auth(),
+            &[AuthKind::Credentials, AuthKind::ApiToken]
+        );
+        assert_eq!(ServiceKind::Snowflake.default_port(), Some(443));
+        assert_eq!(ServiceKind::Snowflake.label(), "Snowflake");
+        assert_eq!(
+            ServiceKind::Snowflake.supported_auth(),
             &[AuthKind::Credentials, AuthKind::ApiToken]
         );
         assert_eq!(ServiceKind::MySql.label(), "MySQL / MariaDB");
@@ -1034,6 +1071,47 @@ mod tests {
         value.as_object_mut().unwrap().remove("tags");
         let without_tags: ConnectionProfile = serde_json::from_value(value).unwrap();
         assert!(without_tags.tags.is_empty());
+    }
+
+    #[test]
+    fn snowflake_profiles_require_https_and_a_nonempty_username() {
+        let make = |host: &str| {
+            ConnectionProfile::new(
+                "warehouse",
+                ServiceKind::Snowflake,
+                Environment::Dev,
+                host,
+                AuthMethod::Credentials {
+                    username: "KESTREL".to_string(),
+                    secret_key: SecretKey::for_profile(Uuid::nil()),
+                },
+            )
+        };
+        assert!(make("myorg-myaccount").validate().is_ok());
+        assert!(
+            make("https://myorg-myaccount.snowflakecomputing.com")
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            make("http://myorg-myaccount.snowflakecomputing.com")
+                .validate()
+                .is_err()
+        );
+        assert!(
+            make("user@myorg-myaccount.snowflakecomputing.com")
+                .validate()
+                .is_err()
+        );
+        let mut no_tls = make("myorg-myaccount");
+        no_tls.tls = TlsMode::Disable;
+        assert!(no_tls.validate().is_err());
+        let mut no_user = make("myorg-myaccount");
+        no_user.auth = AuthMethod::Credentials {
+            username: String::new(),
+            secret_key: SecretKey::for_profile(Uuid::nil()),
+        };
+        assert!(no_user.validate().is_err());
     }
 
     #[test]

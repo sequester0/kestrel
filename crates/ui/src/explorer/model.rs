@@ -387,6 +387,7 @@ fn service_kind_segment(kind: ServiceKind) -> &'static str {
         ServiceKind::Jenkins => "jenkins",
         ServiceKind::MongoDb => "mongodb",
         ServiceKind::Elasticsearch => "elasticsearch",
+        ServiceKind::Snowflake => "snowflake",
     }
 }
 
@@ -402,7 +403,8 @@ fn root_kind_for_service(kind: ServiceKind) -> ResourceKind {
         | ServiceKind::Mssql
         | ServiceKind::MySql
         | ServiceKind::MongoDb
-        | ServiceKind::Elasticsearch => ResourceKind::Other("Resource".to_string()),
+        | ServiceKind::Elasticsearch
+        | ServiceKind::Snowflake => ResourceKind::Other("Resource".to_string()),
     }
 }
 

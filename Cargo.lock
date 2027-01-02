@@ -5321,6 +5321,7 @@ dependencies = [
  "kestrel-provider-postgres",
  "kestrel-provider-rabbitmq",
  "kestrel-provider-redis",
+ "kestrel-provider-snowflake",
  "kestrel-ssh",
  "kestrel-terminal",
  "kestrel-ui",
@@ -5535,6 +5536,22 @@ dependencies = [
  "redis",
  "serde",
  "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "kestrel-provider-snowflake"
+version = "0.2.1"
+dependencies = [
+ "async-trait",
+ "kestrel-core",
+ "kestrel-provider-http",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
  "tokio",
  "tracing",
  "uuid",

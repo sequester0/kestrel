@@ -20,6 +20,8 @@ pub enum SqlDialect {
     TSql,
     /// MySQL and MariaDB identifiers use backticks when necessary.
     MySql,
+    /// Snowflake identifiers are double quoted to preserve case.
+    Snowflake,
 }
 
 impl SqlDialect {
@@ -28,6 +30,7 @@ impl SqlDialect {
         match kind {
             ServiceKind::Mssql => Self::TSql,
             ServiceKind::MySql => Self::MySql,
+            ServiceKind::Snowflake => Self::Snowflake,
             _ => Self::Postgres,
         }
     }
@@ -109,6 +112,7 @@ pub fn quote_identifier(ident: &str, dialect: SqlDialect) -> String {
                 quote_mysql_ident(ident)
             }
         }
+        SqlDialect::Snowflake => quote_double(ident),
     }
 }
 

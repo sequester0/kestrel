@@ -1595,6 +1595,7 @@ impl ConnectionManager {
         {
             Some(ServiceKind::Mssql) => Dialect::TSql,
             Some(ServiceKind::MySql) => Dialect::MySql,
+            Some(ServiceKind::Snowflake) => Dialect::Snowflake,
             _ => Dialect::Postgres,
         };
         let quoted = crate::panels::sql_panel::quote_object_parts(
@@ -2219,7 +2220,8 @@ fn implicit_default_database(kind: ServiceKind) -> Option<&'static str> {
         | ServiceKind::Minio
         | ServiceKind::Jenkins
         | ServiceKind::MongoDb
-        | ServiceKind::Elasticsearch => None,
+        | ServiceKind::Elasticsearch
+        | ServiceKind::Snowflake => None,
     }
 }
 

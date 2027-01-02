@@ -7,6 +7,7 @@
 use std::ops::Range;
 
 use kestrel_core::mysql_lex::{MySqlSpanKind, scan_mysql_span};
+use kestrel_core::snowflake_lex::scan_snowflake_span;
 use serde::{Deserialize, Serialize};
 
 use super::sql_snippets::SqlDialect;
@@ -290,6 +291,9 @@ fn skip_non_code(bytes: &[u8], index: usize, end: usize, dialect: SqlDialect) ->
     if dialect == SqlDialect::MySql {
         return scan_mysql_span(&bytes[..end], index).map(|span| span.end);
     }
+    if dialect == SqlDialect::Snowflake {
+        return scan_snowflake_span(&bytes[..end], index).map(|span| span.end);
+    }
     match bytes[index] {
         b'\'' => Some(skip_quoted(bytes, index, end, b'\'')),
         b'"' => Some(skip_quoted(bytes, index, end, b'"')),
@@ -317,6 +321,17 @@ fn skip_ws_and_comments(bytes: &[u8], start: usize, end: usize, dialect: SqlDial
             // Executable comments such as `/*!40101 SET ... */` are statements.
             match scan_mysql_span(&bytes[..end], index) {
                 Some(span) if span.kind == MySqlSpanKind::Comment => {
+                    index = span.end;
+                    continue;
+                }
+                _ => break,
+            }
+        }
+        if dialect == SqlDialect::Snowflake {
+            match scan_snowflake_span(&bytes[..end], index) {
+                Some(span)
+                    if span.kind == kestrel_core::snowflake_lex::SnowflakeSpanKind::Comment =>
+                {
                     index = span.end;
                     continue;
                 }

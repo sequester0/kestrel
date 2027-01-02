@@ -23,6 +23,7 @@ pub mod role_ddl;
 pub mod search_path;
 pub mod secrets;
 pub mod shell;
+pub mod snowflake_lex;
 pub mod sql_admin;
 pub mod sql_edit;
 pub mod sql_guard;

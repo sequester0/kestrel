@@ -291,6 +291,7 @@ fn dialect_label(dialect: Dialect) -> &'static str {
         Dialect::Postgres => "postgresql",
         Dialect::TSql => "tsql",
         Dialect::MySql => "mysql",
+        Dialect::Snowflake => "snowflake",
     }
 }
 

@@ -894,7 +894,7 @@ pub fn key_predicate(
         let literal = match value {
             CellValue::Int(value) => value.to_string(),
             CellValue::Bool(value) => match dialect {
-                Dialect::Postgres => {
+                Dialect::Postgres | Dialect::Snowflake => {
                     if *value {
                         "'true'".to_string()
                     } else {
@@ -922,7 +922,7 @@ pub fn key_predicate(
                     return Err("key text must not contain backslash or NUL characters".to_string());
                 }
                 match dialect {
-                    Dialect::Postgres => pg_literal(text),
+                    Dialect::Postgres | Dialect::Snowflake => pg_literal(text),
                     Dialect::TSql => {
                         let literal = tsql_literal(text);
                         if mssql_builtin_type(sql_type).is_some() {
@@ -1249,6 +1249,16 @@ pub fn build_update(target: &EditTarget, row: &RowEdit) -> CoreResult<UpdateStat
             }
             _ => vec![target.schema.clone(), target.table.clone()],
         },
+        Dialect::Snowflake => match &target.database {
+            Some(database) if !database.is_empty() => {
+                vec![
+                    database.clone(),
+                    target.schema.clone(),
+                    target.table.clone(),
+                ]
+            }
+            _ => vec![target.schema.clone(), target.table.clone()],
+        },
         // A MySQL schema is the database itself; without one the current database applies.
         Dialect::MySql if target.schema.is_empty() => vec![target.table.clone()],
         Dialect::MySql => vec![target.schema.clone(), target.table.clone()],
@@ -1273,14 +1283,14 @@ impl Renderer<'_> {
             Self::Preview => match value {
                 CellValue::Null => "NULL".to_string(),
                 CellValue::Text(text) | CellValue::Other(text) => match dialect {
-                    Dialect::Postgres => pg_literal(text),
+                    Dialect::Postgres | Dialect::Snowflake => pg_literal(text),
                     Dialect::TSql => tsql_literal(text),
                     Dialect::MySql => mysql_literal(text),
                 },
                 other => {
                     let text = other.to_string();
                     match dialect {
-                        Dialect::Postgres => pg_literal(&text),
+                        Dialect::Postgres | Dialect::Snowflake => pg_literal(&text),
                         Dialect::TSql => tsql_literal(&text),
                         Dialect::MySql => mysql_literal(&text),
                     }
@@ -1292,7 +1302,7 @@ impl Renderer<'_> {
                 match dialect {
                     Dialect::Postgres => format!("${index}"),
                     Dialect::TSql => format!("@P{index}"),
-                    Dialect::MySql => "?".to_string(),
+                    Dialect::MySql | Dialect::Snowflake => "?".to_string(),
                 }
             }
         }
@@ -1484,7 +1494,7 @@ fn wrap_mssql_convert(
 
 fn quote_identifier(dialect: Dialect, identifier: &str) -> String {
     match dialect {
-        Dialect::Postgres => quote_ident(identifier),
+        Dialect::Postgres | Dialect::Snowflake => quote_ident(identifier),
         Dialect::TSql => quote_tsql_ident(identifier),
         Dialect::MySql => quote_mysql_ident(identifier),
     }

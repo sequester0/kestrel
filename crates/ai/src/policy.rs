@@ -1,6 +1,7 @@
 //! Agent-scope resolution, read-only SQL validation, function allowlist and policy helpers.
 
 use kestrel_core::mysql_lex::{MySqlSpanKind, MySqlWordKind, scan_mysql_span, scan_mysql_word};
+use kestrel_core::snowflake_lex::{SnowflakeSpanKind, scan_snowflake_span};
 use kestrel_core::{
     AgentPolicy, AgentScope, Dialect, Environment, ScopedConnection, ServiceKind,
     ensure_read_only_dialect, split_batches,
@@ -49,6 +50,7 @@ pub(crate) fn dialect_for_kind(kind: ServiceKind) -> Option<Dialect> {
         ServiceKind::Postgres => Some(Dialect::Postgres),
         ServiceKind::Mssql => Some(Dialect::TSql),
         ServiceKind::MySql => Some(Dialect::MySql),
+        ServiceKind::Snowflake => Some(Dialect::Snowflake),
         _ => None,
     }
 }
@@ -166,7 +168,26 @@ pub(crate) fn validate_probe_sql(sql: &str, dialect: Dialect) -> Result<(), Stri
     if dialect == Dialect::MySql {
         validate_mysql_table_names(&tokens)?;
     }
+    if dialect == Dialect::Snowflake {
+        validate_snowflake_references(&tokens)?;
+    }
     validate_functions(&tokens, dialect)?;
+    Ok(())
+}
+
+/// Rejects Snowflake stage references and `SYSTEM$` calls in metadata-only probes.
+fn validate_snowflake_references(tokens: &[Token]) -> Result<(), String> {
+    for token in tokens {
+        if token.kind == TokenKind::Ident
+            && (token.text.starts_with('@')
+                || token.text.to_ascii_uppercase().starts_with("SYSTEM$"))
+        {
+            return Err(
+                "stage references and SYSTEM$ functions are not allowed in read-only SQL probes"
+                    .to_string(),
+            );
+        }
+    }
     Ok(())
 }
 
@@ -362,6 +383,20 @@ fn tokenize(sql: &str, dialect: Dialect) -> Vec<Token> {
             index += 1;
             continue;
         }
+        if dialect == Dialect::Snowflake
+            && let Some(span) = scan_snowflake_span(sql.as_bytes(), offsets[index])
+        {
+            if span.kind == SnowflakeSpanKind::QuotedIdent {
+                let end = span.end - usize::from(span.closed);
+                tokens.push(Token {
+                    kind: TokenKind::Ident,
+                    text: sql[offsets[index] + 1..end].replace("\"\"", "\""),
+                    quoted: true,
+                });
+            }
+            index = offsets.partition_point(|offset| *offset < span.end);
+            continue;
+        }
         if dialect == Dialect::MySql
             && let Some(span) = scan_mysql_span(sql.as_bytes(), offsets[index])
         {
@@ -492,7 +527,8 @@ fn tokenize(sql: &str, dialect: Dialect) -> Vec<Token> {
             while index < chars.len()
                 && (chars[index].is_alphanumeric()
                     || matches!(chars[index], '_' | '$' | '@')
-                    || (chars[index] == '#' && dialect != Dialect::MySql))
+                    || (chars[index] == '#'
+                        && !matches!(dialect, Dialect::MySql | Dialect::Snowflake)))
             {
                 index += 1;
             }
@@ -1458,5 +1494,29 @@ mod tests {
         assert!(!is_permission_denied_error(
             "column \"scroe\" does not exist"
         ));
+    }
+
+    #[test]
+    fn snowflake_probes_are_scoped_and_reject_stages_and_system_functions() {
+        assert_eq!(
+            dialect_for_kind(ServiceKind::Snowflake),
+            Some(Dialect::Snowflake)
+        );
+        validate_single_statement("SELECT $$;$$", Dialect::Snowflake).unwrap();
+        validate_probe_sql(
+            "SELECT table_name, column_name FROM INFORMATION_SCHEMA.COLUMNS \
+             WHERE table_catalog = CURRENT_DATABASE()",
+            Dialect::Snowflake,
+        )
+        .unwrap();
+        assert!(validate_probe_sql("SELECT * FROM @stage", Dialect::Snowflake).is_err());
+        assert!(validate_probe_sql("SELECT SYSTEM$CANCEL_QUERY('x')", Dialect::Snowflake).is_err());
+        assert!(
+            validate_probe_sql(
+                "SELECT * FROM OTHER_DB.INFORMATION_SCHEMA.TABLES",
+                Dialect::Snowflake
+            )
+            .is_err()
+        );
     }
 }

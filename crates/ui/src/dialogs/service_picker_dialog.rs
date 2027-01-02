@@ -379,12 +379,19 @@ mod tests {
         state.move_down();
         assert_eq!(state.selected_kind(), ServiceKind::Elasticsearch);
         state.move_down();
+        assert_eq!(state.selected_kind(), ServiceKind::Snowflake);
+        state.move_down();
         assert_eq!(state.selected_kind(), ServiceKind::Redis);
         state.move_up();
+        assert_eq!(state.selected_kind(), ServiceKind::Snowflake);
+        state.move_up();
+        assert_eq!(state.selected_kind(), ServiceKind::Elasticsearch);
         state.move_up();
         assert_eq!(state.selected_kind(), ServiceKind::MongoDb);
         state.move_up();
+        assert_eq!(state.selected_kind(), ServiceKind::MySql);
         state.move_up();
+        assert_eq!(state.selected_kind(), ServiceKind::Mssql);
         state.move_up();
         assert_eq!(state.selected_kind(), ServiceKind::Postgres);
         state.move_up();
@@ -398,7 +405,7 @@ mod tests {
         let mut state = ServicePickerState::new();
         state.select(7);
         assert!(state.is_selected(7));
-        assert_eq!(state.selected_kind(), ServiceKind::Minio);
+        assert_eq!(state.selected_kind(), ServiceKind::RabbitMq);
         state.select(99);
         assert_eq!(state.selected(), 7);
 
